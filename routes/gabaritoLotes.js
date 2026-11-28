@@ -578,6 +578,9 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
 
   const resultados = await runWithConcurrency(arquivos, 4, async (arq) => {
     try {
+      if (!arq.arquivo_path || String(arq.arquivo_path).trim() === "") {
+        return { id: arq.id, status: arq.status || "pendente", ignorado_placeholder: true };
+      }
       let fileBuffer;
       try {
         if (isSpacesKey(arq.arquivo_path) || arq.arquivo_path.match(/^uploads\/[A-Z]/)) {
@@ -653,6 +656,16 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
       const avisosJson = Array.isArray(bolhasData.avisos) ? JSON.stringify(bolhasData.avisos) : null;
       const confiancaVal = bolhasData.confianca != null ? Number(bolhasData.confianca) : null;
       const novoStatus = arq.status === "corrigido" ? "corrigido" : "identificado";
+
+      // Se havia placeholder nominal pendente (gerado pelo EDUCA-SCAN) para o mesmo aluno neste lote, remove-o para evitar duplicidade
+      if (codigoAluno) {
+        await pool.query(
+          `DELETE FROM gabarito_arquivos
+           WHERE lote_id = ? AND codigo_aluno = ? AND id != ?
+             AND status = 'pendente' AND (arquivo_path IS NULL OR arquivo_path = '')`,
+          [loteId, codigoAluno, arq.id]
+        ).catch(() => {});
+      }
 
       try {
         await pool.query(
@@ -734,7 +747,8 @@ router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
     const [arquivos] = await pool.query(
       `SELECT id, arquivo_path, arquivo_nome, codigo_aluno, nome_aluno, turma_id, status
        FROM gabarito_arquivos
-       WHERE lote_id = ? AND escola_id = ? AND status = 'pendente'`,
+       WHERE lote_id = ? AND escola_id = ? AND status = 'pendente'
+         AND arquivo_path IS NOT NULL AND arquivo_path != ''`,
       [loteId, escola_id]
     );
 
@@ -795,7 +809,9 @@ router.post("/:id/reprocessar-omr", verificarEscola, async (req, res) => {
     const [arquivos] = await pool.query(
       `SELECT id, arquivo_path, arquivo_nome, codigo_aluno, nome_aluno, turma_id, status
        FROM gabarito_arquivos
-       WHERE lote_id = ? AND escola_id = ? AND ${filtroSql}`,
+       WHERE lote_id = ? AND escola_id = ?
+         AND arquivo_path IS NOT NULL AND arquivo_path != ''
+         AND ${filtroSql}`,
       [loteId, escola_id]
     );
 
@@ -2309,43 +2325,28 @@ router.post("/scan-mobile", verificarEscola, upload.single("file"), async (req, 
       return res.status(503).json({ error: "Serviço OMR indisponível. Tente novamente em alguns minutos." });
     }
 
-    // 2. Crop (alinhamento)
-    const formCrop = new FormData();
-    formCrop.append("file", req.file.buffer, { filename: "gabarito_scan.jpg" });
-
-    const respCrop = await fetch(`${OMR_URL}/crop-gabarito`, {
-      method: "POST",
-      body: formCrop,
-      headers: formCrop.getHeaders(),
-    });
-
-    if (!respCrop.ok) {
-      const errText = await respCrop.text().catch(() => "");
-      console.error(`[scan-mobile] crop falhou: ${respCrop.status} ${errText}`);
+    // 2. Passe Único OMR v4.1 (QR-First + auto-rotação + Timing Marks + bolhas)
+    const hints = await carregarHintsAvaliacaoOMR(avaliacao_id, escola_id);
+    let bolhasData;
+    try {
+      bolhasData = await executarAnaliseOMRUnificada({
+        fileBuffer: req.file.buffer,
+        filename: req.file.originalname || "gabarito_scan.jpg",
+        hints,
+        omrUrl: OMR_URL,
+        returnAligned: false,
+        includeDebug: false,
+        timeoutMs: 35000,
+      });
+    } catch (omrExecErr) {
+      console.error(`[scan-mobile] OMR v4.1 falhou:`, omrExecErr.message);
       return res.status(422).json({
-        error: "Não foi possível alinhar o gabarito. Certifique-se de que os 4 cantos estejam visíveis na foto.",
+        error: "Não foi possível alinhar ou ler o gabarito. Certifique-se de enquadrar a folha inteira com boa iluminação.",
+        detail: omrExecErr.message,
       });
     }
 
-    const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
-
-    // 3. Ler bolhas
-    const formBolhas = new FormData();
-    formBolhas.append("file", cropBuffer, { filename: "crop.png" });
-    await anexarHintsAvaliacaoOMR(formBolhas, avaliacao_id, escola_id);
-
-    const respBolhas = await fetch(`${OMR_URL}/corrigir-bolhas`, {
-      method: "POST",
-      body: formBolhas,
-      headers: formBolhas.getHeaders(),
-    });
-
-    if (!respBolhas.ok) {
-      return res.status(422).json({ error: "Falha na leitura das bolhas. Tente novamente com melhor iluminação." });
-    }
-
-    const bolhasData = await respBolhas.json();
-    const respostasAluno = bolhasData.respostas || [];
+    const respostasAluno = normalizarRespostasScanMobile(bolhasData.respostas || []);
     const qrData = bolhasData.qrData || null;
     const avisos = bolhasData.avisos || [];
 
@@ -2537,14 +2538,319 @@ router.post("/scan-mobile/confirmar", verificarEscola, async (req, res) => {
 
 
 // ═════════════════════════════════════════════════════════════════════════════
-// EDUCA SCAN — FLUXO DE SESSÃO DE CAPTURA (sem OMR imediato)
+// EDUCA SCAN — FLUXO DE SESSÃO DE CAPTURA + CORREÇÃO INSTANTÂNEA (OMR v4.1)
 // ═════════════════════════════════════════════════════════════════════════════
 
+function resolverFotoAlunoPublicUrl(fotoRaw) {
+  if (!fotoRaw) return null;
+  const s = String(fotoRaw).trim();
+  if (!s) return null;
+  if (s.startsWith("http")) return s;
+  const SPACES_BASE = (process.env.SPACES_PUBLIC_BASE || "https://educa-melhor-uploads.nyc3.cdn.digitaloceanspaces.com/").replace(/\/?$/, "/");
+  let objectKey = null;
+  const idx = s.indexOf("/uploads/");
+  if (idx >= 0) objectKey = s.slice(idx + 1);
+  else if (s.startsWith("/uploads/")) objectKey = s.slice(1);
+  else if (s.startsWith("uploads/")) objectKey = s;
+  return objectKey ? `${SPACES_BASE}${objectKey}` : null;
+}
+
+/**
+ * Normaliza respostas vindas do OMR ou do modal manual do EDUCA-SCAN:
+ * - Múltiplas marcações separadas por vírgula ("A,B") são convertidas em "N" (anulada por dupla marcação),
+ *   mantendo 100% de compatibilidade com calcularCorrecaoGabarito em gabaritoScoring.js.
+ */
+function normalizarRespostasScanMobile(respostas) {
+  if (!Array.isArray(respostas)) return [];
+  return respostas.map((item) => {
+    if (item == null) return "";
+    const s = String(item).trim().toUpperCase();
+    if (!s) return "";
+    if (s.includes(",")) {
+      const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+      if (parts.length === 0) return "";
+      if (parts.length === 1) return parts[0];
+      return "N";
+    }
+    return s;
+  });
+}
+
+async function consultarProgressoLoteScan(loteId) {
+  if (!loteId) {
+    return { total: 0, capturados: 0, corrigidos: 0, ausentes: 0, anulados: 0, pendentes: 0 };
+  }
+  const [[prog]] = await pool.query(
+    `SELECT
+       COUNT(*) as total,
+       SUM(status IN ('identificado','corrigido')) as capturados,
+       SUM(status = 'corrigido') as corrigidos,
+       SUM(status = 'ausente') as ausentes,
+       SUM(status = 'anulado') as anulados,
+       SUM(status = 'pendente') as pendentes
+     FROM gabarito_arquivos WHERE lote_id = ?`,
+    [loteId]
+  );
+  return {
+    total:      Number(prog?.total      || 0),
+    capturados: Number(prog?.capturados || 0),
+    corrigidos: Number(prog?.corrigidos || 0),
+    ausentes:   Number(prog?.ausentes   || 0),
+    anulados:   Number(prog?.anulados   || 0),
+    pendentes:  Number(prog?.pendentes  || 0),
+  };
+}
+
+/**
+ * Calcula e grava imediatamente a correção oficial (gabarito_arquivos + gabarito_respostas + sincronizarStatusLote)
+ * para o EDUCA-SCAN. Se o gabarito_oficial ainda não tiver sido preenchido pela coordenação, preserva as respostas
+ * lidas com status='identificado' (sem gravar nota 0.0 falsa). Respeita gabaritos anulados por cola/fraude.
+ */
+async function persistirCorrecaoScanMobile({
+  avaliacaoId,
+  escolaId,
+  loteId,
+  arquivoId,
+  codigoAluno,
+  nomeAluno,
+  turmaId,
+  turmaNome,
+  respostasAluno,
+  userId = null,
+  origem = "omr",
+}) {
+  const respostasNorm = normalizarRespostasScanMobile(respostasAluno);
+  const [[avaliacao]] = await pool.query(
+    `SELECT * FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?`,
+    [avaliacaoId, escolaId]
+  );
+  if (!avaliacao) {
+    throw new Error("Avaliação não encontrada para esta escola.");
+  }
+
+  const gabOficial        = safeJson(avaliacao.gabarito_oficial) || [];
+  const numQuestoes       = Number(avaliacao.num_questoes) || gabOficial.length || respostasNorm.length || 10;
+  const notaTotal         = Number(avaliacao.nota_total) || 10;
+  const disciplinasConfig = safeJson(avaliacao.disciplinas_config) || [];
+  const canceladas        = safeJson(avaliacao.questoes_canceladas) || [];
+  const fmtNorm           = normalizarConfigFormato({
+    formato_questoes: avaliacao.formato_questoes,
+    questoes_ce: avaliacao.questoes_ce,
+    penalidade_ce: avaliacao.penalidade_ce,
+    num_questoes: numQuestoes,
+  });
+  const formatoQuestoes = fmtNorm.formato;
+  const questoesCe      = Array.from(fmtNorm.ceSet).sort((a, b) => a - b);
+  const penalidadeCe    = fmtNorm.penalidadeAtiva ? 1 : 0;
+  const numAlternativas = formatoQuestoes === "certo_errado" ? 2 : (Number(avaliacao.num_alternativas) || 4);
+
+  const temGabaritoOficial = Array.isArray(gabOficial) && gabOficial.some((g) => g && String(g).trim() !== "");
+
+  // Verificar se o arquivo está anulado por cola/fraude (não pode sobrescrever nota 0.00 anulada)
+  let arqAtual = null;
+  if (arquivoId) {
+    const [[rowArq]] = await pool.query(
+      `SELECT id, status, lote_id, codigo_aluno, nome_aluno, turma_id FROM gabarito_arquivos WHERE id = ? AND escola_id = ?`,
+      [arquivoId, escolaId]
+    );
+    arqAtual = rowArq || null;
+  }
+
+  const loteIdEfetivo   = loteId || arqAtual?.lote_id || null;
+  const codigoEfetivo   = codigoAluno || arqAtual?.codigo_aluno || (arquivoId ? `ARQ_${arquivoId}` : `SCAN_${Date.now()}`);
+  const nomeEfetivo     = nomeAluno || arqAtual?.nome_aluno || codigoEfetivo;
+  const turmaIdEfetivo  = turmaId || arqAtual?.turma_id || null;
+  let turmaNomeEfetivo  = turmaNome || null;
+  if (!turmaNomeEfetivo && loteIdEfetivo) {
+    const [[lRow]] = await pool.query(`SELECT turma_nome FROM gabarito_lotes WHERE id = ?`, [loteIdEfetivo]);
+    turmaNomeEfetivo = lRow?.turma_nome || null;
+  }
+
+  if (arqAtual?.status === "anulado") {
+    if (arquivoId && respostasNorm.length > 0) {
+      await pool.query(
+        `UPDATE gabarito_arquivos SET respostas_aluno = ? WHERE id = ? AND escola_id = ?`,
+        [JSON.stringify(respostasNorm), arquivoId, escolaId]
+      );
+    }
+    if (loteIdEfetivo) await sincronizarStatusLote(pool, loteIdEfetivo);
+    return {
+      gabaritoOficialDefinido: temGabaritoOficial,
+      statusFinal: "anulado",
+      nota: 0,
+      acertos: 0,
+      notaTotal,
+      totalQuestoes: numQuestoes,
+      errosPenalizados: 0,
+      pontosLiquidos: 0,
+      penalidadeAtiva: Boolean(penalidadeCe),
+      formatoQuestoes,
+      questoesCe,
+      penalidadeCe,
+      numAlternativas,
+      respostasNormalizadas: respostasNorm,
+    };
+  }
+
+  // Caso 1: Gabarito oficial ainda não cadastrado pela coordenação -> salva leitura sem nota 0.0 falsa
+  if (!temGabaritoOficial || respostasNorm.length === 0) {
+    if (arquivoId) {
+      await pool.query(
+        `UPDATE gabarito_arquivos SET
+           respostas_aluno = ?,
+           status = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END
+         WHERE id = ? AND escola_id = ?`,
+        [JSON.stringify(respostasNorm), arquivoId, escolaId]
+      );
+    }
+    if (loteIdEfetivo) await sincronizarStatusLote(pool, loteIdEfetivo);
+    return {
+      gabaritoOficialDefinido: false,
+      statusFinal: "identificado",
+      nota: null,
+      acertos: null,
+      notaTotal,
+      totalQuestoes: numQuestoes,
+      errosPenalizados: 0,
+      pontosLiquidos: 0,
+      penalidadeAtiva: Boolean(penalidadeCe),
+      formatoQuestoes,
+      questoesCe,
+      penalidadeCe,
+      numAlternativas,
+      respostasNormalizadas: respostasNorm,
+    };
+  }
+
+  // Caso 2: Gabarito oficial definido -> cálculo oficial imediato + persistência completa
+  const ajustesAprovados = {};
+  const ajustesTodos     = {};
+  let temAjustePendente  = false;
+
+  if (arquivoId) {
+    const [ajustesRows] = await pool.query(
+      `SELECT questao_numero, tipo_ajuste, status
+         FROM gabarito_ajustes_manuais
+        WHERE arquivo_id = ? AND status IN ('aprovado', 'pendente')`,
+      [arquivoId]
+    ).catch(() => [[]]);
+    for (const aj of ajustesRows) {
+      ajustesTodos[aj.questao_numero] = aj.tipo_ajuste;
+      if (aj.status === "aprovado") {
+        ajustesAprovados[aj.questao_numero] = aj.tipo_ajuste;
+      } else {
+        temAjustePendente = true;
+      }
+    }
+  }
+
+  const calcOficial = calcularCorrecaoGabarito({
+    respostasAluno: respostasNorm,
+    gabaritoOficial: gabOficial,
+    numQuestoes,
+    notaTotal,
+    disciplinasConfig,
+    questoesCanceladas: canceladas,
+    ajustesMap: ajustesAprovados,
+    formatoQuestoes,
+    questoesCe,
+    penalidadeCe,
+  });
+
+  const calcDisplay = temAjustePendente
+    ? calcularCorrecaoGabarito({
+        respostasAluno: respostasNorm,
+        gabaritoOficial: gabOficial,
+        numQuestoes,
+        notaTotal,
+        disciplinasConfig,
+        questoesCanceladas: canceladas,
+        ajustesMap: ajustesTodos,
+        formatoQuestoes,
+        questoesCe,
+        penalidadeCe,
+      })
+    : calcOficial;
+
+  if (arquivoId) {
+    await pool.query(
+      `UPDATE gabarito_arquivos SET
+         respostas_aluno = ?,
+         status = 'corrigido',
+         acertos = ?,
+         nota = ?,
+         corrigido_em = CURRENT_TIMESTAMP,
+         corrigido_por = ?
+       WHERE id = ? AND escola_id = ?`,
+      [JSON.stringify(respostasNorm), calcOficial.acertos, calcOficial.nota, userId, arquivoId, escolaId]
+    );
+  }
+
+  const origemDb = origem === "mobile_manual" ? "manual" : "omr";
+  await pool.query(
+    `INSERT INTO gabarito_respostas
+       (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
+        respostas_aluno, acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       nome_aluno = VALUES(nome_aluno),
+       turma_id = COALESCE(VALUES(turma_id), turma_id),
+       turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
+       respostas_aluno = CASE WHEN status = 'anulado' THEN respostas_aluno ELSE VALUES(respostas_aluno) END,
+       acertos = CASE WHEN status = 'anulado' THEN 0 ELSE VALUES(acertos) END,
+       total_questoes = VALUES(total_questoes),
+       nota = CASE WHEN status = 'anulado' THEN 0.00 ELSE VALUES(nota) END,
+       acertos_por_disciplina = VALUES(acertos_por_disciplina),
+       detalhes = VALUES(detalhes),
+       origem = VALUES(origem),
+       corrigido_em = CURRENT_TIMESTAMP`,
+    [
+      avaliacaoId,
+      escolaId,
+      codigoEfetivo,
+      nomeEfetivo,
+      turmaIdEfetivo,
+      turmaNomeEfetivo,
+      JSON.stringify(respostasNorm),
+      calcOficial.acertos,
+      calcOficial.numQuestoesEfetivas,
+      calcOficial.nota,
+      calcOficial.acertosPorDisciplina ? JSON.stringify(calcOficial.acertosPorDisciplina) : null,
+      JSON.stringify(calcOficial.detalhes),
+      origemDb,
+    ]
+  );
+
+  if (loteIdEfetivo) {
+    await sincronizarStatusLote(pool, loteIdEfetivo);
+  }
+
+  return {
+    gabaritoOficialDefinido: true,
+    statusFinal: "corrigido",
+    nota: calcDisplay.nota,
+    acertos: calcDisplay.acertos,
+    notaTotal,
+    totalQuestoes: calcDisplay.numQuestoesEfetivas,
+    errosPenalizados: calcDisplay.errosPenalizados,
+    pontosLiquidos: calcDisplay.pontosLiquidos,
+    penalidadeAtiva: calcDisplay.penalidadeAtiva,
+    formatoQuestoes,
+    questoesCe,
+    penalidadeCe,
+    numAlternativas,
+    temAjustePendente,
+    resultado: calcDisplay.detalhes,
+    acertosPorDisciplina: calcDisplay.acertosPorDisciplina,
+    respostasNormalizadas: respostasNorm,
+  };
+}
+
 // ─── GET /api/gabarito-lotes/scan-mobile/sessao-info ─────────────────────────
-// Chamado ao escanear o QR da CAPA DA PROVA (inicio da sessão).
-// Decodificado: { tipo:"prova", avaliacao_id, turma_id, escola_id }
-// Retorna: nome da avaliação, turma, N alunos, loteId (cria se não existir)
-router.get("/scan-mobile/sessao-info", async (req, res) => {
+// Chamado ao escanear o QR da CAPA DA PROVA ou abrir sessão direta por turma.
+// Retorna metadados completos da prova (incluindo C/E e Mista), cria/sincroniza lote,
+// pré-popula alunos ativos da turma (pendentes) e entrega o mapa nominal p/ cache 0ms.
+router.get("/scan-mobile/sessao-info", verificarEscola, async (req, res) => {
   const { avaliacao_id, turma_id } = req.query;
   const { escola_id } = req.user;
 
@@ -2553,9 +2859,10 @@ router.get("/scan-mobile/sessao-info", async (req, res) => {
   }
 
   try {
-    // 1. Buscar avaliação
+    // 1. Buscar avaliação completa (incluindo formato C/E, Mista e se gabarito oficial já existe)
     const [avRows] = await pool.query(
-      `SELECT id, titulo, num_questoes, num_alternativas, nota_total
+      `SELECT id, titulo, num_questoes, num_alternativas, nota_total,
+              gabarito_oficial, formato_questoes, questoes_ce, penalidade_ce
        FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?`,
       [avaliacao_id, escola_id]
     );
@@ -2574,76 +2881,186 @@ router.get("/scan-mobile/sessao-info", async (req, res) => {
 
     const av = avRows[0];
     const turma = turmaRows[0];
+    const gabOficial = safeJson(av.gabarito_oficial) || [];
+    const gabaritoOficialDefinido = Array.isArray(gabOficial) && gabOficial.some((g) => g && String(g).trim() !== "");
+    const fmtNorm = normalizarConfigFormato({
+      formato_questoes: av.formato_questoes,
+      questoes_ce: av.questoes_ce,
+      penalidade_ce: av.penalidade_ce,
+      num_questoes: av.num_questoes,
+    });
+    const formatoQuestoes = fmtNorm.formato;
+    const questoesCe      = Array.from(fmtNorm.ceSet).sort((a, b) => a - b);
+    const penalidadeCe    = fmtNorm.penalidadeAtiva ? 1 : 0;
+    const numAlternativas = formatoQuestoes === "certo_errado" ? 2 : (Number(av.num_alternativas) || 4);
 
-    // 3. Buscar ou criar lote para essa avaliação+turma
+    // 3. Buscar ou criar lote para essa avaliação+turma (compatível com lotes criados na Web apenas por turma_nome)
     let [loteRows] = await pool.query(
-      `SELECT id, status, professor_id FROM gabarito_lotes
-       WHERE avaliacao_id = ? AND turma_id = ? AND escola_id = ?
+      `SELECT id, status, professor_id, turma_id FROM gabarito_lotes
+       WHERE avaliacao_id = ? AND escola_id = ? AND (turma_id = ? OR turma_nome = ?)
+       ORDER BY (turma_id = ?) DESC, id ASC
        LIMIT 1`,
-      [avaliacao_id, turma_id, escola_id]
+      [avaliacao_id, escola_id, turma.id, turma.nome, turma.id]
     );
 
     let loteId;
     if (loteRows.length === 0) {
-      // Cria lote automaticamente ao iniciar sessão
       const [ins] = await pool.query(
         `INSERT INTO gabarito_lotes
            (avaliacao_id, escola_id, turma_nome, turma_id, status)
          VALUES (?, ?, ?, ?, 'pendente')
          ON DUPLICATE KEY UPDATE turma_id = VALUES(turma_id), updated_at = NOW()`,
-        [avaliacao_id, escola_id, turma.nome, turma_id]
+        [avaliacao_id, escola_id, turma.nome, turma.id]
       );
-      loteId = ins.insertId || ins.insertId;
-
-      // Re-buscar se foi duplicate key (update)
+      loteId = ins.insertId;
       if (!loteId) {
         const [relook] = await pool.query(
           `SELECT id FROM gabarito_lotes
-           WHERE avaliacao_id = ? AND turma_id = ? AND escola_id = ? LIMIT 1`,
-          [avaliacao_id, turma_id, escola_id]
+           WHERE avaliacao_id = ? AND escola_id = ? AND (turma_id = ? OR turma_nome = ?) LIMIT 1`,
+          [avaliacao_id, escola_id, turma.id, turma.nome]
         );
         loteId = relook[0]?.id;
       }
     } else {
       // Regra de Blindagem (Professor Aplicador)
-      // Se a direção vinculou este lote a UM PROFESSOR ESPECÍFICO, apenas ele pode escanear.
       if (loteRows[0].professor_id && loteRows[0].professor_id !== req.user.id) {
-        return res.status(403).json({ 
-          error: "Acesso Negado: A correção desta turma foi atribuída a outro professor aplicador." 
+        return res.status(403).json({
+          error: "Acesso Negado: A correção desta turma foi atribuída a outro professor aplicador.",
         });
       }
-
       loteId = loteRows[0].id;
+      if (!loteRows[0].turma_id) {
+        await pool.query(`UPDATE gabarito_lotes SET turma_id = ? WHERE id = ?`, [turma.id, loteId]).catch(() => {});
+      }
     }
 
-    // 4. Progresso da sessão
-    const [[prog]] = await pool.query(
-      `SELECT
-         COUNT(*) as total,
-         SUM(status IN ('identificado','corrigido')) as capturados,
-         SUM(status = 'ausente') as ausentes,
-         SUM(status = 'pendente') as pendentes
-       FROM gabarito_arquivos WHERE lote_id = ?`,
-      [loteId]
+    // 4. Carregar lista nominal de alunos ativos da turma + arquivos já existentes no lote
+    const [alunosTurmaRows] = await pool.query(
+      `SELECT id, estudante AS nome, codigo, foto, turma_id
+       FROM alunos
+       WHERE turma_id = ? AND escola_id = ? AND status = 'ativo'
+       ORDER BY estudante ASC`,
+      [turma.id, escola_id]
+    ).catch(() =>
+      pool.query(
+        `SELECT id, estudante AS nome, codigo, foto, turma_id
+         FROM alunos
+         WHERE turma_id = ? AND escola_id = ?
+         ORDER BY estudante ASC`,
+        [turma.id, escola_id]
+      )
     );
 
-    console.log(`[sessao-info] av=${avaliacao_id} turma=${turma_id} lote=${loteId}`);
+    let [arqRows] = await pool.query(
+      `SELECT id, codigo_aluno, nome_aluno, status, nota, acertos, arquivo_path, respostas_aluno
+       FROM gabarito_arquivos
+       WHERE lote_id = ? AND escola_id = ?`,
+      [loteId, escola_id]
+    );
+
+    // Se o lote não possui folhas brutas órfãs (sem codigo_aluno), pré-popula alunos faltantes da turma como 'pendente'
+    // para que o progresso nominal (N alunos) e o botão "Marcar Ausente" funcionem desde o início da sessão!
+    const temArquivosSemAluno = arqRows.some((r) => !r.codigo_aluno && r.arquivo_path);
+    if (!temArquivosSemAluno && alunosTurmaRows.length > 0) {
+      const codigosExistentes = new Set(arqRows.map((r) => String(r.codigo_aluno || "").trim()).filter(Boolean));
+      const faltantes = alunosTurmaRows.filter(
+        (al) => al.codigo && !codigosExistentes.has(String(al.codigo).trim())
+      );
+      if (faltantes.length > 0) {
+        const values = faltantes.map((al) => [
+          loteId,
+          escola_id,
+          `${String(al.codigo).trim()}.jpg`,
+          "",
+          String(al.codigo).trim(),
+          al.nome,
+          turma.id,
+          "pendente",
+        ]);
+        await pool.query(
+          `INSERT INTO gabarito_arquivos
+             (lote_id, escola_id, arquivo_nome, arquivo_path, codigo_aluno, nome_aluno, turma_id, status)
+           VALUES ?`,
+          [values]
+        );
+        await sincronizarStatusLote(pool, loteId);
+        [arqRows] = await pool.query(
+          `SELECT id, codigo_aluno, nome_aluno, status, nota, acertos, arquivo_path, respostas_aluno
+           FROM gabarito_arquivos
+           WHERE lote_id = ? AND escola_id = ?`,
+          [loteId, escola_id]
+        );
+      }
+    }
+
+    const arqPorCodigo = new Map();
+    for (const r of arqRows) {
+      if (r.codigo_aluno) {
+        arqPorCodigo.set(String(r.codigo_aluno).trim(), r);
+      }
+    }
+
+    const alunosSessao = alunosTurmaRows.map((al) => {
+      const cod = String(al.codigo || "").trim();
+      const arq = arqPorCodigo.get(cod) || null;
+      return {
+        alunoId:      al.id,
+        codigo:       cod,
+        re:           cod,
+        nome:         al.nome,
+        turmaId:      turma.id,
+        turmaNome:    turma.nome,
+        fotoUrl:      resolverFotoAlunoPublicUrl(al.foto),
+        arquivoId:    arq ? arq.id : null,
+        status:       arq ? arq.status : "pendente",
+        nota:         arq?.nota != null ? Number(arq.nota) : null,
+        acertos:      arq?.acertos != null ? Number(arq.acertos) : null,
+        temImagem:    Boolean(arq?.arquivo_path && String(arq.arquivo_path).trim() !== ""),
+        temRespostas: Boolean(arq?.respostas_aluno),
+      };
+    });
+
+    // Incluir eventuais alunos capturados no lote que sejam de outra turma (ex.: transferência/segunda chamada)
+    const codigosListados = new Set(alunosSessao.map((a) => a.codigo));
+    for (const r of arqRows) {
+      const cod = String(r.codigo_aluno || "").trim();
+      if (cod && !codigosListados.has(cod)) {
+        alunosSessao.push({
+          alunoId:      null,
+          codigo:       cod,
+          re:           cod,
+          nome:         r.nome_aluno || cod,
+          turmaId:      turma.id,
+          turmaNome:    turma.nome,
+          fotoUrl:      null,
+          arquivoId:    r.id,
+          status:       r.status,
+          nota:         r.nota != null ? Number(r.nota) : null,
+          acertos:      r.acertos != null ? Number(r.acertos) : null,
+          temImagem:    Boolean(r.arquivo_path && String(r.arquivo_path).trim() !== ""),
+          temRespostas: Boolean(r.respostas_aluno),
+        });
+      }
+    }
+
+    const progresso = await consultarProgressoLoteScan(loteId);
+    console.log(`[sessao-info] av=${avaliacao_id} turma=${turma_id} lote=${loteId} alunos=${alunosSessao.length} fmt=${formatoQuestoes}`);
 
     res.json({
-      avaliacaoId: av.id,
+      avaliacaoId: Number(av.id),
       titulo: av.titulo,
-      numQuestoes: av.num_questoes,
-      numAlternativas: av.num_alternativas,
-      notaTotal: av.nota_total,
-      turmaId: turma.id,
+      numQuestoes: Number(av.num_questoes) || 10,
+      numAlternativas,
+      notaTotal: Number(av.nota_total) || 10,
+      formatoQuestoes,
+      questoesCe,
+      penalidadeCe,
+      gabaritoOficialDefinido,
+      turmaId: Number(turma.id),
       turmaNome: turma.nome,
-      loteId,
-      progresso: {
-        total:      Number(prog?.total      || 0),
-        capturados: Number(prog?.capturados || 0),
-        ausentes:   Number(prog?.ausentes   || 0),
-        pendentes:  Number(prog?.pendentes  || 0),
-      },
+      loteId: Number(loteId),
+      progresso,
+      alunos: alunosSessao,
     });
   } catch (err) {
     console.error("[sessao-info] Erro:", err);
@@ -2652,10 +3069,9 @@ router.get("/scan-mobile/sessao-info", async (req, res) => {
 });
 
 // ─── GET /api/gabarito-lotes/scan-mobile/aluno-by-codigo ───────────────────────────
-// Chamado ao escanear o QR do GABARITO DO ALUNO.
-// Busca aluno pelo código, retorna dados e arquivo_id do lote.
-router.get("/scan-mobile/aluno-by-codigo", async (req, res) => {
-  const { codigo, avaliacao_id, lote_id, turma_id_lote } = req.query;
+// Chamado ao escanear o QR do GABARITO DO ALUNO (fallback online quando fora do cache da turma).
+router.get("/scan-mobile/aluno-by-codigo", verificarEscola, async (req, res) => {
+  const { codigo, lote_id, turma_id_lote } = req.query;
   const { escola_id } = req.user;
 
   if (!codigo) {
@@ -2663,111 +3079,66 @@ router.get("/scan-mobile/aluno-by-codigo", async (req, res) => {
   }
 
   try {
-    // 1. Buscar aluno
     const [alunoRows] = await pool.query(
       `SELECT a.id, a.estudante AS nome, a.codigo, a.foto, a.escola_id,
-              t.nome AS turma, a.turma_id AS turma_id,
-              e.apelido AS escola_apelido
+              t.nome AS turma, a.turma_id AS turma_id
        FROM alunos a
        LEFT JOIN turmas t ON a.turma_id = t.id
-       LEFT JOIN escolas e ON a.escola_id = e.id
        WHERE a.codigo = ? AND a.escola_id = ?
        LIMIT 1`,
       [codigo, escola_id]
-    ).catch(() => {
-      // Fallback in case school_id or school_apelido query fails
-      return pool.query(
-        `SELECT a.id, a.estudante AS nome, a.codigo, a.foto, a.escola_id,
-                t.nome AS turma, a.turma_id AS turma_id
-         FROM alunos a
-         LEFT JOIN turmas t ON a.turma_id = t.id
-         WHERE a.codigo = ? AND a.escola_id = ?
-         LIMIT 1`,
-        [codigo, escola_id]
-      );
-    });
+    );
 
     if (alunoRows.length === 0) {
       return res.status(404).json({ error: "Aluno não encontrado com esse código." });
     }
     const aluno = alunoRows[0];
 
-    // 2. Buscar arquivo no lote (se lote_id fornecido)
     let arquivoId = null;
     let jaCapturado = false;
     let statusAtual = null;
+    let notaAtual = null;
 
     if (lote_id) {
       const [arqRows] = await pool.query(
-        `SELECT id, status FROM gabarito_arquivos
+        `SELECT id, status, nota FROM gabarito_arquivos
          WHERE lote_id = ? AND codigo_aluno = ?
          LIMIT 1`,
         [lote_id, codigo]
       );
       if (arqRows.length > 0) {
-        arquivoId  = arqRows[0].id;
+        arquivoId   = arqRows[0].id;
         statusAtual = arqRows[0].status;
-        jaCapturado = !['pendente'].includes(arqRows[0].status);
+        notaAtual   = arqRows[0].nota != null ? Number(arqRows[0].nota) : null;
+        jaCapturado = !["pendente"].includes(arqRows[0].status);
       }
     }
 
-    // 3. Progresso da sessão
-    let sessionProgress = { total: 0, capturados: 0, ausentes: 0 };
-    if (lote_id) {
-      const [[prog]] = await pool.query(
-        `SELECT
-           COUNT(*) as total,
-           SUM(status IN ('identificado','corrigido')) as capturados,
-           SUM(status = 'ausente') as ausentes
-         FROM gabarito_arquivos WHERE lote_id = ?`,
-        [lote_id]
-      );
-      sessionProgress = {
-        total:      Number(prog?.total      || 0),
-        capturados: Number(prog?.capturados || 0),
-        ausentes:   Number(prog?.ausentes   || 0),
-      };
-    }
+    const sessionProgress = lote_id
+      ? await consultarProgressoLoteScan(lote_id)
+      : { total: 0, capturados: 0, corrigidos: 0, ausentes: 0, anulados: 0, pendentes: 0 };
 
-    // 4. Formata a foto do estudante de forma dinâmica
-    let fotoUrl = null;
-    if (aluno.foto) {
-      if (aluno.foto.startsWith("http")) {
-        fotoUrl = aluno.foto;
-      } else {
-        const SPACES_BASE = process.env.SPACES_PUBLIC_BASE || "https://educa-melhor-uploads.nyc3.cdn.digitaloceanspaces.com/";
-        const s = String(aluno.foto).trim();
-        let objectKey = null;
-        const idx = s.indexOf("/uploads/");
-        if (idx >= 0) objectKey = s.slice(idx + 1);
-        else if (s.startsWith("/uploads/")) objectKey = s.slice(1);
-        else if (s.startsWith("uploads/")) objectKey = s;
-
-        if (objectKey) {
-          fotoUrl = `${SPACES_BASE}${objectKey}`;
-        }
-      }
-    }
-
+    const fotoUrl = resolverFotoAlunoPublicUrl(aluno.foto);
     let turmaCorreta = true;
     if (turma_id_lote && aluno.turma_id) {
       turmaCorreta = Number(turma_id_lote) === Number(aluno.turma_id);
     }
 
-    console.log(`[aluno-by-codigo] codigo=${codigo} aluno=${aluno.nome} arquivo=${arquivoId} foto=${fotoUrl} turmaCorreta=${turmaCorreta}`);
+    console.log(`[aluno-by-codigo] codigo=${codigo} aluno=${aluno.nome} arquivo=${arquivoId} turmaCorreta=${turmaCorreta}`);
 
     res.json({
       alunoId:   aluno.id,
       nome:      aluno.nome,
-      re:        aluno.codigo, // Mapeia o RE de forma correta (aluno.codigo)
+      re:        aluno.codigo,
       codigo:    aluno.codigo,
       turma:     aluno.turma,
       turma_id:  aluno.turma_id,
       turmaCorreta,
-      fotoUrl,                // Foto do estudante resolvida
+      fotoUrl,
       arquivoId,
       jaCapturado,
       statusAtual,
+      nota: notaAtual,
       sessionProgress,
     });
   } catch (err) {
@@ -2777,15 +3148,14 @@ router.get("/scan-mobile/aluno-by-codigo", async (req, res) => {
 });
 
 // ─── GET /api/gabarito-lotes/scan-mobile/lote-imagens ───────────────────────────────
-// Carrega (UMA VEZ por sessão) o mapa de alunos que já têm imagem no BD.
-// Usado pelo EDUCA-SCAN para não re-capturar quem já foi digitalizado via portal.
-router.get("/scan-mobile/lote-imagens", async (req, res) => {
+// Carrega o mapa de alunos que já têm imagem/respostas/nota no BD.
+router.get("/scan-mobile/lote-imagens", verificarEscola, async (req, res) => {
   const { lote_id } = req.query;
   const { escola_id } = req.user;
   if (!lote_id) return res.status(400).json({ error: "lote_id é obrigatório" });
   try {
     const [rows] = await pool.query(
-      `SELECT codigo_aluno, id AS arquivoId, status,
+      `SELECT codigo_aluno, id AS arquivoId, status, nota, acertos,
               (arquivo_path IS NOT NULL AND arquivo_path != '') AS temImagem,
               (respostas_aluno IS NOT NULL) AS temRespostas
        FROM gabarito_arquivos WHERE lote_id = ? AND escola_id = ?`,
@@ -2793,9 +3163,12 @@ router.get("/scan-mobile/lote-imagens", async (req, res) => {
     );
     const imagens = {};
     for (const r of rows) {
+      if (!r.codigo_aluno) continue;
       imagens[r.codigo_aluno] = {
         arquivoId:    r.arquivoId,
         status:       r.status,
+        nota:         r.nota != null ? Number(r.nota) : null,
+        acertos:      r.acertos != null ? Number(r.acertos) : null,
         temImagem:    !!r.temImagem,
         temRespostas: !!r.temRespostas,
       };
@@ -2808,64 +3181,132 @@ router.get("/scan-mobile/lote-imagens", async (req, res) => {
 });
 
 // ─── POST /api/gabarito-lotes/scan-mobile/ler-imagem-existente ──────────────────
-// Retorna bolhas já lidas (DB) ou roda OMR na imagem do portal.
-router.post("/scan-mobile/ler-imagem-existente", async (req, res) => {
-  const { arquivo_id } = req.body;
-  const { escola_id }  = req.user;
+// Retorna bolhas já lidas (DB) ou executa Passe Único OMR v4.1 na imagem salva no Spaces.
+router.post("/scan-mobile/ler-imagem-existente", verificarEscola, async (req, res) => {
+  const arquivo_id = req.body?.arquivo_id ?? req.body?.arquivoId;
+  const { escola_id } = req.user;
   if (!arquivo_id) return res.status(400).json({ error: "arquivo_id é obrigatório" });
   try {
     const [[arq]] = await pool.query(
-      `SELECT id, arquivo_path, respostas_aluno FROM gabarito_arquivos
-       WHERE id = ? AND escola_id = ?`,
+      `SELECT a.id, a.lote_id, a.arquivo_nome, a.arquivo_path, a.respostas_aluno,
+              a.avisos_omr, a.confianca_omr, a.nota, a.acertos,
+              l.avaliacao_id, av.num_questoes, av.num_alternativas, av.nota_total,
+              av.formato_questoes, av.questoes_ce, av.penalidade_ce
+       FROM gabarito_arquivos a
+       JOIN gabarito_lotes l ON l.id = a.lote_id
+       JOIN gabarito_avaliacoes av ON av.id = l.avaliacao_id
+       WHERE a.id = ? AND a.escola_id = ?`,
       [arquivo_id, escola_id]
     );
     if (!arq) return res.status(404).json({ error: "Arquivo não encontrado" });
 
-    // Caminho rápido: já tem respostas
-    if (arq.respostas_aluno) {
-      const respostas = JSON.parse(arq.respostas_aluno);
-      const nDet = respostas.filter(r => r && r !== 'N').length;
-      const conf = Math.round(nDet / Math.max(1, respostas.length) * 100);
+    const fmtNorm = normalizarConfigFormato({
+      formato_questoes: arq.formato_questoes,
+      questoes_ce: arq.questoes_ce,
+      penalidade_ce: arq.penalidade_ce,
+      num_questoes: arq.num_questoes,
+    });
+    const formatoQuestoes = fmtNorm.formato;
+    const questoesCe      = Array.from(fmtNorm.ceSet).sort((a, b) => a - b);
+    const penalidadeCe    = fmtNorm.penalidadeAtiva ? 1 : 0;
+    const numAlternativas = formatoQuestoes === "certo_errado" ? 2 : (Number(arq.num_alternativas) || 4);
+
+    // Caminho rápido: já tem respostas persistidas
+    const respSalvas = safeJson(arq.respostas_aluno);
+    if (Array.isArray(respSalvas) && respSalvas.length > 0) {
+      const respostas = normalizarRespostasScanMobile(respSalvas);
+      const nDet = respostas.filter((r) => r && r !== "N").length;
+      const conf = arq.confianca_omr != null
+        ? Number(arq.confianca_omr)
+        : Math.round((nDet / Math.max(1, respostas.length)) * 100);
       return res.json({
-        arquivoId: arq.id, source: 'db_respostas',
-        omrResult: { respostas, totalQuestoes: respostas.length,
-                     totalAlternativas: 4, confianca: conf, avisos: [] },
+        arquivoId: arq.id,
+        arquivo_id: arq.id,
+        source: "db_respostas",
+        nota: arq.nota != null ? Number(arq.nota) : null,
+        acertos: arq.acertos != null ? Number(arq.acertos) : null,
+        formatoQuestoes,
+        questoesCe,
+        penalidadeCe,
+        omrResult: {
+          respostas,
+          totalQuestoes: respostas.length,
+          totalAlternativas: numAlternativas,
+          formatoQuestoes,
+          questoesCe,
+          penalidadeCe,
+          confianca: conf,
+          avisos: safeJson(arq.avisos_omr) || [],
+        },
       });
     }
 
-    // Caminho OMR: baixar imagem do Spaces e processar
-    if (!arq.arquivo_path) return res.status(400).json({ error: "Sem imagem associada" });
+    if (!arq.arquivo_path || String(arq.arquivo_path).trim() === "") {
+      return res.status(400).json({ error: "Sem imagem associada a este aluno." });
+    }
 
-    const imgResp = await fetch(arq.arquivo_path, { signal: AbortSignal.timeout(15000) });
-    if (!imgResp.ok) throw new Error(`Download falhou: ${imgResp.status}`);
-    const imgBuf  = Buffer.from(await imgResp.arrayBuffer());
+    // Baixar imagem do Spaces (URL completa ou objectKey) ou disco legado
+    let imgBuf;
+    if (isSpacesKey(arq.arquivo_path) || arq.arquivo_path.match(/^uploads\/[A-Z]/)) {
+      const downloaded = await downloadBufferFromSpaces(arq.arquivo_path);
+      imgBuf = downloaded.buffer;
+    } else {
+      const filePath = resolveArquivoPath(arq.arquivo_path);
+      if (!fs.existsSync(filePath)) {
+        return res.status(404).json({ error: "Imagem não encontrada no armazenamento." });
+      }
+      imgBuf = fs.readFileSync(filePath);
+    }
 
-    const FormDataNode = require('form-data');
-    const formBolhas   = new FormDataNode();
-    formBolhas.append("file", imgBuf, { filename: "gabarito.jpg", contentType: "image/jpeg" });
-
-    const respBolhas = await fetch(`${OMR_URL}/corrigir-bolhas`, {
-      method: "POST", body: formBolhas,
-      headers: formBolhas.getHeaders(),
-      signal: AbortSignal.timeout(30000),
+    const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+    const hints = await carregarHintsAvaliacaoOMR(arq.avaliacao_id, escola_id);
+    const bd = await executarAnaliseOMRUnificada({
+      fileBuffer: imgBuf,
+      filename: arq.arquivo_nome || "gabarito.jpg",
+      hints,
+      omrUrl: OMR_URL,
+      returnAligned: false,
+      includeDebug: false,
+      timeoutMs: 35000,
     });
-    if (!respBolhas.ok) {
-      const e = await respBolhas.text().catch(() => "");
-      return res.status(502).json({ error: `OMR falhou: ${e.slice(0,200)}` });
+
+    const respostas = normalizarRespostasScanMobile(bd.respostas || []);
+    const omrResult = {
+      respostas,
+      totalQuestoes: bd.totalQuestoes || respostas.length || Number(arq.num_questoes) || 10,
+      totalAlternativas: numAlternativas,
+      formatoQuestoes,
+      questoesCe,
+      penalidadeCe,
+      confianca: bd.confianca || 0,
+      avisos: bd.avisos || [],
+    };
+
+    let correcao = null;
+    if (respostas.length > 0) {
+      correcao = await persistirCorrecaoScanMobile({
+        avaliacaoId: arq.avaliacao_id,
+        escolaId: escola_id,
+        loteId: arq.lote_id,
+        arquivoId: arq.id,
+        respostasAluno: respostas,
+        userId: req.user?.id || req.user?.userId || null,
+        origem: "omr",
+      });
     }
 
-    const bd = await respBolhas.json();
-    const omrResult = {
-      respostas: bd.respostas || [], totalQuestoes: bd.totalQuestoes || 0,
-      totalAlternativas: bd.totalAlternativas || 4,
-      confianca: bd.confianca || 0, avisos: bd.avisos || [],
-    };
-    if (omrResult.respostas.length > 0) {
-      pool.query(`UPDATE gabarito_arquivos SET respostas_aluno = ? WHERE id = ?`,
-        [JSON.stringify(omrResult.respostas), arquivo_id]).catch(() => {});
-    }
-    console.log(`[ler-imagem-existente] arqId=${arquivo_id} conf=${omrResult.confianca}%`);
-    res.json({ arquivoId: arq.id, omrResult, source: 'omr' });
+    console.log(`[ler-imagem-existente] arqId=${arquivo_id} conf=${omrResult.confianca}% nota=${correcao?.nota ?? "—"}`);
+    res.json({
+      arquivoId: arq.id,
+      arquivo_id: arq.id,
+      source: "omr",
+      nota: correcao?.nota ?? null,
+      acertos: correcao?.acertos ?? null,
+      formatoQuestoes,
+      questoesCe,
+      penalidadeCe,
+      omrResult,
+    });
   } catch (err) {
     console.error("[ler-imagem-existente]", err);
     res.status(500).json({ error: err?.message || "Erro ao ler imagem" });
@@ -2873,52 +3314,122 @@ router.post("/scan-mobile/ler-imagem-existente", async (req, res) => {
 });
 
 // ─── POST /api/gabarito-lotes/scan-mobile/save-image ─────────────────────────
-// Salva a imagem alinhada do gabarito no Spaces SEM executar OMR.
-// Atualiza gabarito_arquivos: arquivo_path + status='identificado' + capturado_em
-router.post("/scan-mobile/save-image", upload.single("file"), async (req, res) => {
+// Passe Único OMR v4.1 + Auto-Identificação de Aluno (Modo Rajada) + Cálculo Oficial Imediato:
+// 1) Executa /analisar-gabarito (return_aligned=1) em 1 única viagem ao serviço Python;
+// 2) Identifica o aluno via QR da folha (ou OCR de cabeçalho em contingência) caso codigo_aluno não venha pré-informado;
+// 3) Envia o JPEG alinhado real ao DigitalOcean Spaces;
+// 4) Calcula e persiste imediatamente nota/acertos oficiais em gabarito_arquivos + gabarito_respostas.
+router.post("/scan-mobile/save-image", verificarEscola, upload.single("file"), async (req, res) => {
   const { escola_id, escola_apelido } = req.user;
-  const { avaliacao_id, lote_id, codigo_aluno, arquivo_id } = req.body;
+  const userId = req.user.id || req.user.userId || req.user.usuario_id || null;
+  const { avaliacao_id, lote_id, codigo_aluno: rawCodigoBody, arquivo_id: rawArquivoBody } = req.body;
 
-  if (!req.file)      return res.status(400).json({ error: "Imagem não enviada (campo 'file')." });
-  if (!avaliacao_id)  return res.status(400).json({ error: "avaliacao_id é obrigatório." });
-  if (!codigo_aluno)  return res.status(400).json({ error: "codigo_aluno é obrigatório." });
+  if (!req.file)     return res.status(400).json({ error: "Imagem não enviada (campo 'file')." });
+  if (!avaliacao_id) return res.status(400).json({ error: "avaliacao_id é obrigatório." });
 
   try {
     const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+    const hints   = await carregarHintsAvaliacaoOMR(avaliacao_id, escola_id);
 
-    // 1. Tentar alinhar via OMR — com fallback para imagem original do app
-    // SE o OMR falhar (marcadores não detectados), usa o recorte client-side:
-    // o app já remove o fundo e enquadra o gabarito, então é preferível a um erro.
-    let alignedBuffer = req.file.buffer;  // fallback: recorte client-side
-    let alignmentMethod = "client_crop";
-
-    try {
-      const formCrop = new FormData();
-      formCrop.append("file", req.file.buffer, { filename: "gabarito.jpg" });
-
-      const respCrop = await fetch(`${OMR_URL}/crop-gabarito`, {
-        method: "POST",
-        body: formCrop,
-        headers: formCrop.getHeaders(),
-        signal: AbortSignal.timeout(25000),
-      });
-
-      if (respCrop.ok) {
-        alignedBuffer    = Buffer.from(await respCrop.arrayBuffer());
-        alignmentMethod  = "omr_perspective";
-        console.log(`[save-image] OMR alignment OK — ${alignedBuffer.length} bytes`);
-      } else {
-        const errText = await respCrop.text().catch(() => "");
-        console.warn(`[save-image] OMR crop falhou (${respCrop.status}) → usando client crop: ${errText.slice(0, 120)}`);
-      }
-    } catch (cropErr) {
-      console.warn(`[save-image] OMR crop erro → usando client crop: ${cropErr.message}`);
+    // Carregar metadados do lote (se informado) para validar turma e contingência OCR
+    let loteMeta = null;
+    if (lote_id) {
+      const [[lRow]] = await pool.query(
+        `SELECT id, turma_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?`,
+        [lote_id, escola_id]
+      );
+      loteMeta = lRow || null;
     }
 
-    // 2. Upload para DigitalOcean Spaces
-    const apelido = escola_apelido || `escola_${escola_id}`;
+    // 1. Passe Único OMR v4.1 (alinhamento + QR-First + Timing Marks + leitura de bolhas)
+    let alignedBuffer   = req.file.buffer;
+    let alignmentMethod = "client_crop";
+    let bolhasData      = null;
+
+    try {
+      bolhasData = await executarAnaliseOMRUnificada({
+        fileBuffer: req.file.buffer,
+        filename: req.file.originalname || "gabarito.jpg",
+        hints,
+        omrUrl: OMR_URL,
+        returnAligned: true,
+        includeDebug: false,
+        timeoutMs: 35000,
+      });
+
+      if (bolhasData?.alignedJpgBase64) {
+        alignedBuffer   = Buffer.from(bolhasData.alignedJpgBase64, "base64");
+        alignmentMethod = `omr_v4_${bolhasData.layoutVersion || "perspective"}`;
+      }
+    } catch (omrErr) {
+      console.warn(`[save-image] OMR v4.1 falhou → mantendo recorte do cliente: ${omrErr.message}`);
+    }
+
+    const qrData = bolhasData?.qrData || null;
+
+    // Validar se o gabarito impresso pertence a OUTRA avaliação (campo v no QR v2)
+    if (qrData?.v && Number(qrData.v) !== Number(avaliacao_id)) {
+      return res.status(422).json({
+        error: `Esta folha pertence a outra avaliação (ID #${qrData.v}). Verifique se o gabarito impresso corresponde à prova selecionada.`,
+        codigo: "AVALIACAO_DIVERGENTE",
+      });
+    }
+
+    // 2. Resolver identificação do estudante (QR da própria foto tem precedência física sobre pré-scan)
+    const codigoBody = rawCodigoBody ? String(rawCodigoBody).trim() : "";
+    const codigoQr   = qrData?.c ? String(qrData.c).trim() : "";
+    let codigoFinal  = codigoQr || codigoBody;
+    let alunoDivergentePreScan = Boolean(codigoQr && codigoBody && codigoQr !== codigoBody);
+    let metodoIdent  = codigoQr
+      ? `mobile_qr_${bolhasData?.qrSource || "omr_v4"}`.slice(0, 40)
+      : (codigoBody ? "mobile_prescan_qr" : null);
+    let nomeFinal    = null;
+    let turmaAlunoId = qrData?.t ? Number(qrData.t) : null;
+
+    // Contingência Tier 2: Modo Rajada sem pré-scan e QR rasgado/ilegível -> OCR no cabeçalho da turma
+    if (!codigoFinal && Boolean(process.env.AZURE_CV_ENDPOINT && process.env.AZURE_CV_KEY)) {
+      const alunosTurma = loteMeta?.turma_nome
+        ? await carregarAlunosTurmaDoLote(loteMeta.turma_nome, escola_id)
+        : [];
+      const ocrHit = await identificarAlunoViaOCRFallback({
+        rawBuffer: req.file.buffer,
+        alignedJpgBase64: bolhasData?.alignedJpgBase64,
+        alunosTurma,
+        escolaId: escola_id,
+      });
+      if (ocrHit?.codigo_aluno) {
+        codigoFinal  = String(ocrHit.codigo_aluno).trim();
+        nomeFinal    = ocrHit.nome_aluno || null;
+        turmaAlunoId = ocrHit.turma_id || turmaAlunoId;
+        metodoIdent  = `mobile_${ocrHit.metodo}`.slice(0, 40);
+      }
+    }
+
+    if (!codigoFinal) {
+      return res.status(422).json({
+        error: "Não foi possível identificar o QR Code do aluno na foto. Enquadre a folha inteira dentro da moldura (incluindo o cabeçalho) e tente novamente.",
+        codigo: "ALUNO_NAO_IDENTIFICADO",
+      });
+    }
+
+    // Consultar dados oficiais do aluno na escola
+    const [alunoRows] = await pool.query(
+      `SELECT id, estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1`,
+      [codigoFinal, escola_id]
+    );
+    if (alunoRows.length > 0) {
+      nomeFinal    = alunoRows[0].estudante || nomeFinal;
+      turmaAlunoId = alunoRows[0].turma_id || turmaAlunoId;
+    }
+
+    const turmaCorreta = loteMeta?.turma_id && turmaAlunoId
+      ? Number(loteMeta.turma_id) === Number(turmaAlunoId)
+      : true;
+
+    // 3. Upload do JPEG alinhado para o DigitalOcean Spaces
+    const apelido    = escola_apelido || (await getEscolaApelido(escola_id));
     const loteFolder = lote_id || avaliacao_id;
-    const objectKey = `uploads/${apelido}/gabaritos/${loteFolder}/${codigo_aluno}_${Date.now()}.jpg`;
+    const objectKey  = `uploads/${apelido}/gabaritos/${loteFolder}/${codigoFinal}_${Date.now()}.jpg`;
 
     await uploadFileBufferToSpaces({
       buffer: alignedBuffer,
@@ -2930,157 +3441,252 @@ router.post("/scan-mobile/save-image", upload.single("file"), async (req, res) =
     const DO_REGION = process.env.DO_SPACES_REGION || "nyc3";
     const imagemUrl = `https://${DO_BUCKET}.${DO_REGION}.digitaloceanspaces.com/${objectKey}`;
 
-    // 3. Atualizar ou criar gabarito_arquivo
-    let arqId = arquivo_id ? Number(arquivo_id) : null;
+    // 4. Localizar ou criar registro em gabarito_arquivos
+    // Nota: se o QR da foto divergiu do pré-scan, ignora arquivo_id antigo para não sobrescrever outro aluno!
+    let arqId = (!alunoDivergentePreScan && rawArquivoBody) ? Number(rawArquivoBody) : null;
 
-    if (arqId) {
-      // Atualizar arquivo existente
-      await pool.query(
-        `UPDATE gabarito_arquivos SET
-           arquivo_path = ?, codigo_aluno = ?,
-           status = 'identificado', capturado_em = NOW()
-         WHERE id = ? AND escola_id = ?`,
-        [imagemUrl, codigo_aluno, arqId, escola_id]
-      );
-    } else if (lote_id) {
-      // Buscar arquivo por codigo_aluno no lote
+    if (!arqId && lote_id) {
       const [existente] = await pool.query(
         `SELECT id FROM gabarito_arquivos
          WHERE lote_id = ? AND codigo_aluno = ?
          LIMIT 1`,
-        [lote_id, codigo_aluno]
+        [lote_id, codigoFinal]
       );
-
       if (existente.length > 0) {
         arqId = existente[0].id;
+      }
+    }
+
+    const respostasLidas = normalizarRespostasScanMobile(bolhasData?.respostas || []);
+    const avisosOmr      = Array.isArray(bolhasData?.avisos) ? bolhasData.avisos : [];
+    const confiancaOmr   = bolhasData?.confianca != null ? Number(bolhasData.confianca) : 0;
+
+    if (arqId) {
+      try {
         await pool.query(
           `UPDATE gabarito_arquivos SET
-             arquivo_path = ?, status = 'identificado', capturado_em = NOW()
-           WHERE id = ?`,
-          [imagemUrl, arqId]
+             arquivo_path = ?,
+             codigo_aluno = ?,
+             nome_aluno = COALESCE(?, nome_aluno),
+             turma_id = COALESCE(?, turma_id),
+             qr_data = COALESCE(?, qr_data),
+             respostas_aluno = COALESCE(?, respostas_aluno),
+             avisos_omr = ?,
+             confianca_omr = ?,
+             metodo_identificacao = ?,
+             status = CASE WHEN status = 'anulado' THEN 'anulado' ELSE 'identificado' END,
+             capturado_em = NOW()
+           WHERE id = ? AND escola_id = ?`,
+          [
+            imagemUrl,
+            codigoFinal,
+            nomeFinal,
+            turmaAlunoId,
+            qrData ? JSON.stringify(qrData) : null,
+            respostasLidas.length > 0 ? JSON.stringify(respostasLidas) : null,
+            JSON.stringify(avisosOmr),
+            confiancaOmr,
+            metodoIdent,
+            arqId,
+            escola_id,
+          ]
         );
-      } else {
-        // Criar novo arquivo no lote
-        const [ins] = await pool.query(
-          `INSERT INTO gabarito_arquivos
-             (lote_id, escola_id, arquivo_nome, arquivo_path, codigo_aluno, status, capturado_em)
-           VALUES (?, ?, ?, ?, ?, 'identificado', NOW())`,
-          [lote_id, escola_id, `${codigo_aluno}.jpg`, imagemUrl, codigo_aluno]
-        );
-        arqId = ins.insertId;
-
-        // Incrementar total_arquivos do lote
-        await pool.query(
-          `UPDATE gabarito_lotes SET
-             total_arquivos = total_arquivos + 1, updated_at = NOW()
-           WHERE id = ?`,
-          [lote_id]
-        );
-      }
-    }
-
-    // 4. Progresso atualizado
-    let sessionProgress = { total: 0, capturados: 0, ausentes: 0, pendentes: 0 };
-    if (lote_id) {
-      const [[prog]] = await pool.query(
-        `SELECT
-           COUNT(*) as total,
-           SUM(status IN ('identificado','corrigido')) as capturados,
-           SUM(status = 'ausente') as ausentes,
-           SUM(status = 'pendente') as pendentes
-         FROM gabarito_arquivos WHERE lote_id = ?`,
-        [lote_id]
-      );
-      sessionProgress = {
-        total:      Number(prog?.total      || 0),
-        capturados: Number(prog?.capturados || 0),
-        ausentes:   Number(prog?.ausentes   || 0),
-        pendentes:  Number(prog?.pendentes  || 0),
-      };
-    }
-
-    // 5. Leitura de bolhas na imagem alinhada (best-effort — não bloqueia o save)
-    let omrResult = null;
-    try {
-      const formBolhas = new FormData();
-      formBolhas.append("file", alignedBuffer, { filename: "aligned.png" });
-      await anexarHintsAvaliacaoOMR(formBolhas, avaliacao_id, escola_id);
-
-      const respBolhas = await fetch(`${OMR_URL}/corrigir-bolhas`, {
-        method: "POST",
-        body: formBolhas,
-        headers: formBolhas.getHeaders(),
-        signal: AbortSignal.timeout(25000),
-      });
-
-      if (respBolhas.ok) {
-        const bd = await respBolhas.json();
-        omrResult = {
-          respostas:         bd.respostas         || [],
-          totalQuestoes:     bd.totalQuestoes     || 0,
-          totalAlternativas: bd.totalAlternativas || 4,
-          confianca:         bd.confianca         || 0,
-          avisos:            bd.avisos            || [],
-        };
-        console.log(`[save-image] OMR bolhas OK — confianca=${omrResult.confianca}% method=${alignmentMethod}`);
-
-        // Persistir leitura inicial no BD (best-effort)
-        if (arqId && omrResult.respostas.length > 0) {
-          pool.query(
-            `UPDATE gabarito_arquivos SET respostas_aluno = ? WHERE id = ?`,
-            [JSON.stringify(omrResult.respostas), arqId]
-          ).catch(e => console.warn(`[save-image] respostas_aluno não salvo: ${e.message}`));
+      } catch (uErr) {
+        if (uErr.code === "ER_BAD_FIELD_ERROR") {
+          await pool.query(
+            `UPDATE gabarito_arquivos SET
+               arquivo_path = ?, codigo_aluno = ?, nome_aluno = COALESCE(?, nome_aluno),
+               status = CASE WHEN status = 'anulado' THEN 'anulado' ELSE 'identificado' END,
+               capturado_em = NOW()
+             WHERE id = ? AND escola_id = ?`,
+            [imagemUrl, codigoFinal, nomeFinal, arqId, escola_id]
+          );
+        } else {
+          throw uErr;
         }
-      } else {
-        const be = await respBolhas.text().catch(() => "");
-        console.warn(`[save-image] OMR bolhas status=${respBolhas.status}: ${be.slice(0, 120)}`);
       }
-    } catch (omrErr) {
-      console.warn("[save-image] OMR bolhas falhou (não fatal):", omrErr.message);
+    } else if (lote_id) {
+      const [ins] = await pool.query(
+        `INSERT INTO gabarito_arquivos
+           (lote_id, escola_id, arquivo_nome, arquivo_path, codigo_aluno, nome_aluno, turma_id,
+            qr_data, respostas_aluno, avisos_omr, confianca_omr, metodo_identificacao, status, capturado_em)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'identificado', NOW())`,
+        [
+          lote_id,
+          escola_id,
+          `${codigoFinal}.jpg`,
+          imagemUrl,
+          codigoFinal,
+          nomeFinal,
+          turmaAlunoId,
+          qrData ? JSON.stringify(qrData) : null,
+          respostasLidas.length > 0 ? JSON.stringify(respostasLidas) : null,
+          JSON.stringify(avisosOmr),
+          confiancaOmr,
+          metodoIdent,
+        ]
+      ).catch(async (insErr) => {
+        if (insErr.code === "ER_BAD_FIELD_ERROR") {
+          return pool.query(
+            `INSERT INTO gabarito_arquivos
+               (lote_id, escola_id, arquivo_nome, arquivo_path, codigo_aluno, nome_aluno, turma_id, status, capturado_em)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'identificado', NOW())`,
+            [lote_id, escola_id, `${codigoFinal}.jpg`, imagemUrl, codigoFinal, nomeFinal, turmaAlunoId]
+          );
+        }
+        throw insErr;
+      });
+      arqId = ins.insertId;
     }
 
-    console.log(`[save-image] codigo=${codigo_aluno} arqId=${arqId} url=${objectKey} align=${alignmentMethod}`);
+    // 5. Cálculo e persistência imediata da nota oficial (quando OMR leu bolhas)
+    let correcao = null;
+    if (respostasLidas.length > 0) {
+      correcao = await persistirCorrecaoScanMobile({
+        avaliacaoId: avaliacao_id,
+        escolaId: escola_id,
+        loteId: lote_id,
+        arquivoId: arqId,
+        codigoAluno: codigoFinal,
+        nomeAluno: nomeFinal,
+        turmaId: turmaAlunoId,
+        turmaNome: loteMeta?.turma_nome || null,
+        respostasAluno: respostasLidas,
+        userId,
+        origem: "omr",
+      });
+    } else if (lote_id) {
+      await sincronizarStatusLote(pool, lote_id);
+    }
+
+    const sessionProgress = await consultarProgressoLoteScan(lote_id);
+
+    const omrResult = respostasLidas.length > 0
+      ? {
+          respostas:         correcao?.respostasNormalizadas || respostasLidas,
+          totalQuestoes:     bolhasData?.totalQuestoes || respostasLidas.length,
+          totalAlternativas: correcao?.numAlternativas || bolhasData?.totalAlternativas || 4,
+          formatoQuestoes:   correcao?.formatoQuestoes || "multipla_escolha",
+          questoesCe:        correcao?.questoesCe || [],
+          penalidadeCe:      correcao?.penalidadeCe || 0,
+          confianca:         confiancaOmr,
+          avisos:            avisosOmr,
+          layoutVersion:     bolhasData?.layoutVersion || "v1",
+        }
+      : null;
+
+    // Flag cirúrgica para o Modo Rajada: indica se a folha exige revisão humana (rasura, dupla marcação, marcação leve ou excesso de brancos)
+    const avisosCriticos = avisosOmr.filter((av) => {
+      const t = String(av?.tipo || av || "").toLowerCase();
+      return (
+        t.includes("rasura") ||
+        t.includes("multipla") ||
+        t.includes("dupla") ||
+        t.includes("leve") ||
+        t.includes("baixa_confianca")
+      );
+    });
+    const qtdBrancosOuNulos = respostasLidas.filter((r) => !r || r === "N").length;
+    const requerRevisaoHumana =
+      !omrResult ||
+      avisosCriticos.length > 0 ||
+      qtdBrancosOuNulos > 0 ||
+      alunoDivergentePreScan ||
+      !turmaCorreta;
+
+    console.log(
+      `[save-image] codigo=${codigoFinal} arqId=${arqId} nota=${correcao?.nota ?? "—"} conf=${confiancaOmr}% align=${alignmentMethod} revisar=${requerRevisaoHumana}`
+    );
 
     res.json({
-      success:   true,
-      arquivoId: arqId,
+      success:                 true,
+      arquivoId:               arqId,
+      arquivo_id:              arqId,
+      codigoAluno:             codigoFinal,
+      nomeAluno:               nomeFinal || codigoFinal,
+      turmaCorreta,
+      alunoDivergentePreScan,
       imagemUrl,
+      status:                  correcao?.statusFinal || "identificado",
+      gabaritoOficialDefinido: correcao?.gabaritoOficialDefinido ?? false,
+      nota:                    correcao?.nota ?? null,
+      acertos:                 correcao?.acertos ?? null,
+      notaTotal:               correcao?.notaTotal ?? null,
+      totalQuestoes:           correcao?.totalQuestoes ?? respostasLidas.length,
+      errosPenalizados:        correcao?.errosPenalizados ?? 0,
+      formatoQuestoes:         correcao?.formatoQuestoes || "multipla_escolha",
+      questoesCe:              correcao?.questoesCe || [],
+      penalidadeCe:            correcao?.penalidadeCe || 0,
+      requerRevisaoHumana,
       sessionProgress,
       omrResult,
       alignmentMethod,
     });
   } catch (err) {
     console.error("[save-image] Erro:", err);
-    res.status(500).json({ error: err?.message || "Erro ao salvar imagem do gabarito." });
+    res.status(500).json({ error: err?.message || "Erro ao salvar e corrigir imagem do gabarito." });
   }
 });
 
 // ─── POST /api/gabarito-lotes/scan-mobile/confirmar-leitura ───────────────────────────
-// Salva as respostas finais (OMR + correções manuais do professor) no BD.
-// Chamado ao confirmar a tela de leitura no EDUCA-SCAN.
-router.post("/scan-mobile/confirmar-leitura", async (req, res) => {
-  const { arquivo_id, respostas, origem } = req.body;
+// Salva as respostas finais (OMR + correções manuais do professor), recalcula a nota oficial
+// na hora e sincroniza gabarito_arquivos + gabarito_respostas + status do lote.
+router.post("/scan-mobile/confirmar-leitura", verificarEscola, async (req, res) => {
+  const arquivo_id = req.body?.arquivo_id ?? req.body?.arquivoId;
+  const { respostas, origem } = req.body || {};
   const { escola_id } = req.user;
+  const userId = req.user.id || req.user.userId || req.user.usuario_id || null;
 
   if (!arquivo_id || !Array.isArray(respostas)) {
     return res.status(400).json({ error: "arquivo_id e respostas são obrigatórios" });
   }
 
   try {
-    const [result] = await pool.query(
-      `UPDATE gabarito_arquivos
-         SET respostas_aluno = ?,
-             status          = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END
-       WHERE id = ? AND escola_id = ?`,
-      [JSON.stringify(respostas), arquivo_id, escola_id]
+    const [[arq]] = await pool.query(
+      `SELECT a.id, a.lote_id, a.codigo_aluno, a.nome_aluno, a.turma_id,
+              l.avaliacao_id, l.turma_nome
+       FROM gabarito_arquivos a
+       JOIN gabarito_lotes l ON l.id = a.lote_id
+       WHERE a.id = ? AND a.escola_id = ?`,
+      [arquivo_id, escola_id]
     );
 
-    if (result.affectedRows === 0) {
-      console.warn(`[confirmar-leitura] arqId=${arquivo_id} não encontrado para escola_id=${escola_id}`);
+    if (!arq) {
+      return res.status(404).json({ error: "Arquivo não encontrado neste lote/escola." });
     }
 
-    console.log(`[confirmar-leitura] arqId=${arquivo_id} origem=${origem || 'omr'} n=${respostas.length}`);
-    res.json({ success: true, affectedRows: result.affectedRows });
+    const correcao = await persistirCorrecaoScanMobile({
+      avaliacaoId: arq.avaliacao_id,
+      escolaId: escola_id,
+      loteId: arq.lote_id,
+      arquivoId: arq.id,
+      codigoAluno: arq.codigo_aluno,
+      nomeAluno: arq.nome_aluno,
+      turmaId: arq.turma_id,
+      turmaNome: arq.turma_nome,
+      respostasAluno: respostas,
+      userId,
+      origem: origem || "mobile_manual",
+    });
+
+    const sessionProgress = await consultarProgressoLoteScan(arq.lote_id);
+
+    console.log(
+      `[confirmar-leitura] arqId=${arq.id} origem=${origem || "mobile_manual"} nota=${correcao.nota ?? "—"} acertos=${correcao.acertos ?? "—"}`
+    );
+    res.json({
+      success: true,
+      arquivoId: arq.id,
+      arquivo_id: arq.id,
+      status: correcao.statusFinal,
+      gabaritoOficialDefinido: correcao.gabaritoOficialDefinido,
+      nota: correcao.nota,
+      acertos: correcao.acertos,
+      notaTotal: correcao.notaTotal,
+      totalQuestoes: correcao.totalQuestoes,
+      errosPenalizados: correcao.errosPenalizados,
+      sessionProgress,
+    });
   } catch (err) {
     console.error("[confirmar-leitura] Erro:", err);
     res.status(500).json({ error: err?.message || "Erro ao confirmar leitura" });
