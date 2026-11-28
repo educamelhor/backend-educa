@@ -1108,6 +1108,47 @@ async function bootstrap() {
     console.warn("[MIGRATION] Erro ao aplicar migration formato mista em gabarito_avaliacoes (não crítico):", migErr.message);
   }
 
+  // [2026-11-28] Módulo Gabarito — Auto-cura de lotes e respostas anuladas por cola
+  try {
+    // 1. Backfill gabarito_respostas (nota 0.00) para arquivos anulados antes da correção
+    await pool.query(`
+      INSERT INTO gabarito_respostas
+        (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
+         respostas_aluno, acertos, total_questoes, nota, status,
+         motivo_anulacao, anulado_em, anulado_por, anulado_por_nome, anulado_observacao, origem)
+      SELECT
+        gl.avaliacao_id, ga.escola_id, ga.codigo_aluno, COALESCE(ga.nome_aluno, ga.codigo_aluno),
+        ga.turma_id, gl.turma_nome, COALESCE(ga.respostas_aluno, '[]'), 0,
+        COALESCE(av.num_questoes, 10), 0.00, 'anulado',
+        ga.motivo_anulacao, COALESCE(ga.anulado_em, NOW()), ga.anulado_por, ga.anulado_por_nome, ga.anulado_observacao, 'omr'
+      FROM gabarito_arquivos ga
+      JOIN gabarito_lotes gl ON gl.id = ga.lote_id
+      JOIN gabarito_avaliacoes av ON av.id = gl.avaliacao_id
+      LEFT JOIN gabarito_respostas gr
+        ON gr.avaliacao_id = gl.avaliacao_id
+       AND gr.escola_id = ga.escola_id
+       AND gr.codigo_aluno COLLATE utf8mb4_unicode_ci = ga.codigo_aluno COLLATE utf8mb4_unicode_ci
+      WHERE ga.status = 'anulado'
+        AND ga.codigo_aluno IS NOT NULL
+        AND ga.codigo_aluno != ''
+        AND gr.id IS NULL
+    `);
+
+    // 2. Finalizar lotes presos em 'em_correcao' por possuírem apenas arquivos 'corrigido', 'anulado' ou 'ausente'
+    const [healed] = await pool.query(`
+      UPDATE gabarito_lotes gl
+      SET gl.status = 'finalizado'
+      WHERE gl.status = 'em_correcao'
+        AND (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) > 0
+        AND (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0
+    `);
+    if (healed?.affectedRows > 0) {
+      console.log(`[MIGRATION] ${healed.affectedRows} lote(s) com alunos anulados/ausentes destravados para 'finalizado' ✅`);
+    }
+  } catch (healErr) {
+    console.warn("[MIGRATION] Aviso na auto-cura de lotes anulados (não crítico):", healErr.message);
+  }
+
 
   // ─────────────────────────────────────────────────────────────────────────────
   // [2026-05-01] Banco Global de Questões — correta_texto + temas + tabelas

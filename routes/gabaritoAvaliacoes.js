@@ -32,22 +32,24 @@ router.get("/", async (req, res) => {
     const { status, bimestre, limit } = req.query;
 
     let sql = `
-      SELECT *
-      FROM gabarito_avaliacoes
-      WHERE escola_id = ?
+      SELECT ga.*,
+        (SELECT COUNT(*) FROM gabarito_lotes gl JOIN gabarito_arquivos garq ON garq.lote_id = gl.id WHERE gl.avaliacao_id = ga.id AND gl.escola_id = ga.escola_id) AS total_arquivos_lotes,
+        (SELECT COUNT(*) FROM gabarito_respostas gr WHERE gr.avaliacao_id = ga.id AND gr.escola_id = ga.escola_id) AS total_respostas
+      FROM gabarito_avaliacoes ga
+      WHERE ga.escola_id = ?
     `;
     const params = [escola_id];
 
     if (status) {
-      sql += " AND status = ?";
+      sql += " AND ga.status = ?";
       params.push(status);
     }
     if (bimestre) {
-      sql += " AND bimestre = ?";
+      sql += " AND ga.bimestre = ?";
       params.push(bimestre);
     }
 
-    sql += " ORDER BY created_at DESC";
+    sql += " ORDER BY ga.created_at DESC";
 
     if (limit) {
       sql += " LIMIT ?";
@@ -59,6 +61,8 @@ router.get("/", async (req, res) => {
     // Parse JSON fields
     const parsed = rows.map((r) => ({
       ...r,
+      total_arquivos_lotes: Number(r.total_arquivos_lotes) || 0,
+      total_respostas: Number(r.total_respostas) || 0,
       formato_questoes: r.formato_questoes || "multipla_escolha",
       questoes_ce: safeJson(r.questoes_ce),
       penalidade_ce: Number(r.penalidade_ce) ? 1 : 0,
@@ -82,7 +86,10 @@ router.get("/:id", async (req, res) => {
     const { id } = req.params;
 
     const [rows] = await pool.query(
-      `SELECT * FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?`,
+      `SELECT ga.*,
+         (SELECT COUNT(*) FROM gabarito_lotes gl JOIN gabarito_arquivos garq ON garq.lote_id = gl.id WHERE gl.avaliacao_id = ga.id AND gl.escola_id = ga.escola_id) AS total_arquivos_lotes,
+         (SELECT COUNT(*) FROM gabarito_respostas gr WHERE gr.avaliacao_id = ga.id AND gr.escola_id = ga.escola_id) AS total_respostas
+       FROM gabarito_avaliacoes ga WHERE ga.id = ? AND ga.escola_id = ?`,
       [id, escola_id]
     );
 
@@ -93,6 +100,8 @@ router.get("/:id", async (req, res) => {
     const r = rows[0];
     res.json({
       ...r,
+      total_arquivos_lotes: Number(r.total_arquivos_lotes) || 0,
+      total_respostas: Number(r.total_respostas) || 0,
       formato_questoes: r.formato_questoes || "multipla_escolha",
       questoes_ce: safeJson(r.questoes_ce),
       penalidade_ce: Number(r.penalidade_ce) ? 1 : 0,
@@ -204,11 +213,14 @@ router.post("/", async (req, res) => {
     } = req.body;
 
     // Validações
-    if (!data_aplicacao) {
-      return res.status(400).json({ error: "A data de aplicação da prova é obrigatória." });
-    }
     if (!titulo || !titulo.trim()) {
       return res.status(400).json({ error: "Título é obrigatório." });
+    }
+    if (!bimestre || !parseBimestre(bimestre)) {
+      return res.status(400).json({ error: "O campo Bimestre é obrigatório (1º ao 4º Bimestre)." });
+    }
+    if (!data_aplicacao) {
+      return res.status(400).json({ error: "A data de aplicação da prova é obrigatória." });
     }
     const nQ = Number(num_questoes);
     if (!nQ || nQ < 1 || nQ > 100) {
@@ -382,11 +394,32 @@ router.put("/:id", async (req, res) => {
 
     // Verificar se existe
     const [existing] = await pool.query(
-      "SELECT id, status, num_questoes, formato_questoes, questoes_ce, penalidade_ce FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
+      "SELECT * FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
       [id, escola_id]
     );
     if (existing.length === 0) {
       return res.status(404).json({ error: "Avaliação não encontrada." });
+    }
+    const atual = existing[0];
+
+    // Verificar se já existem arquivos em lotes ou respostas corrigidas
+    const [[contagem]] = await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM gabarito_lotes gl JOIN gabarito_arquivos garq ON garq.lote_id = gl.id WHERE gl.avaliacao_id = ? AND gl.escola_id = ?) AS total_arquivos,
+         (SELECT COUNT(*) FROM gabarito_respostas gr WHERE gr.avaliacao_id = ? AND gr.escola_id = ?) AS total_respostas,
+         (SELECT COUNT(*) FROM gabarito_lotes gl2 WHERE gl2.avaliacao_id = ? AND gl2.escola_id = ? AND gl2.liberado_correcao = 1) AS lotes_liberados`,
+      [id, escola_id, id, escola_id, id, escola_id]
+    );
+    const totalArquivosExistentes = Number(contagem?.total_arquivos) || 0;
+    const totalRespostasExistentes = Number(contagem?.total_respostas) || 0;
+    const possuiVinculosOMR = totalArquivosExistentes > 0 || totalRespostasExistentes > 0;
+    const temLoteLiberado = (Number(contagem?.lotes_liberados) || 0) > 0;
+
+    // Bloquear edição após exportação das notas (exceto ajuste de gabarito oficial quando turma foi liberada para re-correção)
+    if (atual.status === "notas_importadas" && !temLoteLiberado) {
+      return res.status(409).json({
+        error: "As notas desta avaliação já foram exportadas para o Diário. Não é permitido editar configurações.",
+      });
     }
 
     const {
@@ -406,6 +439,42 @@ router.put("/:id", async (req, res) => {
       status,
     } = req.body;
 
+    if (titulo !== undefined && !String(titulo).trim()) {
+      return res.status(400).json({ error: "O título da avaliação não pode ficar vazio." });
+    }
+    if (bimestre !== undefined && (!bimestre || !parseBimestre(bimestre))) {
+      return res.status(400).json({ error: "Selecione um Bimestre válido (1º ao 4º Bimestre)." });
+    }
+
+    // Proteger geometria física da folha OMR caso já existam arquivos escaneados ou respostas
+    const mudouNumQ = num_questoes !== undefined && Number(num_questoes) !== Number(atual.num_questoes);
+    const nAEfetivoNovo = (formato_questoes || atual.formato_questoes) === "certo_errado" ? 2 : Number(num_alternativas ?? atual.num_alternativas);
+    const mudouNumA = num_alternativas !== undefined && nAEfetivoNovo !== Number(atual.num_alternativas);
+    const mudouFormato = formato_questoes !== undefined && (formato_questoes || "multipla_escolha") !== (atual.formato_questoes || "multipla_escolha");
+    const questoesCeAtuais = safeJson(atual.questoes_ce) || [];
+    const questoesCeNovas = Array.isArray(questoes_ce) ? questoes_ce.map(Number).sort((a, b) => a - b) : [];
+    const mudouMapaCe = questoes_ce !== undefined && JSON.stringify(questoesCeNovas) !== JSON.stringify([...questoesCeAtuais].map(Number).sort((a, b) => a - b));
+
+    if (possuiVinculosOMR && (mudouNumQ || mudouNumA || mudouFormato || mudouMapaCe)) {
+      return res.status(409).json({
+        error: "Não é possível alterar Nº de Questões, Alternativas ou Formato porque esta avaliação já possui gabaritos escaneados/corrigidos. Campos como Bimestre, Título, Tipo, Data, Nota Total e Disciplinas podem ser editados normalmente.",
+      });
+    }
+
+    const nQFinal = Number(num_questoes || atual.num_questoes || 10);
+    if (disciplinas_config && Array.isArray(disciplinas_config)) {
+      for (const dc of disciplinas_config) {
+        if (!dc.disciplina_id || !dc.de || !dc.ate) {
+          return res.status(400).json({ error: "Configuração de disciplinas inválida." });
+        }
+        if (dc.de > dc.ate || dc.de < 1 || dc.ate > nQFinal) {
+          return res.status(400).json({
+            error: `Faixa de questões inválida para ${dc.nome || "disciplina"}: ${dc.de}–${dc.ate}.`,
+          });
+        }
+      }
+    }
+
     // Build dynamic SET clause
     const sets = [];
     const params = [];
@@ -413,18 +482,27 @@ router.put("/:id", async (req, res) => {
     if (titulo !== undefined) { sets.push("titulo = ?"); params.push(titulo.trim()); }
     if (req.body.tipo !== undefined) { sets.push("tipo = ?"); params.push(req.body.tipo); }
     if (bimestre !== undefined) { sets.push("bimestre = ?"); params.push(bimestre); }
-    if (num_questoes !== undefined) { sets.push("num_questoes = ?"); params.push(Number(num_questoes)); }
-    if (num_alternativas !== undefined) { sets.push("num_alternativas = ?"); params.push(Number(num_alternativas)); }
+    if (num_questoes !== undefined) { sets.push("num_questoes = ?"); params.push(nQFinal); }
+    if (num_alternativas !== undefined || formato_questoes === "certo_errado") {
+      sets.push("num_alternativas = ?");
+      params.push(nAEfetivoNovo);
+    }
     if (nota_total !== undefined) { sets.push("nota_total = ?"); params.push(Number(nota_total)); }
     if (modelo !== undefined) { sets.push("modelo = ?"); params.push(modelo); }
     if (formato_questoes !== undefined || questoes_ce !== undefined || penalidade_ce !== undefined) {
-      const nQRef = Number(num_questoes || existing[0].num_questoes || 10);
       const fmtNorm = normalizarConfigFormato({
-        formato_questoes: formato_questoes !== undefined ? formato_questoes : existing[0].formato_questoes,
-        questoes_ce: questoes_ce !== undefined ? questoes_ce : safeJson(existing[0].questoes_ce),
-        penalidade_ce: penalidade_ce !== undefined ? penalidade_ce : existing[0].penalidade_ce,
-        num_questoes: nQRef,
+        formato_questoes: formato_questoes !== undefined ? formato_questoes : atual.formato_questoes,
+        questoes_ce: questoes_ce !== undefined ? questoes_ce : safeJson(atual.questoes_ce),
+        penalidade_ce: penalidade_ce !== undefined ? penalidade_ce : atual.penalidade_ce,
+        num_questoes: nQFinal,
       });
+      if (fmtNorm.formato === "mista") {
+        if (fmtNorm.questoesCe.length === 0 || fmtNorm.questoesCe.length >= nQFinal) {
+          return res.status(400).json({
+            error: "Na Prova Mista, defina ao menos 1 questão Certo/Errado e mantenha ao menos 1 de Múltipla Escolha.",
+          });
+        }
+      }
       sets.push("formato_questoes = ?");
       params.push(fmtNorm.formato);
       sets.push("questoes_ce = ?");
@@ -432,6 +510,16 @@ router.put("/:id", async (req, res) => {
       sets.push("penalidade_ce = ?");
       params.push(fmtNorm.penalidadeAtiva ? 1 : 0);
     }
+
+    // Se mudou geometria (antes de haver respostas) e já tinha gabarito_oficial incompatível, reseta p/ rascunho
+    if (!possuiVinculosOMR && (mudouNumQ || mudouNumA || mudouFormato || mudouMapaCe) && gabarito_oficial === undefined && atual.gabarito_oficial) {
+      sets.push("gabarito_oficial = NULL");
+      if (!status) {
+        sets.push("status = ?");
+        params.push("rascunho");
+      }
+    }
+
     if (gabarito_oficial !== undefined) {
       sets.push("gabarito_oficial = ?");
       params.push(gabarito_oficial ? JSON.stringify(gabarito_oficial) : null);
@@ -451,9 +539,8 @@ router.put("/:id", async (req, res) => {
       params.push(req.body.data_aplicacao || null);
     }
 
-    // Auto-update status when gabarito_oficial is set
-    if (gabarito_oficial && !status) {
-      const nQ = num_questoes || existing[0].num_questoes;
+    // Auto-update status when gabarito_oficial is set (preservando 'em_correcao' se já estiver em andamento)
+    if (gabarito_oficial && !status && atual.status === "rascunho") {
       if (Array.isArray(gabarito_oficial) && gabarito_oficial.length > 0) {
         sets.push("status = ?");
         params.push("publicada");
@@ -464,21 +551,47 @@ router.put("/:id", async (req, res) => {
       return res.status(400).json({ error: "Nenhum campo para atualizar." });
     }
 
-    params.push(id, escola_id);
-    await pool.query(
-      `UPDATE gabarito_avaliacoes SET ${sets.join(", ")} WHERE id = ? AND escola_id = ?`,
-      params
+    const precisaRecalcularNotas = totalRespostasExistentes > 0 && (
+      nota_total !== undefined ||
+      disciplinas_config !== undefined ||
+      penalidade_ce !== undefined ||
+      gabarito_oficial !== undefined
     );
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      params.push(id, escola_id);
+      await conn.query(
+        `UPDATE gabarito_avaliacoes SET ${sets.join(", ")} WHERE id = ? AND escola_id = ?`,
+        params
+      );
+
+      if (precisaRecalcularNotas) {
+        const rec = await recalcularRespostasEmLote(conn, id, escola_id);
+        console.log(`[gabarito] PUT #${id}: recalculou ${rec.totalAtualizados} resposta(s) após edição.`);
+      }
+
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
 
     // Return updated record
     const [updated] = await pool.query(
-      "SELECT * FROM gabarito_avaliacoes WHERE id = ?",
+      `SELECT ga.*,
+         (SELECT COUNT(*) FROM gabarito_lotes gl JOIN gabarito_arquivos garq ON garq.lote_id = gl.id WHERE gl.avaliacao_id = ga.id AND gl.escola_id = ga.escola_id) AS total_arquivos_lotes,
+         (SELECT COUNT(*) FROM gabarito_respostas gr WHERE gr.avaliacao_id = ga.id AND gr.escola_id = ga.escola_id) AS total_respostas
+       FROM gabarito_avaliacoes ga WHERE ga.id = ?`,
       [id]
     );
     const r = updated[0];
 
-    // ── PROPAGA data_aplicacao na EDIÇÃO (se alterada) ──────────────
-    if (req.body.data_aplicacao !== undefined) {
+    // ── PROPAGA data_aplicacao na EDIÇÃO (se data, bimestre ou disciplinas mudaram) ──
+    if (req.body.data_aplicacao !== undefined || bimestre !== undefined || disciplinas_config !== undefined) {
        if (r.data_aplicacao && r.bimestre) {
          try {
            let disciplinasIn = [];
@@ -510,6 +623,8 @@ router.put("/:id", async (req, res) => {
     }
     res.json({
       ...r,
+      total_arquivos_lotes: Number(r.total_arquivos_lotes) || 0,
+      total_respostas: Number(r.total_respostas) || 0,
       formato_questoes: r.formato_questoes || "multipla_escolha",
       questoes_ce: safeJson(r.questoes_ce),
       penalidade_ce: Number(r.penalidade_ce) ? 1 : 0,
@@ -606,6 +721,18 @@ router.get("/:id/status-importacao", async (req, res) => {
 
     // Verificar se é prova padronizada
     const isPadronizada = av.tipo === "prova_padronizada";
+
+    // Auto-sincronizar status de lotes da avaliação (garante que lotes com alunos 'anulado'/'ausente' fechem como 'finalizado')
+    await pool.query(
+      `UPDATE gabarito_lotes gl
+       SET gl.status = CASE
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) = 0 THEN 'pendente'
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+         ELSE 'em_correcao'
+       END
+       WHERE gl.avaliacao_id = ? AND gl.escola_id = ?`,
+      [id, escola_id]
+    );
 
     // Buscar lotes vinculados a esta avaliação
     const [lotes] = await pool.query(
@@ -705,7 +832,18 @@ router.post("/:id/importar-notas", async (req, res) => {
       return res.status(400).json({ error: `Bimestre inválido: "${av.bimestre}".` });
     }
 
-    // ── 5. Verificar lotes finalizados ─────────────────────────────────────
+    // ── 5. Auto-sincronizar e verificar lotes finalizados ──────────────────
+    await conn.query(
+      `UPDATE gabarito_lotes gl
+       SET gl.status = CASE
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) = 0 THEN 'pendente'
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+         ELSE 'em_correcao'
+       END
+       WHERE gl.avaliacao_id = ? AND gl.escola_id = ?`,
+      [id, escola_id]
+    );
+
     const [lotes] = await conn.query(
       "SELECT id, status, turma_nome FROM gabarito_lotes WHERE avaliacao_id = ? AND escola_id = ?",
       [id, escola_id]

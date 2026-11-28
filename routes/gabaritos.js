@@ -394,12 +394,14 @@ router.patch("/respostas/:id/anular", verificarEscola, async (req, res) => {
       }
     }
 
-    // 2. Sincronizar gabarito_arquivos se existir
+    // 2. Sincronizar gabarito_arquivos e status do lote se existir
     try {
       await pool.query(
         `UPDATE gabarito_arquivos a
          JOIN gabarito_lotes l ON l.id = a.lote_id
          SET a.status = 'anulado',
+             a.nota = 0,
+             a.acertos = 0,
              a.motivo_anulacao = ?,
              a.anulado_em = NOW(),
              a.anulado_por = ?,
@@ -414,7 +416,7 @@ router.patch("/respostas/:id/anular", verificarEscola, async (req, res) => {
           await pool.query(
             `UPDATE gabarito_arquivos a
              JOIN gabarito_lotes l ON l.id = a.lote_id
-             SET a.status = 'anulado'
+             SET a.status = 'anulado', a.nota = 0, a.acertos = 0
              WHERE l.avaliacao_id = ? AND a.escola_id = ? AND a.codigo_aluno = ?`,
             [resp.avaliacao_id, escola_id, resp.codigo_aluno]
           );
@@ -423,6 +425,21 @@ router.patch("/respostas/:id/anular", verificarEscola, async (req, res) => {
         console.warn("[ANULAR] Erro ao sincronizar gabarito_arquivos (não crítico):", syncErr.message);
       }
     }
+
+    try {
+      await pool.query(
+        `UPDATE gabarito_lotes gl
+         SET gl.total_corrigidos = (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status = 'corrigido'),
+             gl.status = CASE
+               WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) = 0 THEN 'pendente'
+               WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+               ELSE 'em_correcao'
+             END,
+             gl.updated_at = CURRENT_TIMESTAMP
+         WHERE gl.avaliacao_id = ? AND gl.escola_id = ?`,
+        [resp.avaliacao_id, escola_id]
+      );
+    } catch (_) {}
 
     // 3. Criar ocorrência disciplinar se solicitado
     let ocorrenciaCriada = false;
@@ -540,19 +557,33 @@ router.patch("/respostas/:id/desfazer-anulacao", verificarEscola, async (req, re
       [notaRestaurada, acertosRestaurados, id, escola_id]
     );
 
-    // 2. Sincronizar gabarito_arquivos se existir
+    // 2. Sincronizar gabarito_arquivos e status do lote se existir
     try {
       await pool.query(
         `UPDATE gabarito_arquivos a
          JOIN gabarito_lotes l ON l.id = a.lote_id
-         SET a.status = IF(a.respostas_aluno IS NOT NULL, 'corrigido', 'identificado'),
+         SET a.status = IF(a.corrigido_em IS NOT NULL, 'corrigido', 'identificado'),
+             a.nota = ?,
+             a.acertos = ?,
              a.motivo_anulacao = NULL,
              a.anulado_em = NULL,
              a.anulado_por = NULL,
              a.anulado_por_nome = NULL,
              a.anulado_observacao = NULL
          WHERE l.avaliacao_id = ? AND a.escola_id = ? AND a.codigo_aluno = ?`,
-        [resp.avaliacao_id, escola_id, resp.codigo_aluno]
+        [notaRestaurada, acertosRestaurados, resp.avaliacao_id, escola_id, resp.codigo_aluno]
+      );
+      await pool.query(
+        `UPDATE gabarito_lotes gl
+         SET gl.total_corrigidos = (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status = 'corrigido'),
+             gl.status = CASE
+               WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) = 0 THEN 'pendente'
+               WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+               ELSE 'em_correcao'
+             END,
+             gl.updated_at = CURRENT_TIMESTAMP
+         WHERE gl.avaliacao_id = ? AND gl.escola_id = ?`,
+        [resp.avaliacao_id, escola_id]
       );
     } catch (syncErr) {
       console.warn("[DESFAZER-ANULAR] Erro ao sincronizar gabarito_arquivos:", syncErr.message);

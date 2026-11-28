@@ -23,6 +23,28 @@ import { normalizarConfigFormato, calcularCorrecaoGabarito } from "../utils/gaba
 const router = Router();
 
 /**
+ * Sincroniza contadores e status do lote:
+ * Um lote com pelo menos 1 arquivo é considerado 'finalizado' quando todos os seus arquivos
+ * estão em um estado terminal resolvido ('corrigido', 'anulado' ou 'ausente').
+ */
+async function sincronizarStatusLote(db, loteId) {
+  if (!loteId) return;
+  await db.query(
+    `UPDATE gabarito_lotes SET
+       total_arquivos = (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ?),
+       total_corrigidos = (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status = 'corrigido'),
+       status = CASE
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ?) = 0 THEN 'pendente'
+         WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+         ELSE 'em_correcao'
+       END,
+       updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [loteId, loteId, loteId, loteId, loteId]
+  );
+}
+
+/**
  * Envia hints de layout (nQ, nA, f, ce) ao serviço Python OMR como fallback caso o QR Code esteja ilegível.
  */
 async function anexarHintsAvaliacaoOMR(formBolhas, avaliacaoId, escolaId) {
@@ -559,6 +581,8 @@ router.get("/", verificarEscola, async (req, res) => {
         COALESCE(p.nome, u.nome) AS professor_nome,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id) as total_arquivos_real,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'corrigido') as total_corrigidos_real,
+        (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'anulado') as total_anulados,
+        (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'ausente') as total_ausentes,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'identificado') as total_identificados,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'erro') as total_erros,
         (SELECT COUNT(*) FROM gabarito_ajustes_manuais m
@@ -889,18 +913,8 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
       ]
     );
 
-    // Atualizar contadores do lote
-    await pool.query(
-      `UPDATE gabarito_lotes SET
-        total_corrigidos = (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status = 'corrigido'),
-        status = CASE
-          WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status != 'corrigido') = 0 THEN 'finalizado'
-          ELSE 'em_correcao'
-        END,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?`,
-      [arq.lote_id, arq.lote_id, arq.lote_id]
-    );
+    // Atualizar contadores e status do lote (considera corrigido, anulado e ausente como resolvidos)
+    await sincronizarStatusLote(pool, arq.lote_id);
 
     res.json({
       success: true,
@@ -1140,22 +1154,8 @@ router.delete("/arquivos/:id", verificarEscola, async (req, res) => {
       [arquivoId, escola_id]
     );
 
-    // 6. Decrementar total_arquivos do lote (e recalcular total_corrigidos)
-    await pool.query(
-      `UPDATE gabarito_lotes SET
-         total_arquivos = GREATEST(0, total_arquivos - 1),
-         total_corrigidos = (
-           SELECT COUNT(*) FROM gabarito_arquivos
-           WHERE lote_id = ? AND escola_id = ? AND status = 'corrigido'
-         ),
-         status = CASE
-           WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND escola_id = ?) = 0 THEN 'pendente'
-           WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND escola_id = ? AND status != 'corrigido') = 0 THEN 'finalizado'
-           ELSE 'em_correcao'
-         END
-       WHERE id = ? AND escola_id = ?`,
-      [arq.lote_id, escola_id, arq.lote_id, escola_id, arq.lote_id, escola_id, arq.lote_id, escola_id]
-    );
+    // 6. Recalcular contadores e status do lote
+    await sincronizarStatusLote(pool, arq.lote_id);
 
     // 7. Tentar remover do Spaces (não-bloqueante)
     try {
@@ -2047,17 +2047,7 @@ router.post("/scan-mobile/confirmar", verificarEscola, async (req, res) => {
 
     // Se temos lote_id, atualizar contadores
     if (lote_id) {
-      await pool.query(
-        `UPDATE gabarito_lotes SET
-          total_corrigidos = (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status = 'corrigido'),
-          status = CASE
-            WHEN (SELECT COUNT(*) FROM gabarito_arquivos WHERE lote_id = ? AND status != 'corrigido') = 0 THEN 'finalizado'
-            ELSE 'em_correcao'
-          END,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?`,
-        [lote_id, lote_id, lote_id]
-      );
+      await sincronizarStatusLote(pool, lote_id);
     }
 
     console.log(`[scan-mobile/confirmar] avaliacao=${avaliacao_id} aluno=${codigoFinal} nota=${nota} by user=${userId}`);
@@ -2648,6 +2638,7 @@ router.patch("/arquivos/:id/ausente", async (req, res) => {
 
     let sessionProgress = null;
     if (arq?.lote_id) {
+      await sincronizarStatusLote(pool, arq.lote_id);
       const [[prog]] = await pool.query(
         `SELECT
            COUNT(*) as total,
@@ -2706,24 +2697,14 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
     let sessionProgress = null;
 
     if (desfazer) {
-      // Reverter anulação
-      const novoStatus = arq.respostas_aluno ? "corrigido" : (arq.codigo_aluno ? "identificado" : "pendente");
-      try {
-        await pool.query(
-          `UPDATE gabarito_arquivos
-           SET status = ?, motivo_anulacao = NULL, anulado_em = NULL, anulado_por = NULL, anulado_por_nome = NULL, anulado_observacao = NULL
-           WHERE id = ?`,
-          [novoStatus, id]
-        );
-      } catch (uErr) {
-        if (uErr.code === 'ER_BAD_FIELD_ERROR') {
-          await pool.query(`UPDATE gabarito_arquivos SET status = ? WHERE id = ?`, [novoStatus, id]);
-        } else {
-          throw uErr;
-        }
-      }
+      // Reverter anulação: só volta para 'corrigido' se já tiver sido efetivamente corrigido antes
+      const jaFoiCorrigido = Boolean(arq.corrigido_em);
+      const novoStatus = jaFoiCorrigido ? "corrigido" : (arq.codigo_aluno ? "identificado" : "pendente");
 
       // Reverter também em gabarito_respostas se existir
+      let notaRestauradaArq = jaFoiCorrigido ? arq.nota : null;
+      let acertosRestauradosArq = jaFoiCorrigido ? arq.acertos : null;
+
       if (arq.avaliacao_id && arq.codigo_aluno) {
         try {
           const [[resp]] = await pool.query(
@@ -2732,34 +2713,59 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
             [arq.avaliacao_id, arq.codigo_aluno, escola_id]
           );
           if (resp) {
-            const notaRestaurada = resp.nota_original != null ? Number(resp.nota_original) : (arq.nota != null ? Number(arq.nota) : 0);
-            const acertosRestaurados = resp.acertos_original != null ? Number(resp.acertos_original) : (arq.acertos != null ? Number(arq.acertos) : 0);
-            await pool.query(
-              `UPDATE gabarito_respostas
-               SET status = 'regular',
-                   nota = ?,
-                   acertos = ?,
-                   motivo_anulacao = NULL,
-                   anulado_em = NULL,
-                   anulado_por = NULL,
-                   anulado_por_nome = NULL,
-                   anulado_observacao = NULL,
-                   nota_original = NULL,
-                   acertos_original = NULL
-               WHERE id = ?`,
-              [notaRestaurada, acertosRestaurados, resp.id]
-            );
+            if (!jaFoiCorrigido && resp.nota_original == null) {
+              // Foi criado apenas como placeholder 0.00 na anulação pré-correção -> remove para permitir correção limpa
+              await pool.query(`DELETE FROM gabarito_respostas WHERE id = ?`, [resp.id]);
+            } else {
+              const notaRestaurada = resp.nota_original != null ? Number(resp.nota_original) : (arq.nota != null ? Number(arq.nota) : 0);
+              const acertosRestaurados = resp.acertos_original != null ? Number(resp.acertos_original) : (arq.acertos != null ? Number(arq.acertos) : 0);
+              notaRestauradaArq = notaRestaurada;
+              acertosRestauradosArq = acertosRestaurados;
+              await pool.query(
+                `UPDATE gabarito_respostas
+                 SET status = 'regular',
+                     nota = ?,
+                     acertos = ?,
+                     motivo_anulacao = NULL,
+                     anulado_em = NULL,
+                     anulado_por = NULL,
+                     anulado_por_nome = NULL,
+                     anulado_observacao = NULL,
+                     nota_original = NULL,
+                     acertos_original = NULL
+                 WHERE id = ?`,
+                [notaRestaurada, acertosRestaurados, resp.id]
+              );
+            }
           }
         } catch (respErr) {
           console.warn("[ANULAR-ARQUIVO] Erro ao sincronizar gabarito_respostas no desfazer:", respErr.message);
         }
       }
+
+      try {
+        await pool.query(
+          `UPDATE gabarito_arquivos
+           SET status = ?, nota = ?, acertos = ?,
+               motivo_anulacao = NULL, anulado_em = NULL, anulado_por = NULL, anulado_por_nome = NULL, anulado_observacao = NULL
+           WHERE id = ?`,
+          [novoStatus, notaRestauradaArq, acertosRestauradosArq, id]
+        );
+      } catch (uErr) {
+        if (uErr.code === 'ER_BAD_FIELD_ERROR') {
+          await pool.query(`UPDATE gabarito_arquivos SET status = ?, nota = ?, acertos = ? WHERE id = ?`, [novoStatus, notaRestauradaArq, acertosRestauradosArq, id]);
+        } else {
+          throw uErr;
+        }
+      }
     } else {
-      // Anular gabarito
+      // Anular gabarito (zera nota/acertos no arquivo e garante registro 0.00 em gabarito_respostas)
       try {
         await pool.query(
           `UPDATE gabarito_arquivos
            SET status = 'anulado',
+               nota = 0,
+               acertos = 0,
                motivo_anulacao = ?,
                anulado_em = NOW(),
                anulado_por = ?,
@@ -2770,13 +2776,13 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
         );
       } catch (uErr) {
         if (uErr.code === 'ER_BAD_FIELD_ERROR') {
-          await pool.query(`UPDATE gabarito_arquivos SET status = 'anulado' WHERE id = ?`, [id]);
+          await pool.query(`UPDATE gabarito_arquivos SET status = 'anulado', nota = 0, acertos = 0 WHERE id = ?`, [id]);
         } else {
           throw uErr;
         }
       }
 
-      // Sincronizar ou criar registro anulado em gabarito_respostas
+      // Sincronizar OU criar registro anulado (nota = 0.00) em gabarito_respostas para exportação ao Diário
       if (arq.avaliacao_id && arq.codigo_aluno) {
         try {
           const [[resp]] = await pool.query(
@@ -2803,6 +2809,40 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
                    acertos_original = ?
                WHERE id = ?`,
               [motivo, usuarioId, usuarioNome, observacao || null, notaOrig, acertosOrig, resp.id]
+            );
+          } else {
+            // Aluno anulado antes de ter sido corrigido: insere linha 0.00 p/ constar nos resultados e na importação do Diário
+            const [[avMeta]] = await pool.query(
+              `SELECT num_questoes FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?`,
+              [arq.avaliacao_id, escola_id]
+            );
+            const totalQ = Number(avMeta?.num_questoes) || 10;
+            const notaOrigArq = arq.corrigido_em && arq.nota != null ? arq.nota : null;
+            const acertosOrigArq = arq.corrigido_em && arq.acertos != null ? arq.acertos : null;
+
+            await pool.query(
+              `INSERT INTO gabarito_respostas
+                 (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
+                  respostas_aluno, acertos, total_questoes, nota, status,
+                  motivo_anulacao, anulado_em, anulado_por, anulado_por_nome, anulado_observacao,
+                  nota_original, acertos_original, origem)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 0.00, 'anulado', ?, NOW(), ?, ?, ?, ?, ?, 'omr')`,
+              [
+                arq.avaliacao_id,
+                escola_id,
+                arq.codigo_aluno,
+                arq.nome_aluno || arq.codigo_aluno,
+                arq.turma_id || null,
+                arq.turma_nome || null,
+                arq.respostas_aluno || JSON.stringify([]),
+                totalQ,
+                motivo,
+                usuarioId,
+                usuarioNome,
+                observacao || null,
+                notaOrigArq,
+                acertosOrigArq,
+              ]
             );
           }
         } catch (respErr) {
@@ -2867,8 +2907,9 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
       }
     }
 
-    // Progresso da sessão
+    // Progresso da sessão + sincronização do status do lote ('finalizado' se restarem apenas corrigidos/anulados/ausentes)
     if (arq?.lote_id) {
+      await sincronizarStatusLote(pool, arq.lote_id);
       const [[prog]] = await pool.query(
         `SELECT
            COUNT(*) as total,
@@ -2891,7 +2932,7 @@ router.patch("/arquivos/:id/anular", async (req, res) => {
     res.json({
       ok: true,
       desfazer,
-      status: desfazer ? (arq.respostas_aluno ? "corrigido" : "identificado") : "anulado",
+      status: desfazer ? (arq.corrigido_em ? "corrigido" : (arq.codigo_aluno ? "identificado" : "pendente")) : "anulado",
       motivo_anulacao: desfazer ? null : motivo,
       sessionProgress,
     });
