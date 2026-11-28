@@ -30,17 +30,33 @@ const SPACES_PUBLIC_BASE = String(
 
 const router = Router();
 
-// ─── Constantes do Layout OMR ────────────────────────────────────────────────
+// ─── Constantes do Layout OMR v2.0 ───────────────────────────────────────────
 // Todas as dimensões em pontos (1pt = 1/72 polegada)
 // A4 = 595.28 x 841.89 pt
+// NOTA CRÍTICA DE RETROCOMPATIBILIDADE:
+//   Os centros das 4 marcas de canto permanecem EXATAMENTE em (30, 30), (565.28, 30),
+//   (30, 811.89) e (565.28, 811.89) (offset de centro = 30pt), mantendo 100% de
+//   compatibilidade geométrica entre folhas v1 e v2.
 
-const MARCA_SIZE = 12;          // Tamanho da marca de registro (quadrado preto)
-const MARCA_MARGIN = 24;        // Distância da marca à borda da página
-const QR_SIZE = 80;             // Tamanho do QR Code
-const BUBBLE_RADIUS = 6.5;     // Raio da bolha (≈ 9mm diâmetro impresso)
-const BUBBLE_GAP_X = 32;       // Espaçamento horizontal entre bolhas
+const MARCA_CENTER = 30;        // Centro exato das 4 marcas de registro a partir da borda (24 + 12/2 = 30pt)
+const MARCA_SIZE = 14;          // Quadrado sólido 14x14pt (+36% área preta vs v1, mesmo centro 30pt)
+const MARCA_MARGIN = MARCA_CENTER - MARCA_SIZE / 2; // 23pt da borda -> centro cravado em 30.0pt
+const ANCHOR_TL_CX = 56;        // Âncora assimétrica anti-inversão exclusiva no canto Superior-Esquerdo (TL)
+const ANCHOR_TL_CY = 30;
+const ANCHOR_TL_SIZE = 8;       // Quadrado satélite 8x8pt (prova física de orientação 0°/90°/180°/270°)
+const QR_SIZE = 88;             // QR Code ampliado (88pt) com ECC=H (30% reconstrução) e quiet-zone de 3 módulos
+const BUBBLE_RADIUS = 6.5;      // Raio da bolha (≈ 4.6mm impresso)
+const BUBBLE_GAP_X = 32;        // Espaçamento horizontal entre bolhas
 const ROW_HEIGHT = 24;          // Altura de cada linha de questão
 const COL_GAP = 20;             // Gap entre colunas de questões
+
+// Timing Marks (sincronismo sub-pixel linha a linha e coluna a coluna)
+const TIMING_ROW_W = 5.5;       // Largura do traço lateral de cada questão
+const TIMING_ROW_H = 3.6;       // Altura do traço lateral de cada questão
+const TIMING_ROW_DX = -8.5;     // Centro X do traço relativo a colX (a esquerda da borda colX - 4)
+const TIMING_COL_W = 3.6;       // Largura do traço inferior de cada coluna de alternativa
+const TIMING_COL_H = 5.0;       // Altura do traço inferior de cada coluna de alternativa
+const TIMING_COL_DY = 6.5;      // Centro Y abaixo de (startY + alturaTotal)
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -95,13 +111,16 @@ async function buscarEscola(escolaId) {
   return rows[0] || { nome: "Escola", apelido: "" };
 }
 
-// Gera QR Code como Buffer PNG
+// Gera QR Code enxuto de alta tolerância a danos (ECC = H 30% de reconstrução Reed-Solomon,
+// ou Q 25% caso uma prova mista tenha string longa de faixas, preservando módulos largos >= 0.72mm)
 async function gerarQRBuffer(dados) {
-  return QRCode.toBuffer(JSON.stringify(dados), {
-    errorCorrectionLevel: "M",
+  const payloadStr = JSON.stringify(dados);
+  const eccLevel = Buffer.byteLength(payloadStr) <= 58 ? "H" : "Q";
+  return QRCode.toBuffer(payloadStr, {
+    errorCorrectionLevel: eccLevel,
     type: "png",
-    width: QR_SIZE * 3, // 3x para boa resolução
-    margin: 1,
+    width: QR_SIZE * 6, // 528x528px ultra-nítido sem serrilhado cinza
+    margin: 3,          // Quiet-zone padrão ISO (evita interferência da moldura/foto ao lado)
     color: { dark: "#000000", light: "#ffffff" },
   });
 }
@@ -274,12 +293,11 @@ async function gerarPdfGabarito(res, {
     // Busca foto do aluno (com LGPD: só se tiver consentimento)
     const fotoBuffer = await buscarFotoBuffer(aluno.foto_url || null);
 
-    // Gerar QR Code com dados do aluno + metadados compactos do formato OMR
+    // Gerar QR Code v2 enxuto (~38-42 bytes ASCII puros -> módulos quase 2x mais robustos + ECC=H 30%)
+    // Mantém 100% dos campos consumidos pelo EDUCA-SCAN mobile (c), backend (c, t, v) e OMR (q, n, f, ce)
     const qrData = {
-      c: codigo,                                            // código do aluno
+      c: codigo,                                            // código do aluno (RE)
       t: turmaId,                                           // ID da turma DO ALUNO
-      e: escola.id || "",                                   // ID da escola
-      a: String(descricao || "AVALIACAO").slice(0, 36),     // título compacto (preserva baixa densidade do QR)
       q: nQ,                                                // total de questões
       n: nA,                                                // total de colunas de bolhas
       ...(avaliacaoId ? { v: Number(avaliacaoId) } : {}),
@@ -327,30 +345,39 @@ function renderPaginaOMR(doc, opts) {
   const contentW = pageW - mL - mR;
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 1. MARCAS DE REGISTRO (4 cantos) — quadrados pretos sólidos
+  // 1. MARCAS DE REGISTRO (4 cantos centrados em 30pt) + ÂNCORA ASSIMÉTRICA TL
   // ═══════════════════════════════════════════════════════════════════════════
   const marcas = [
-    { x: MARCA_MARGIN, y: MARCA_MARGIN },                                           // Top-left
-    { x: pageW - MARCA_MARGIN - MARCA_SIZE, y: MARCA_MARGIN },                      // Top-right
-    { x: MARCA_MARGIN, y: pageH - MARCA_MARGIN - MARCA_SIZE },                      // Bottom-left
-    { x: pageW - MARCA_MARGIN - MARCA_SIZE, y: pageH - MARCA_MARGIN - MARCA_SIZE }, // Bottom-right
+    { x: MARCA_MARGIN, y: MARCA_MARGIN },                                           // Top-left (centro 30, 30)
+    { x: pageW - MARCA_MARGIN - MARCA_SIZE, y: MARCA_MARGIN },                      // Top-right (centro W-30, 30)
+    { x: MARCA_MARGIN, y: pageH - MARCA_MARGIN - MARCA_SIZE },                      // Bottom-left (centro 30, H-30)
+    { x: pageW - MARCA_MARGIN - MARCA_SIZE, y: pageH - MARCA_MARGIN - MARCA_SIZE }, // Bottom-right (centro W-30, H-30)
   ];
   marcas.forEach(({ x, y }) => {
     doc.rect(x, y, MARCA_SIZE, MARCA_SIZE).fill("#000000");
   });
 
+  // Satélite assimétrico exclusivo ao lado da marca Top-Left (56, 30) -> trava física anti-inversão 180°/90°
+  doc.rect(
+    ANCHOR_TL_CX - ANCHOR_TL_SIZE / 2,
+    ANCHOR_TL_CY - ANCHOR_TL_SIZE / 2,
+    ANCHOR_TL_SIZE,
+    ANCHOR_TL_SIZE
+  ).fill("#000000");
+
   let y = mT + 8;
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 2. QR CODE (canto superior direito)
+  // 2. QR CODE DE ALTA TOLERÂNCIA (ECC=H, quiet-zone=3, canto superior direito)
+  //    NOTA: usa qrY independente para preservar startY = 184.33pt cravado!
   // ═══════════════════════════════════════════════════════════════════════════
-  const qrX = pageW - mR - QR_SIZE - 4;
-  const qrY = y;
+  const qrX = pageW - mR - QR_SIZE;
+  const qrY = mT + 4;
   doc.image(qrBuffer, qrX, qrY, { width: QR_SIZE, height: QR_SIZE });
 
   // Label do QR
-  doc.font("Helvetica").fontSize(5.5).fillColor("#999");
-  doc.text("LEITURA AUTOMÁTICA", qrX, qrY + QR_SIZE + 2, { width: QR_SIZE, align: "center" });
+  doc.font("Helvetica").fontSize(5.2).fillColor("#999");
+  doc.text("LEITURA AUTOMÁTICA", qrX, qrY + QR_SIZE + 1, { width: QR_SIZE, align: "center", lineBreak: false });
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 2b. FOTO DO ALUNO — posicionada à esquerda do QR Code, com moldura premium
@@ -445,7 +472,7 @@ function renderPaginaOMR(doc, opts) {
   y += 16;
 
   // Linha divisória
-  const linha2FimX = y < (qrY + QR_SIZE + 16) ? linhaFimX : (pageW - mR);
+  const linha2FimX = y < (qrY + QR_SIZE + 8) ? linhaFimX : (pageW - mR);
   doc.moveTo(mL, y).lineTo(linha2FimX, y).strokeColor("#000").lineWidth(0.5).stroke();
   y += 8;
 
@@ -534,7 +561,7 @@ function renderPaginaOMR(doc, opts) {
 
   doc.font("Helvetica").fontSize(5.5).fillColor("#aaa");
   doc.text(
-    `EDUCA.MELHOR — Sistema de Correção Automática — ${nQ} questões · ${resumoFormato} · Modelo: ${modelo} — Gerado em ${new Date().toLocaleDateString("pt-BR")}`,
+    `EDUCA.MELHOR — Sistema de Correção Automática (OMR v2) — ${nQ} questões · ${resumoFormato} · Modelo: ${modelo} — Gerado em ${new Date().toLocaleDateString("pt-BR")}`,
     mL, footerY + 4, { width: contentW, align: "center" }
   );
 }
@@ -643,11 +670,21 @@ function renderGradeOMR(doc, { startX, startY, contentW, nQ, nA, letras, formato
     for (let q = qStart; q <= qEnd; q++) {
       const isRowCE = formato === "certo_errado" || (ceSet && ceSet.has(q));
 
-      // Fundo zebrado (para legibilidade)
+      // Fundo zebrado suave (alta alvura para zerar ruído óptico nas bolhas vazias)
       if ((q - qStart) % 2 === 0) {
         doc.rect(colX - 2, y - 2, numLabelW + nA * bubbleGapX + 12, rowHeight)
-          .fill("#f5f5f5").fillColor("#000");
+          .fill("#f7f8fa").fillColor("#000");
       }
+
+      const rowCenterY = y + rowHeight / 2;
+
+      // ── TIMING MARK LATERAL DA LINHA (sincronismo sub-pixel Y imune a curvatura do papel) ──
+      doc.rect(
+        colX + TIMING_ROW_DX - TIMING_ROW_W / 2,
+        rowCenterY - TIMING_ROW_H / 2,
+        TIMING_ROW_W,
+        TIMING_ROW_H
+      ).fill("#000000");
 
       // Número da questão (centralizado verticalmente na linha)
       doc.font("Helvetica-Bold").fontSize(qFontSize).fillColor("#000");
@@ -659,14 +696,14 @@ function renderGradeOMR(doc, { startX, startY, contentW, nQ, nA, letras, formato
         const mostrarRotuloInline = formato === "mista" && !colSomenteCE && bubbleGapX >= 20;
         for (let a = 0; a < 2; a++) {
           const cx = colX + numLabelW + a * bubbleGapX + bubbleGapX / 2;
-          const cy = y + rowHeight / 2;
+          const cy = rowCenterY;
 
           doc.circle(cx, cy, bubbleRadius)
-            .lineWidth(1.0)
-            .strokeColor("#555")
+            .lineWidth(1.1)
+            .strokeColor("#404040")
             .stroke();
 
-          // Rótulo externo "C" e "E" fora do círculo (preserva interior 100% branco p/ mediana OMR)
+          // Rótulo externo "C" e "E" fora do círculo (preserva interior 100% branco p/ OMR)
           if (mostrarRotuloInline) {
             const lblSize = bubbleGapX >= 26 ? 6.2 : 5.5;
             doc.font("Helvetica-Bold").fontSize(lblSize).fillColor("#333");
@@ -679,11 +716,11 @@ function renderGradeOMR(doc, { startX, startY, contentW, nQ, nA, letras, formato
         // Questão Múltipla Escolha: nA bolhas vazias normais
         for (let a = 0; a < nA; a++) {
           const cx = colX + numLabelW + a * bubbleGapX + bubbleGapX / 2;
-          const cy = y + rowHeight / 2;
+          const cy = rowCenterY;
 
           doc.circle(cx, cy, bubbleRadius)
-            .lineWidth(1.0)
-            .strokeColor("#555")
+            .lineWidth(1.1)
+            .strokeColor("#404040")
             .stroke();
         }
       }
@@ -697,6 +734,19 @@ function renderGradeOMR(doc, { startX, startY, contentW, nQ, nA, letras, formato
       .lineWidth(0.8)
       .strokeColor("#000")
       .stroke();
+
+    // ── TIMING MARKS INFERIORES DE COLUNA (sincronismo sub-pixel X de cada alternativa) ──
+    const nTimingCols = colSomenteCE ? 2 : nA;
+    const timingColCenterY = startY + alturaTotal + TIMING_COL_DY;
+    for (let a = 0; a < nTimingCols; a++) {
+      const cxTick = colX + numLabelW + a * bubbleGapX + bubbleGapX / 2;
+      doc.rect(
+        cxTick - TIMING_COL_W / 2,
+        timingColCenterY - TIMING_COL_H / 2,
+        TIMING_COL_W,
+        TIMING_COL_H
+      ).fill("#000000");
+    }
   }
 }
 
@@ -875,17 +925,24 @@ router.post("/gerar-individual", async (req, res) => {
 router.get("/layout-info", (_req, res) => {
   res.json({
     ok: true,
+    versaoLayout: "2.0",
     unidade: "pontos (1pt = 1/72 polegada)",
     pagina: { largura: 595.28, altura: 841.89 },
     marcas: {
       tamanho: MARCA_SIZE,
       margem: MARCA_MARGIN,
+      centroOffset: MARCA_CENTER,
+      ancoraTopLeft: { cx: ANCHOR_TL_CX, cy: ANCHOR_TL_CY, tamanho: ANCHOR_TL_SIZE },
       posicoes: {
         topLeft:     { x: MARCA_MARGIN, y: MARCA_MARGIN },
         topRight:    { x: 595.28 - MARCA_MARGIN - MARCA_SIZE, y: MARCA_MARGIN },
         bottomLeft:  { x: MARCA_MARGIN, y: 841.89 - MARCA_MARGIN - MARCA_SIZE },
         bottomRight: { x: 595.28 - MARCA_MARGIN - MARCA_SIZE, y: 841.89 - MARCA_MARGIN - MARCA_SIZE },
       },
+    },
+    timingMarks: {
+      linha: { dxCol: TIMING_ROW_DX, largura: TIMING_ROW_W, altura: TIMING_ROW_H },
+      coluna: { dyAbaixoGrade: TIMING_COL_DY, largura: TIMING_COL_W, altura: TIMING_COL_H },
     },
     bolhas: {
       raio: BUBBLE_RADIUS,
@@ -896,8 +953,10 @@ router.get("/layout-info", (_req, res) => {
     },
     qrCode: {
       tamanho: QR_SIZE,
+      correcaoErro: "H (30%) / Q (25%)",
+      quietZoneModulos: 3,
       posicao: "canto superior direito",
-      dados: "JSON com: c (código aluno), t (turma_id), e (escola_id), a (avaliação), q (questões), n (alternativas)",
+      dados: "JSON enxuto: c (código aluno), t (turma_id), q (questões), n (alternativas), v (avaliacao_id), f/ce (opcional)",
     },
   });
 });
