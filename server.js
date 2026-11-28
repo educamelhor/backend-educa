@@ -1149,6 +1149,32 @@ async function bootstrap() {
     console.warn("[MIGRATION] Aviso na auto-cura de lotes anulados (não crítico):", healErr.message);
   }
 
+  // [2026-11-28 Fase 1 OMR v4.0] Colunas de telemetria e avisos ópticos em gabarito_arquivos
+  try {
+    const [colsArqOmr] = await pool.query(`
+      SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'gabarito_arquivos'
+        AND COLUMN_NAME IN ('avisos_omr', 'confianca_omr', 'metodo_identificacao')
+    `);
+    const existArqOmr = new Set(colsArqOmr.map((c) => c.COLUMN_NAME));
+    const addArqOmr = [];
+    if (!existArqOmr.has("avisos_omr")) {
+      addArqOmr.push(`ADD COLUMN avisos_omr JSON DEFAULT NULL COMMENT 'Avisos ópticos por questão (marcacao_leve, possivel_rasura, multiplas_marcacoes, nenhuma_marcacao)'`);
+    }
+    if (!existArqOmr.has("confianca_omr")) {
+      addArqOmr.push(`ADD COLUMN confianca_omr DECIMAL(5,2) DEFAULT NULL COMMENT 'Percentual de confiança óptica OMR v4.0'`);
+    }
+    if (!existArqOmr.has("metodo_identificacao")) {
+      addArqOmr.push(`ADD COLUMN metodo_identificacao VARCHAR(40) DEFAULT NULL COMMENT 'Origem da leitura (qr_omr_v4, ocr_cabecalho, manual, omr_v4_auto)'`);
+    }
+    if (addArqOmr.length > 0) {
+      await pool.query(`ALTER TABLE gabarito_arquivos ${addArqOmr.join(", ")}`);
+      console.log("[MIGRATION] Colunas OMR v4.0 (avisos_omr, confianca_omr, metodo_identificacao) garantidas em gabarito_arquivos ✅");
+    }
+  } catch (omrColErr) {
+    console.warn("[MIGRATION] Aviso ao adicionar colunas OMR v4.0 em gabarito_arquivos (não crítico):", omrColErr.message);
+  }
+
 
   // ─────────────────────────────────────────────────────────────────────────────
   // [2026-05-01] Banco Global de Questões — correta_texto + temas + tabelas

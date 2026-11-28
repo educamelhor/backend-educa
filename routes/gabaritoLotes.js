@@ -16,11 +16,272 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import FormData from "form-data";
 import fetch from "node-fetch";
+import axios from "axios";
+import sharp from "sharp";
 import pool from "../db.js";
 import { uploadFileBufferToSpaces, downloadBufferFromSpaces } from "../storage/spacesUpload.js";
 import { normalizarConfigFormato, calcularCorrecaoGabarito } from "../utils/gabaritoScoring.js";
 
 const router = Router();
+
+/**
+ * Executa tarefas assíncronas com limite estrito de concorrência (ex: 4 folhas em paralelo).
+ */
+async function runWithConcurrency(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function normalizarTextoSimples(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Carrega hints de formato (nQ, nA, f, ce) de uma avaliação 1 única vez por lote.
+ */
+async function carregarHintsAvaliacaoOMR(avaliacaoId, escolaId) {
+  if (!avaliacaoId) return null;
+  try {
+    const [[av]] = await pool.query(
+      `SELECT num_questoes, num_alternativas, formato_questoes, questoes_ce
+       FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?`,
+      [avaliacaoId, escolaId]
+    );
+    if (!av) return null;
+    const fmt = normalizarConfigFormato({
+      formato_questoes: av.formato_questoes,
+      questoes_ce: av.questoes_ce,
+      num_questoes: av.num_questoes,
+    });
+    const nQ = Number(av.num_questoes) || 25;
+    const nA = fmt.formato === "certo_errado" ? 2 : (Number(av.num_alternativas) || 4);
+    return {
+      nQ: String(nQ),
+      nA: String(nA),
+      f: fmt.formato === "certo_errado" ? "CE" : (fmt.formato === "mista" ? "M" : null),
+      ce: fmt.formato === "mista" ? (fmt.ceCompacto || null) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function aplicarHintsNoForm(form, hints) {
+  if (!hints) return;
+  if (hints.nQ) form.append("nQ", hints.nQ);
+  if (hints.nA) form.append("nA", hints.nA);
+  if (hints.f) form.append("f", hints.f);
+  if (hints.ce) form.append("ce", hints.ce);
+}
+
+/**
+ * Passe Único OMR v4.0 (/analisar-gabarito) com fallback automático para (/crop-gabarito + /corrigir-bolhas)
+ * caso o container Python esteja em meio a rolling deploy.
+ */
+async function executarAnaliseOMRUnificada({
+  fileBuffer,
+  filename,
+  hints = null,
+  omrUrl,
+  returnAligned = false,
+  includeDebug = false,
+  timeoutMs = 45000,
+}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const form = new FormData();
+    form.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
+    aplicarHintsNoForm(form, hints);
+    if (returnAligned) form.append("return_aligned", "1");
+    if (includeDebug) form.append("include_debug", "1");
+
+    const resp = await fetch(`${omrUrl}/analisar-gabarito`, {
+      method: "POST",
+      body: form,
+      headers: form.getHeaders(),
+      signal: controller.signal,
+    });
+
+    if (resp.ok) {
+      return await resp.json();
+    }
+
+    // Fallback rolling-deploy: se /analisar-gabarito ainda não existir (404), usa rota legada
+    if (resp.status === 404) {
+      const formCrop = new FormData();
+      formCrop.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
+      const respCrop = await fetch(`${omrUrl}/crop-gabarito`, {
+        method: "POST",
+        body: formCrop,
+        headers: formCrop.getHeaders(),
+      });
+      if (!respCrop.ok) {
+        const errTxt = await respCrop.text().catch(() => "");
+        throw new Error(`Falha no alinhamento legado (${respCrop.status}): ${errTxt.slice(0, 120)}`);
+      }
+      const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
+      const formBolhas = new FormData();
+      formBolhas.append("file", cropBuffer, { filename: "crop.png" });
+      aplicarHintsNoForm(formBolhas, hints);
+      const respBolhas = await fetch(`${omrUrl}/corrigir-bolhas`, {
+        method: "POST",
+        body: formBolhas,
+        headers: formBolhas.getHeaders(),
+      });
+      if (!respBolhas.ok) {
+        throw new Error(`Falha na leitura de bolhas legada (${respBolhas.status})`);
+      }
+      const bolhasData = await respBolhas.json();
+      return {
+        ...bolhasData,
+        alignedJpgBase64: returnAligned ? cropBuffer.toString("base64") : undefined,
+      };
+    }
+
+    const errBody = await resp.text().catch(() => "");
+    throw new Error(`OMR retornou HTTP ${resp.status}: ${errBody.slice(0, 160)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Contingência automática (Tier 2): acionada EXCLUSIVAMENTE quando o QR Code está fisicamente
+ * rasgado/grampeado/ilegível após toda a cascata Python (zxing-cpp + pyzbar + OpenCV).
+ * Recorta os 30% superiores do cabeçalho e usa o Azure Computer Vision (já ativo em ocr.js)
+ * para cruzar RE ou Nome contra a lista fechada de alunos da turma.
+ */
+async function identificarAlunoViaOCRFallback({
+  rawBuffer,
+  alignedJpgBase64,
+  alunosTurma = [],
+  escolaId,
+}) {
+  const endpoint = process.env.AZURE_CV_ENDPOINT?.replace(/\/+$/, "");
+  const apiKey = process.env.AZURE_CV_KEY;
+  if (!endpoint || !apiKey) return null;
+
+  try {
+    let sourceImg = alignedJpgBase64 ? Buffer.from(alignedJpgBase64, "base64") : rawBuffer;
+    if (!sourceImg || sourceImg.subarray(0, 5).toString() === "%PDF-") {
+      return null;
+    }
+
+    const meta = await sharp(sourceImg).metadata();
+    if (meta?.width && meta?.height) {
+      const cropH = Math.max(80, Math.round(meta.height * 0.30));
+      sourceImg = await sharp(sourceImg)
+        .extract({ left: 0, top: 0, width: meta.width, height: cropH })
+        .jpeg({ quality: 88 })
+        .toBuffer();
+    }
+
+    const { data } = await axios.post(
+      `${endpoint}/vision/v3.2/ocr?language=pt&detectOrientation=true`,
+      sourceImg,
+      {
+        headers: {
+          "Ocp-Apim-Subscription-Key": apiKey,
+          "Content-Type": "image/jpeg",
+        },
+        timeout: 10000,
+      }
+    );
+
+    const linhas = [];
+    for (const region of data?.regions || []) {
+      for (const line of region.lines || []) {
+        linhas.push((line.words || []).map((w) => w.text).join(" "));
+      }
+    }
+    const textoOcr = linhas.join("\n");
+    if (!textoOcr) return null;
+
+    // 1) Tentar match exato por código RE (priorizando os matriculados na turma)
+    const reMatches = [...textoOcr.matchAll(/\b(\d{4,10})\b/g)].map((m) => m[1]);
+    const mapaTurmaPorCodigo = new Map(alunosTurma.map((a) => [String(a.codigo).trim(), a]));
+    for (const candRe of reMatches) {
+      if (mapaTurmaPorCodigo.has(candRe)) {
+        const hit = mapaTurmaPorCodigo.get(candRe);
+        return {
+          codigo_aluno: String(hit.codigo),
+          nome_aluno: hit.estudante,
+          turma_id: hit.turma_id || null,
+          metodo: "ocr_cabecalho_re",
+        };
+      }
+    }
+
+    // Se havia "RE:" explícito e o aluno pertence a outra turma da mesma escola
+    const explicitRe = textoOcr.match(/(?:RE|MATR[IÍ]CULA|C[ÓO]DIGO)\s*[:\-–]?\s*(\d{5,10})/i);
+    if (explicitRe?.[1]) {
+      const [rowsEsc] = await pool.query(
+        "SELECT codigo, estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1",
+        [explicitRe[1], escolaId]
+      );
+      if (rowsEsc.length > 0) {
+        return {
+          codigo_aluno: String(rowsEsc[0].codigo),
+          nome_aluno: rowsEsc[0].estudante,
+          turma_id: rowsEsc[0].turma_id || null,
+          metodo: "ocr_cabecalho_re",
+        };
+      }
+    }
+
+    // 2) Tentar match pelo nome impresso em "ALUNO: NOME COMPLETO" restrito aos alunos da turma
+    if (alunosTurma.length > 0) {
+      const textoNorm = normalizarTextoSimples(textoOcr);
+      let melhorAluno = null;
+      let melhorScore = 0;
+      let empate = false;
+
+      for (const al of alunosTurma) {
+        const nomeNorm = normalizarTextoSimples(al.estudante);
+        const tokens = nomeNorm.split(" ").filter((t) => t.length >= 3);
+        if (tokens.length < 2) continue;
+        const hits = tokens.filter((t) => textoNorm.includes(t)).length;
+        const ratio = hits / tokens.length;
+        if (ratio >= 0.80 && hits >= 2) {
+          if (ratio > melhorScore) {
+            melhorScore = ratio;
+            melhorAluno = al;
+            empate = false;
+          } else if (ratio === melhorScore) {
+            empate = true;
+          }
+        }
+      }
+
+      if (melhorAluno && !empate) {
+        return {
+          codigo_aluno: String(melhorAluno.codigo),
+          nome_aluno: melhorAluno.estudante,
+          turma_id: melhorAluno.turma_id || null,
+          metodo: "ocr_cabecalho_nome",
+        };
+      }
+    }
+  } catch (ocrErr) {
+    console.warn("[OCR-FALLBACK] Aviso na contingência de cabeçalho:", ocrErr?.message || ocrErr);
+  }
+  return null;
+}
 
 /**
  * Sincroniza contadores e status do lote:
@@ -171,17 +432,71 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
     }
 
     // Registrar cada arquivo — upload para DigitalOcean Spaces
+    // Se um arquivo PDF multipágina for enviado (ex: scanner ADF da secretaria gerou 1 PDF com toda a turma),
+    // desmembra automaticamente cada página em um registro individual de gabarito_arquivos!
+    const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
     const escolaApelido = await getEscolaApelido(escola_id);
     const arquivos = [];
     for (const file of req.files) {
       const ext = path.extname(file.originalname);
+      const extLower = ext.toLowerCase();
       const base = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, "_");
+
+      // Verificar se é PDF multipágina para desmembrar
+      if (extLower === ".pdf" && file.buffer?.subarray(0, 5).toString() === "%PDF-") {
+        try {
+          const formSplit = new FormData();
+          formSplit.append("file", file.buffer, { filename: file.originalname });
+          const splitResp = await fetch(`${OMR_URL}/split-pdf`, {
+            method: "POST",
+            body: formSplit,
+            headers: formSplit.getHeaders(),
+            signal: AbortSignal.timeout(45000),
+          });
+          if (splitResp.ok) {
+            const splitJson = await splitResp.json();
+            if (splitJson?.pageCount > 1 && Array.isArray(splitJson.pages) && splitJson.pages.length > 1) {
+              console.log(`[upload] PDF multipágina "${file.originalname}" desmembrado em ${splitJson.pages.length} folhas individuais`);
+              for (let pIdx = 0; pIdx < splitJson.pages.length; pIdx++) {
+                const pageBuffer = Buffer.from(splitJson.pages[pIdx], "base64");
+                const padNum = String(pIdx + 1).padStart(2, "0");
+                const pageOrigName = `${path.basename(file.originalname, ext)}_pag${padNum}.jpg`;
+                const pageFilename = `${Date.now()}_${base}_pag${padNum}.jpg`;
+                const pageObjectKey = `uploads/${escolaApelido}/gabaritos/${finalLoteId}/${pageFilename}`;
+
+                const uploadedPage = await uploadFileBufferToSpaces({
+                  buffer: pageBuffer,
+                  contentType: "image/jpeg",
+                  objectKey: pageObjectKey,
+                });
+
+                const [arqResultPage] = await pool.query(
+                  `INSERT INTO gabarito_arquivos (lote_id, escola_id, arquivo_nome, arquivo_path)
+                   VALUES (?, ?, ?, ?)`,
+                  [finalLoteId, escola_id, pageOrigName, pageObjectKey]
+                );
+                arquivos.push({
+                  id: arqResultPage.insertId,
+                  arquivo_nome: pageOrigName,
+                  arquivo_path: pageObjectKey,
+                  spaces_url: uploadedPage.publicUrl,
+                  status: "pendente",
+                });
+              }
+              continue; // já processou todas as páginas deste PDF
+            }
+          }
+        } catch (splitErr) {
+          console.warn(`[upload] Aviso ao checar PDF multipágina (${file.originalname}):`, splitErr.message);
+        }
+      }
+
       const filename = `${Date.now()}_${base}${ext}`;
       const objectKey = `uploads/${escolaApelido}/gabaritos/${finalLoteId}/${filename}`;
 
       // Detectar MIME type
       const mimeMap = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".pdf": "application/pdf" };
-      const contentType = mimeMap[ext.toLowerCase()] || "application/octet-stream";
+      const contentType = mimeMap[extLower] || "application/octet-stream";
 
       // Upload para Spaces
       const uploaded = await uploadFileBufferToSpaces({
@@ -204,11 +519,13 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
       });
     }
 
+    await sincronizarStatusLote(pool, finalLoteId);
+
     res.status(201).json({
       success: true,
       lote_id: finalLoteId,
       turma_nome: turma_nome.trim(),
-      total_arquivos: req.files.length,
+      total_arquivos: arquivos.length,
       arquivos,
     });
   } catch (err) {
@@ -217,17 +534,206 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
   }
 });
 
+/**
+ * Carrega a lista de alunos ativos da turma de um lote para lookup em memória e contingência OCR.
+ */
+async function carregarAlunosTurmaDoLote(turmaNome, escolaId) {
+  if (!turmaNome) return [];
+  try {
+    let [turmaRows] = await pool.query(
+      "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome = ? LIMIT 1",
+      [escolaId, turmaNome]
+    );
+    if (turmaRows.length === 0) {
+      [turmaRows] = await pool.query(
+        "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome LIKE ? LIMIT 1",
+        [escolaId, `%${turmaNome}%`]
+      );
+    }
+    if (turmaRows.length === 0) return [];
+    const turmaId = turmaRows[0].id;
+    const [alunos] = await pool.query(
+      "SELECT id, estudante, codigo, turma_id FROM alunos WHERE turma_id = ? AND escola_id = ? AND status = 'ativo'",
+      [turmaId, escolaId]
+    );
+    return alunos || [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Processa uma lista de arquivos do lote em paralelo (concorrência = 4) usando o Passe Único OMR v4.0
+ * e contingência automática via Azure OCR no cabeçalho quando o QR Code estiver fisicamente danificado.
+ */
+async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) {
+  const [[loteMeta]] = await pool.query(
+    `SELECT avaliacao_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?`,
+    [loteId, escolaId]
+  );
+  const loteAvaliacaoId = loteMeta?.avaliacao_id || null;
+  const hints = await carregarHintsAvaliacaoOMR(loteAvaliacaoId, escolaId);
+  const alunosTurma = await carregarAlunosTurmaDoLote(loteMeta?.turma_nome, escolaId);
+  const temAzureOcr = Boolean(process.env.AZURE_CV_ENDPOINT && process.env.AZURE_CV_KEY);
+
+  const resultados = await runWithConcurrency(arquivos, 4, async (arq) => {
+    try {
+      let fileBuffer;
+      try {
+        if (isSpacesKey(arq.arquivo_path) || arq.arquivo_path.match(/^uploads\/[A-Z]/)) {
+          const downloaded = await downloadBufferFromSpaces(arq.arquivo_path);
+          fileBuffer = downloaded.buffer;
+        } else {
+          const filePath = resolveArquivoPath(arq.arquivo_path);
+          if (!fs.existsSync(filePath)) {
+            await pool.query(`UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`, [arq.id]);
+            return { id: arq.id, status: "erro", error: `Arquivo não encontrado: ${arq.arquivo_path}` };
+          }
+          fileBuffer = fs.readFileSync(filePath);
+        }
+      } catch (dlErr) {
+        await pool.query(`UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`, [arq.id]);
+        return { id: arq.id, status: "erro", error: `Erro ao obter arquivo: ${dlErr.message}` };
+      }
+
+      // Passe Único OMR v4.0 (QR-First + auto-rotação + alinhamento + bolhas)
+      const bolhasData = await executarAnaliseOMRUnificada({
+        fileBuffer,
+        filename: arq.arquivo_nome,
+        hints,
+        omrUrl,
+        returnAligned: temAzureOcr,
+        includeDebug: false,
+      });
+
+      const qrData = bolhasData.qrData || null;
+      let codigoAluno = qrData?.c ? String(qrData.c).trim() : (arq.codigo_aluno || null);
+      let nomeAluno = arq.nome_aluno || null;
+      let turmaId = qrData?.t || arq.turma_id || null;
+      let metodoIdent = qrData?.c ? `qr_${bolhasData.qrSource || "omr_v4"}`.slice(0, 40) : null;
+
+      if (codigoAluno && !nomeAluno) {
+        const hitMem = alunosTurma.find((a) => String(a.codigo) === codigoAluno);
+        if (hitMem) {
+          nomeAluno = hitMem.estudante;
+          if (!turmaId) turmaId = hitMem.turma_id;
+        } else {
+          const [alunoRows] = await pool.query(
+            "SELECT estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1",
+            [codigoAluno, escolaId]
+          );
+          if (alunoRows.length > 0) {
+            nomeAluno = alunoRows[0].estudante;
+            if (!turmaId) turmaId = alunoRows[0].turma_id;
+          }
+        }
+      }
+
+      // Contingência Tier 2: QR rasgado/grampeado -> OCR do cabeçalho contra alunos da turma
+      if (!codigoAluno && temAzureOcr) {
+        const ocrHit = await identificarAlunoViaOCRFallback({
+          rawBuffer: fileBuffer,
+          alignedJpgBase64: bolhasData.alignedJpgBase64,
+          alunosTurma,
+          escolaId,
+        });
+        if (ocrHit) {
+          codigoAluno = ocrHit.codigo_aluno;
+          nomeAluno = ocrHit.nome_aluno;
+          turmaId = ocrHit.turma_id || turmaId;
+          metodoIdent = ocrHit.metodo;
+          console.log(`[processar-qr] arq ${arq.id}: aluno recuperado via contingência ${ocrHit.metodo} -> ${nomeAluno} (${codigoAluno})`);
+        }
+      }
+
+      if (!metodoIdent) {
+        metodoIdent = "sem_qr_v4";
+      }
+
+      const avisosJson = Array.isArray(bolhasData.avisos) ? JSON.stringify(bolhasData.avisos) : null;
+      const confiancaVal = bolhasData.confianca != null ? Number(bolhasData.confianca) : null;
+      const novoStatus = arq.status === "corrigido" ? "corrigido" : "identificado";
+
+      try {
+        await pool.query(
+          `UPDATE gabarito_arquivos SET
+            status = ?,
+            codigo_aluno = ?,
+            nome_aluno = ?,
+            turma_id = ?,
+            qr_data = COALESCE(?, qr_data),
+            respostas_aluno = ?,
+            avisos_omr = ?,
+            confianca_omr = ?,
+            metodo_identificacao = ?
+          WHERE id = ?`,
+          [
+            novoStatus,
+            codigoAluno,
+            nomeAluno,
+            turmaId,
+            qrData ? JSON.stringify(qrData) : null,
+            bolhasData.respostas ? JSON.stringify(bolhasData.respostas) : null,
+            avisosJson,
+            confiancaVal,
+            metodoIdent,
+            arq.id,
+          ]
+        );
+      } catch (uErr) {
+        if (uErr.code === "ER_BAD_FIELD_ERROR") {
+          await pool.query(
+            `UPDATE gabarito_arquivos SET
+              status = ?, codigo_aluno = ?, nome_aluno = ?, turma_id = ?,
+              qr_data = COALESCE(?, qr_data), respostas_aluno = ?
+            WHERE id = ?`,
+            [
+              novoStatus,
+              codigoAluno,
+              nomeAluno,
+              turmaId,
+              qrData ? JSON.stringify(qrData) : null,
+              bolhasData.respostas ? JSON.stringify(bolhasData.respostas) : null,
+              arq.id,
+            ]
+          );
+        } else {
+          throw uErr;
+        }
+      }
+
+      return {
+        id: arq.id,
+        status: novoStatus,
+        identificado_com_aluno: Boolean(codigoAluno),
+        metodo_identificacao: metodoIdent,
+        codigo_aluno: codigoAluno,
+        nome_aluno: nomeAluno,
+        confianca_omr: confiancaVal,
+        avisos_omr: bolhasData.avisos || [],
+        respostas: bolhasData.respostas,
+      };
+    } catch (innerErr) {
+      console.error(`Erro processando arquivo ${arq.id}:`, innerErr.message);
+      await pool.query(`UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`, [arq.id]);
+      return { id: arq.id, status: "erro", error: innerErr.message };
+    }
+  });
+
+  await sincronizarStatusLote(pool, loteId);
+  return resultados;
+}
+
 // ─── POST /api/gabarito-lotes/:id/processar-qr ──────────────────────────────
-// Lê o QR Code de cada arquivo do lote via serviço OMR Python
-// Identifica os alunos e atualiza gabarito_arquivos
+// Lê QR Code + Bolhas em Passe Único paralelo (4x) via OMR v4.0 (+ fallback OCR)
 router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
   const loteId = req.params.id;
 
   try {
-    // Buscar arquivos pendentes do lote
     const [arquivos] = await pool.query(
-      `SELECT id, arquivo_path, arquivo_nome FROM gabarito_arquivos
+      `SELECT id, arquivo_path, arquivo_nome, codigo_aluno, nome_aluno, turma_id, status
+       FROM gabarito_arquivos
        WHERE lote_id = ? AND escola_id = ? AND status = 'pendente'`,
       [loteId, escola_id]
     );
@@ -237,11 +743,8 @@ router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
     }
 
     const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
-    const resultados = [];
-
-    // Verificar se o OMR está disponível antes de processar
     try {
-      const healthResp = await fetch(`${OMR_URL}/health`, { timeout: 3000 });
+      const healthResp = await fetch(`${OMR_URL}/health`, { timeout: 4000 });
       if (!healthResp.ok) throw new Error("OMR health check falhou");
     } catch (omrErr) {
       console.error(`[processar-qr] OMR indisponível em ${OMR_URL}:`, omrErr.code || omrErr.message);
@@ -251,148 +754,95 @@ router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
       });
     }
 
-    // Buscar avaliacao_id do lote para passar hints de formato (C/E / Mista) ao OMR
-    const [[loteMeta]] = await pool.query(
-      `SELECT avaliacao_id FROM gabarito_lotes WHERE id = ? AND escola_id = ?`,
-      [loteId, escola_id]
-    );
-    const loteAvaliacaoId = loteMeta?.avaliacao_id || null;
+    const resultados = await processarArquivosLoteOMR({
+      loteId,
+      escolaId: escola_id,
+      arquivos,
+      omrUrl: OMR_URL,
+    });
 
-    for (const arq of arquivos) {
-      try {
-        // Baixar arquivo do Spaces (ou disco legado)
-        let fileBuffer;
-        try {
-          if (isSpacesKey(arq.arquivo_path) || arq.arquivo_path.match(/^uploads\/[A-Z]/)) {
-            console.log(`[processar-qr] arq ${arq.id}: baixando do Spaces key="${arq.arquivo_path}"`);
-            const downloaded = await downloadBufferFromSpaces(arq.arquivo_path);
-            fileBuffer = downloaded.buffer;
-          } else {
-            const filePath = resolveArquivoPath(arq.arquivo_path);
-            console.log(`[processar-qr] arq ${arq.id}: lendo do disco path="${filePath}" exists=${fs.existsSync(filePath)}`);
-            if (!fs.existsSync(filePath)) {
-              await pool.query(
-                `UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`,
-                [arq.id]
-              );
-              resultados.push({ id: arq.id, status: "erro", error: `Arquivo não encontrado (legado disco): ${arq.arquivo_path}` });
-              continue;
-            }
-            fileBuffer = fs.readFileSync(filePath);
-          }
-        } catch (dlErr) {
-          await pool.query(
-            `UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`,
-            [arq.id]
-          );
-          resultados.push({ id: arq.id, status: "erro", error: `Erro ao obter arquivo: ${dlErr.message}` });
-          continue;
-        }
-
-        // 1. Crop (alinhamento)
-        const formCrop = new FormData();
-        formCrop.append("file", fileBuffer, { filename: arq.arquivo_nome });
-
-        const respCrop = await fetch(`${OMR_URL}/crop-gabarito`, {
-          method: "POST",
-          body: formCrop,
-          headers: formCrop.getHeaders(),
-        });
-
-        if (!respCrop.ok) {
-          await pool.query(
-            `UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`,
-            [arq.id]
-          );
-          resultados.push({ id: arq.id, status: "erro", error: "Falha no crop" });
-          continue;
-        }
-
-        const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
-
-        // 2. Ler bolhas + QR Code
-        const formBolhas = new FormData();
-        formBolhas.append("file", cropBuffer, { filename: "crop.png" });
-        await anexarHintsAvaliacaoOMR(formBolhas, loteAvaliacaoId, escola_id);
-
-        const respBolhas = await fetch(`${OMR_URL}/corrigir-bolhas`, {
-          method: "POST",
-          body: formBolhas,
-          headers: formBolhas.getHeaders(),
-        });
-
-        if (!respBolhas.ok) {
-          await pool.query(
-            `UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`,
-            [arq.id]
-          );
-          resultados.push({ id: arq.id, status: "erro", error: "Falha na leitura de bolhas" });
-          continue;
-        }
-
-        const bolhasData = await respBolhas.json();
-        const qrData = bolhasData.qrData || null;
-        const codigoAluno = qrData?.c || null;
-
-        // Buscar nome do aluno no banco se temos o código
-        let nomeAluno = null;
-        let turmaId = qrData?.t || null;
-        if (codigoAluno) {
-          const [alunoRows] = await pool.query(
-            "SELECT estudante, id FROM alunos WHERE codigo = ? AND escola_id = ?",
-            [codigoAluno, escola_id]
-          );
-          if (alunoRows.length > 0) {
-            nomeAluno = alunoRows[0].estudante;
-          }
-        }
-
-        // Atualizar arquivo no BD
-        await pool.query(
-          `UPDATE gabarito_arquivos SET
-            status = 'identificado',
-            codigo_aluno = ?,
-            nome_aluno = ?,
-            turma_id = ?,
-            qr_data = ?,
-            respostas_aluno = ?
-          WHERE id = ?`,
-          [
-            codigoAluno,
-            nomeAluno,
-            turmaId,
-            qrData ? JSON.stringify(qrData) : null,
-            bolhasData.respostas ? JSON.stringify(bolhasData.respostas) : null,
-            arq.id,
-          ]
-        );
-
-        resultados.push({
-          id: arq.id,
-          status: "identificado",
-          codigo_aluno: codigoAluno,
-          nome_aluno: nomeAluno,
-          respostas: bolhasData.respostas,
-        });
-      } catch (innerErr) {
-        console.error(`Erro processando arquivo ${arq.id}:`, innerErr.message);
-        await pool.query(
-          `UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`,
-          [arq.id]
-        );
-        resultados.push({ id: arq.id, status: "erro", error: innerErr.message });
-      }
-    }
+    const comAluno = resultados.filter((r) => r.identificado_com_aluno).length;
+    const semAluno = resultados.filter((r) => r.status !== "erro" && !r.identificado_com_aluno).length;
+    const viaOcr = resultados.filter((r) => String(r.metodo_identificacao || "").startsWith("ocr_")).length;
 
     res.json({
       processados: resultados.length,
-      identificados: resultados.filter(r => r.status === "identificado").length,
-      erros: resultados.filter(r => r.status === "erro").length,
+      identificados: comAluno,
+      sem_identificacao: semAluno,
+      recuperados_ocr: viaOcr,
+      erros: resultados.filter((r) => r.status === "erro").length,
       resultados,
     });
   } catch (err) {
     console.error("Erro ao processar QR do lote:", err);
     res.status(500).json({ error: "Erro ao processar arquivos." });
+  }
+});
+
+// ─── POST /api/gabarito-lotes/:id/reprocessar-omr ───────────────────────────
+// Reprocessa leitura óptica (OMR v4.0 + OCR) em arquivos sem aluno identificado,
+// com erro anterior ou ainda não corrigidos (ideal para recuperar lotes já enviados!).
+router.post("/:id/reprocessar-omr", verificarEscola, async (req, res) => {
+  const { escola_id } = req.user;
+  const loteId = req.params.id;
+  const { modo = "nao_identificados" } = req.body || {};
+
+  try {
+    const filtroSql = modo === "todos_nao_corrigidos"
+      ? `status NOT IN ('corrigido', 'anulado', 'ausente')`
+      : `(status IN ('pendente', 'erro') OR (status NOT IN ('anulado', 'ausente') AND (codigo_aluno IS NULL OR codigo_aluno = '')))`;
+
+    const [arquivos] = await pool.query(
+      `SELECT id, arquivo_path, arquivo_nome, codigo_aluno, nome_aluno, turma_id, status
+       FROM gabarito_arquivos
+       WHERE lote_id = ? AND escola_id = ? AND ${filtroSql}`,
+      [loteId, escola_id]
+    );
+
+    if (arquivos.length === 0) {
+      return res.json({
+        processados: 0,
+        identificados: 0,
+        sem_identificacao: 0,
+        erros: 0,
+        message: "Nenhum arquivo elegível para reprocessamento neste lote.",
+      });
+    }
+
+    const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+    try {
+      const healthResp = await fetch(`${OMR_URL}/health`, { timeout: 4000 });
+      if (!healthResp.ok) throw new Error("OMR health check falhou");
+    } catch (omrErr) {
+      return res.status(503).json({
+        error: "Serviço de correção OMR indisponível no momento.",
+        detail: omrErr.code || omrErr.message,
+      });
+    }
+
+    const resultados = await processarArquivosLoteOMR({
+      loteId,
+      escolaId: escola_id,
+      arquivos,
+      omrUrl: OMR_URL,
+    });
+
+    const comAluno = resultados.filter((r) => r.identificado_com_aluno).length;
+    const semAluno = resultados.filter((r) => r.status !== "erro" && !r.identificado_com_aluno).length;
+    const viaOcr = resultados.filter((r) => String(r.metodo_identificacao || "").startsWith("ocr_")).length;
+
+    res.json({
+      ok: true,
+      processados: resultados.length,
+      identificados: comAluno,
+      sem_identificacao: semAluno,
+      recuperados_ocr: viaOcr,
+      erros: resultados.filter((r) => r.status === "erro").length,
+      resultados,
+    });
+  } catch (err) {
+    console.error("Erro ao reprocessar OMR do lote:", err);
+    res.status(500).json({ error: "Erro ao reprocessar arquivos do lote." });
   }
 });
 
@@ -584,6 +1034,7 @@ router.get("/", verificarEscola, async (req, res) => {
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'anulado') as total_anulados,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'ausente') as total_ausentes,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'identificado') as total_identificados,
+        (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status NOT IN ('ausente') AND (a.codigo_aluno IS NULL OR a.codigo_aluno = '')) as total_sem_aluno,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'erro') as total_erros,
         (SELECT COUNT(*) FROM gabarito_ajustes_manuais m
          JOIN gabarito_arquivos a2 ON a2.id = m.arquivo_id
@@ -616,23 +1067,44 @@ router.get("/:id/arquivos", verificarEscola, async (req, res) => {
   const loteId = req.params.id;
 
   try {
-    const [arquivos] = await pool.query(
-      `SELECT a.id, a.arquivo_nome, a.arquivo_path, a.codigo_aluno, a.nome_aluno,
-              a.turma_id, a.status, a.qr_data, a.respostas_aluno, a.acertos, a.nota,
-              a.corrigido_em, a.corrigido_por,
-              a.motivo_anulacao, a.anulado_em, a.anulado_por, a.anulado_por_nome, a.anulado_observacao,
-              (SELECT COUNT(*) FROM gabarito_ajustes_manuais m WHERE m.arquivo_id = a.id AND m.status = 'pendente') as ajustes_pendentes
-       FROM gabarito_arquivos a
-       WHERE a.lote_id = ? AND a.escola_id = ?
-       ORDER BY a.nome_aluno ASC, a.arquivo_nome ASC`,
-      [loteId, escola_id]
-    );
+    let arquivos;
+    try {
+      [arquivos] = await pool.query(
+        `SELECT a.id, a.arquivo_nome, a.arquivo_path, a.codigo_aluno, a.nome_aluno,
+                a.turma_id, a.status, a.qr_data, a.respostas_aluno, a.acertos, a.nota,
+                a.avisos_omr, a.confianca_omr, a.metodo_identificacao,
+                a.corrigido_em, a.corrigido_por,
+                a.motivo_anulacao, a.anulado_em, a.anulado_por, a.anulado_por_nome, a.anulado_observacao,
+                (SELECT COUNT(*) FROM gabarito_ajustes_manuais m WHERE m.arquivo_id = a.id AND m.status = 'pendente') as ajustes_pendentes
+         FROM gabarito_arquivos a
+         WHERE a.lote_id = ? AND a.escola_id = ?
+         ORDER BY a.nome_aluno ASC, a.arquivo_nome ASC`,
+        [loteId, escola_id]
+      );
+    } catch (qErr) {
+      if (qErr.code === "ER_BAD_FIELD_ERROR") {
+        [arquivos] = await pool.query(
+          `SELECT a.id, a.arquivo_nome, a.arquivo_path, a.codigo_aluno, a.nome_aluno,
+                  a.turma_id, a.status, a.qr_data, a.respostas_aluno, a.acertos, a.nota,
+                  a.corrigido_em, a.corrigido_por,
+                  a.motivo_anulacao, a.anulado_em, a.anulado_por, a.anulado_por_nome, a.anulado_observacao,
+                  (SELECT COUNT(*) FROM gabarito_ajustes_manuais m WHERE m.arquivo_id = a.id AND m.status = 'pendente') as ajustes_pendentes
+           FROM gabarito_arquivos a
+           WHERE a.lote_id = ? AND a.escola_id = ?
+           ORDER BY a.nome_aluno ASC, a.arquivo_nome ASC`,
+          [loteId, escola_id]
+        );
+      } else {
+        throw qErr;
+      }
+    }
 
     // Parse JSON
     const parsed = arquivos.map(a => ({
       ...a,
       qr_data: safeJson(a.qr_data),
       respostas_aluno: safeJson(a.respostas_aluno),
+      avisos_omr: safeJson(a.avisos_omr) || [],
     }));
 
     res.json(parsed);
@@ -664,130 +1136,132 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
 
     const arq = arqRows[0];
     let respostasAluno = safeJson(arq.respostas_aluno) || [];
+    let avisosOmr = safeJson(arq.avisos_omr) || [];
+    let confiancaOmr = arq.confianca_omr != null ? Number(arq.confianca_omr) : null;
+    const forcarReleitura = Boolean(req.body?.reler_omr);
+    // Se a folha veio de lote legado pré-v4.0 (sem metodo_identificacao) e ainda não foi corrigida,
+    // atualiza automaticamente a leitura das bolhas com o motor v4.0 ao clicar em Corrigir!
+    const precisaAtualizarPreV4 = arq.status !== "corrigido" && !arq.metodo_identificacao;
 
-    // Se respostas_aluno está vazio, rodar OMR agora (crop + bolhas)
-    if (respostasAluno.length === 0) {
-      // Baixar arquivo do Spaces (ou disco legado)
-      let fileBuffer;
+    if (respostasAluno.length === 0 || forcarReleitura || precisaAtualizarPreV4) {
+      let fileBuffer = null;
       try {
         if (isSpacesKey(arq.arquivo_path) || arq.arquivo_path.match(/^uploads\/[A-Z]/)) {
-          // Novo formato: objectKey no Spaces
           console.log(`[corrigir] arq ${arquivoId}: baixando do Spaces key="${arq.arquivo_path}"`);
           const downloaded = await downloadBufferFromSpaces(arq.arquivo_path);
           fileBuffer = downloaded.buffer;
         } else {
-          // Legado: path no disco
           const filePath = resolveArquivoPath(arq.arquivo_path);
-          console.log(`[corrigir] arq ${arquivoId}: lendo do disco path="${filePath}" exists=${fs.existsSync(filePath)}`);
-          if (!fs.existsSync(filePath)) {
+          if (fs.existsSync(filePath)) {
+            fileBuffer = fs.readFileSync(filePath);
+          } else if (respostasAluno.length === 0) {
             return res.status(404).json({
               error: "Arquivo não encontrado. Este gabarito foi salvo antes da migração para armazenamento em nuvem e foi perdido no re-deploy. O coordenador precisa re-enviar os gabaritos.",
               detail: `arquivo_path=${arq.arquivo_path}`,
             });
           }
-          fileBuffer = fs.readFileSync(filePath);
         }
       } catch (dlErr) {
-        console.error(`[corrigir] Erro ao obter arquivo arq ${arquivoId}:`, dlErr.message);
-        return res.status(404).json({
-          error: "Erro ao obter arquivo do armazenamento. O coordenador precisa re-enviar os gabaritos.",
-          detail: dlErr.message,
-        });
+        if (respostasAluno.length === 0) {
+          console.error(`[corrigir] Erro ao obter arquivo arq ${arquivoId}:`, dlErr.message);
+          return res.status(404).json({
+            error: "Erro ao obter arquivo do armazenamento. O coordenador precisa re-enviar os gabaritos.",
+            detail: dlErr.message,
+          });
+        }
       }
 
-      const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+      if (fileBuffer) {
+        const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+        try {
+          const hints = await carregarHintsAvaliacaoOMR(arq.avaliacao_id, escola_id);
+          const bolhasData = await executarAnaliseOMRUnificada({
+            fileBuffer,
+            filename: arq.arquivo_nome,
+            hints,
+            omrUrl: OMR_URL,
+            returnAligned: false,
+            includeDebug: false,
+          });
 
-      // FormData já foi importado estaticamente no topo
+          if (Array.isArray(bolhasData.respostas) && bolhasData.respostas.length > 0) {
+            respostasAluno = bolhasData.respostas;
+          }
+          avisosOmr = Array.isArray(bolhasData.avisos) ? bolhasData.avisos : [];
+          confiancaOmr = bolhasData.confianca != null ? Number(bolhasData.confianca) : null;
 
-      // Helper: fetch com timeout usando AbortController
-      function fetchWithTimeout(url, opts = {}, timeoutMs = 10000) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        return fetch(url, { ...opts, signal: controller.signal }).finally(() => clearTimeout(timer));
-      }
+          const qrData = bolhasData.qrData || null;
+          const codigoAlunoQR = qrData?.c ? String(qrData.c).trim() : null;
+          let nomeAlunoQR = null;
+          if (codigoAlunoQR) {
+            const [alunoRows] = await pool.query(
+              "SELECT estudante FROM alunos WHERE codigo = ? AND escola_id = ?",
+              [codigoAlunoQR, escola_id]
+            );
+            if (alunoRows.length > 0) nomeAlunoQR = alunoRows[0].estudante;
+          }
 
-      // Verificar se o OMR está disponível antes de prosseguir
-      try {
-        const healthResp = await fetchWithTimeout(`${OMR_URL}/health`, {}, 5000);
-        if (!healthResp.ok) throw new Error("OMR health check falhou");
-      } catch (omrErr) {
-        console.error(`[corrigir] OMR indisponível em ${OMR_URL}:`, omrErr.code || omrErr.message);
-        return res.status(503).json({
-          error: "Serviço de leitura OMR indisponível. O gabarito não pode ser processado automaticamente no momento. Tente novamente em alguns minutos ou contate o administrador.",
-          detail: `OMR_URL=${OMR_URL}, erro=${omrErr.code || omrErr.message}`,
-        });
-      }
+          const metodoUsado = codigoAlunoQR
+            ? `qr_${bolhasData.qrSource || "omr_v4"}`.slice(0, 40)
+            : (arq.metodo_identificacao || "omr_v4_auto");
 
-      // 1. Crop (alinhamento)
-      try {
-        const formCrop = new FormData();
-        formCrop.append("file", fileBuffer, { filename: arq.arquivo_nome });
-        const respCrop = await fetchWithTimeout(`${OMR_URL}/crop-gabarito`, {
-          method: "POST",
-          body: formCrop,
-          headers: formCrop.getHeaders(),
-        }, 30000);
-        if (!respCrop.ok) {
-          const errBody = await respCrop.text().catch(() => "");
-          console.error(`[corrigir] crop falhou: ${respCrop.status} ${errBody}`);
-          return res.status(502).json({ error: `Falha no processamento da imagem pelo OMR (crop). Status: ${respCrop.status}` });
+          try {
+            await pool.query(
+              `UPDATE gabarito_arquivos SET
+                respostas_aluno = ?,
+                avisos_omr = ?,
+                confianca_omr = ?,
+                metodo_identificacao = ?,
+                status = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END,
+                codigo_aluno = COALESCE(?, codigo_aluno),
+                nome_aluno = COALESCE(?, nome_aluno),
+                qr_data = COALESCE(?, qr_data)
+              WHERE id = ?`,
+              [
+                JSON.stringify(respostasAluno),
+                JSON.stringify(avisosOmr),
+                confiancaOmr,
+                metodoUsado,
+                codigoAlunoQR,
+                nomeAlunoQR,
+                qrData ? JSON.stringify(qrData) : null,
+                arquivoId,
+              ]
+            );
+          } catch (uErr) {
+            if (uErr.code === "ER_BAD_FIELD_ERROR") {
+              await pool.query(
+                `UPDATE gabarito_arquivos SET
+                  respostas_aluno = ?, status = 'identificado',
+                  codigo_aluno = COALESCE(?, codigo_aluno),
+                  nome_aluno = COALESCE(?, nome_aluno),
+                  qr_data = COALESCE(?, qr_data)
+                WHERE id = ?`,
+                [
+                  JSON.stringify(respostasAluno),
+                  codigoAlunoQR,
+                  nomeAlunoQR,
+                  qrData ? JSON.stringify(qrData) : null,
+                  arquivoId,
+                ]
+              );
+            } else {
+              throw uErr;
+            }
+          }
+
+          if (codigoAlunoQR) arq.codigo_aluno = codigoAlunoQR;
+          if (nomeAlunoQR) arq.nome_aluno = nomeAlunoQR;
+        } catch (omrFetchErr) {
+          if (respostasAluno.length === 0) {
+            console.error(`[corrigir] Erro de comunicação com OMR (${OMR_URL}):`, omrFetchErr.code || omrFetchErr.message);
+            return res.status(503).json({
+              error: "Erro de comunicação com o serviço OMR. O serviço pode estar offline ou sobrecarregado.",
+              detail: omrFetchErr.code || omrFetchErr.message,
+            });
+          }
+          console.warn(`[corrigir] Refresh OMR v4 falhou, mantendo respostas já salvas:`, omrFetchErr.message);
         }
-        const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
-
-        // 2. Ler bolhas
-        const formBolhas = new FormData();
-        formBolhas.append("file", cropBuffer, { filename: "crop.png" });
-        await anexarHintsAvaliacaoOMR(formBolhas, arq.avaliacao_id, escola_id);
-        const respBolhas = await fetchWithTimeout(`${OMR_URL}/corrigir-bolhas`, {
-          method: "POST",
-          body: formBolhas,
-          headers: formBolhas.getHeaders(),
-        }, 30000);
-        if (!respBolhas.ok) {
-          return res.status(502).json({ error: "Falha na leitura de bolhas pelo OMR." });
-        }
-        const bolhasData = await respBolhas.json();
-        respostasAluno = bolhasData.respostas || [];
-
-        // 3. Extrair QR Code (identificação do aluno)
-        const qrData = bolhasData.qrData || null;
-        const codigoAlunoQR = qrData?.c || null;
-        let nomeAlunoQR = null;
-        if (codigoAlunoQR) {
-          const [alunoRows] = await pool.query(
-            "SELECT estudante FROM alunos WHERE codigo = ? AND escola_id = ?",
-            [codigoAlunoQR, escola_id]
-          );
-          if (alunoRows.length > 0) nomeAlunoQR = alunoRows[0].estudante;
-        }
-
-        // Salvar respostas + identificação no arquivo para não precisar OMR de novo
-        await pool.query(
-          `UPDATE gabarito_arquivos SET
-            respostas_aluno = ?, status = 'identificado',
-            codigo_aluno = COALESCE(?, codigo_aluno),
-            nome_aluno = COALESCE(?, nome_aluno),
-            qr_data = COALESCE(?, qr_data)
-          WHERE id = ?`,
-          [
-            JSON.stringify(respostasAluno),
-            codigoAlunoQR,
-            nomeAlunoQR,
-            qrData ? JSON.stringify(qrData) : null,
-            arquivoId,
-          ]
-        );
-
-        // Atualizar o arq local para o restante da função usar
-        if (codigoAlunoQR) arq.codigo_aluno = codigoAlunoQR;
-        if (nomeAlunoQR) arq.nome_aluno = nomeAlunoQR;
-      } catch (omrFetchErr) {
-        // Erro de rede/conexão no OMR (DNS, timeout, connection refused, etc.)
-        console.error(`[corrigir] Erro de rede ao comunicar com OMR (${OMR_URL}):`, omrFetchErr.code || omrFetchErr.message);
-        return res.status(503).json({
-          error: "Erro de comunicação com o serviço OMR. O serviço pode estar offline ou sobrecarregado.",
-          detail: omrFetchErr.code || omrFetchErr.message,
-        });
       }
     }
 
@@ -929,6 +1403,8 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
       resultado: detalhes,
       acertosPorDisciplina,
       tem_ajuste_pendente: temAjustePendente,  // sinaliza ao frontend que há ajuste aguardando aprovação
+      avisos_omr: avisosOmr,
+      confianca_omr: confiancaOmr,
       nome_aluno: arq.nome_aluno || null,
       codigo_aluno: arq.codigo_aluno || null,
     });
