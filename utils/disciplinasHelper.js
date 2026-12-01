@@ -10,7 +10,7 @@ export const SEEDF_CANONICAL_ALIASES = [
     aliases: [
       "PARTE DIVERSIFICADA I", "PRATICA DIVERSIFICADA I", "PRATICAS DIVERSIFICADAS I",
       "PRATICA DIVERSIFICADA 1", "PRATICAS DIVERSIFICADAS 1", "PARTE DIVERSIFICADA 1",
-      "PD1", "PD 1", "PD I", "PARTE DIV I", "PARTE DIV 1"
+      "PD1", "PD 1", "PD I", "PARTE DIV I", "PARTE DIV 1", "PRATICA ESTUDANTIL"
     ]
   },
   {
@@ -35,19 +35,19 @@ export const SEEDF_CANONICAL_ALIASES = [
   },
   {
     canon: "MATEMÁTICA",
-    aliases: ["MATEMATICA", "MAT"]
+    aliases: ["MATEMATICA", "MAT", "MTM"]
   },
   {
     canon: "CIÊNCIAS NATURAIS",
-    aliases: ["CIENCIAS NATURAIS", "CIENCIAS", "CIENCIA", "CN", "CIE"]
+    aliases: ["CIENCIAS NATURAIS", "CIENCIAS DA NATUREZA", "CIENCIAS", "CIENCIA", "CN", "CIE", "CII", "CIENCIAS II"]
   },
   {
     canon: "EDUCAÇÃO FÍSICA",
-    aliases: ["EDUCACAO FISICA", "ED FISICA", "ED. FISICA", "EF", "ED_FISICA"]
+    aliases: ["EDUCACAO FISICA", "ED FISICA", "ED. FISICA", "EF", "ED_FISICA", "EDF"]
   },
   {
     canon: "HISTÓRIA",
-    aliases: ["HISTORIA", "HIST"]
+    aliases: ["HISTORIA", "HIST", "HIS"]
   },
   {
     canon: "GEOGRAFIA",
@@ -67,7 +67,7 @@ export const SEEDF_CANONICAL_ALIASES = [
   },
   {
     canon: "ENSINO RELIGIOSO",
-    aliases: ["ENSINO RELIGIOSO", "RELIGIAO", "ER"]
+    aliases: ["ENSINO RELIGIOSO", "ENS RELIGIOSO", "RELIGIAO", "ER", "REL"]
   },
   {
     canon: "BIOLOGIA",
@@ -184,10 +184,22 @@ export function resolverIdsEquivalentes(targetDisc, listaDisciplinas) {
     }
   }
 
+  const tMescladaId = Number(targetDisc.mesclada_em || 0);
+
   for (const d of listaDisciplinas) {
     const dId = Number(d.id ?? d.disciplina_id);
     if (isNaN(dId) || dId <= 0) continue;
     if (dId === baseId) {
+      ids.add(dId);
+      continue;
+    }
+
+    // 0. Vínculo explícito de mesclagem (mesclada_em)
+    const dMescladaId = Number(d.mesclada_em || 0);
+    if (
+      (dMescladaId > 0 && (dMescladaId === baseId || (tMescladaId > 0 && dMescladaId === tMescladaId))) ||
+      (tMescladaId > 0 && dId === tMescladaId)
+    ) {
       ids.add(dId);
       continue;
     }
@@ -245,26 +257,43 @@ export function resolverIdsEquivalentes(targetDisc, listaDisciplinas) {
  * do configurado na modulação daquela turma, atualiza o disciplina_id para
  * coincidir com o da modulação.
  */
-export async function reconciliarNotasComModulacao(pool, escola_id) {
+export async function reconciliarNotasComModulacao(pool, escola_id, opts = {}) {
   if (!escola_id) return 0;
+  const turmaFiltro = opts?.turma_id ? Number(opts.turma_id) : null;
   try {
-    // 1. Buscar todas as modulações ativas da escola
+    // 1. Buscar modulações ativas da escola (ou apenas da turma solicitada)
+    const modParams = [escola_id];
+    let modWhereTurma = "AND mo.turma_id IS NOT NULL";
+    if (turmaFiltro && turmaFiltro > 0) {
+      modWhereTurma = "AND mo.turma_id = ?";
+      modParams.push(turmaFiltro);
+    }
     const [modulacoes] = await pool.query(
       `SELECT mo.turma_id, mo.disciplina_id, mo.semestre, d.nome, d.nome_oficial, d.abreviatura, t.regime
        FROM modulacao mo
        JOIN disciplinas d ON d.id = mo.disciplina_id
        LEFT JOIN turmas t ON t.id = mo.turma_id
-       WHERE mo.escola_id = ? AND mo.turma_id IS NOT NULL`,
-      [escola_id]
+       WHERE mo.escola_id = ? ${modWhereTurma}`,
+      modParams
     );
 
     if (!modulacoes.length) return 0;
 
     // 2. Buscar todas as disciplinas da escola
-    const [todasDiscs] = await pool.query(
-      `SELECT id, nome, nome_oficial, abreviatura FROM disciplinas WHERE escola_id = ?`,
-      [escola_id]
-    );
+    let todasDiscs = [];
+    try {
+      const [rowsDiscs] = await pool.query(
+        `SELECT id, nome, nome_oficial, abreviatura, mesclada_em FROM disciplinas WHERE escola_id = ?`,
+        [escola_id]
+      );
+      todasDiscs = rowsDiscs;
+    } catch {
+      const [rowsDiscsFb] = await pool.query(
+        `SELECT id, nome, nome_oficial, abreviatura, NULL AS mesclada_em FROM disciplinas WHERE escola_id = ?`,
+        [escola_id]
+      );
+      todasDiscs = rowsDiscsFb;
+    }
 
     let totalAtualizados = 0;
 
@@ -654,4 +683,460 @@ export async function sincronizarDiarioParaBoletim(pool, escola_id, opts = {}) {
     return { total: 0, inseridas: 0, atualizadas: 0 };
   }
 }
+
+const round1 = (v) => Math.round((Number(v) + Number.EPSILON) * 10) / 10;
+
+/**
+ * Verifica se duas disciplinas representam o mesmo componente curricular.
+ * Seguro contra colisão acidental de abreviaturas genéricas (ex.: duas Eletivas
+ * distintas que compartilham abreviatura "ELET" não colidem).
+ */
+export function saoDisciplinasEquivalentes(discA, discB) {
+  if (!discA || !discB) return false;
+  const idA = Number(discA.id ?? discA.disciplina_id);
+  const idB = Number(discB.id ?? discB.disciplina_id);
+  if (idA > 0 && idB > 0 && idA === idB) return true;
+
+  // Vínculo explícito mesclada_em (quando pertencem à mesma escola)
+  const escA = Number(discA.escola_id || 0);
+  const escB = Number(discB.escola_id || 0);
+  if (!escA || !escB || escA === escB) {
+    const mA = Number(discA.mesclada_em || 0);
+    const mB = Number(discB.mesclada_em || 0);
+    if ((mA > 0 && mA === idB) || (mB > 0 && mB === idA) || (mA > 0 && mA === mB)) {
+      return true;
+    }
+  }
+
+  const aNome = norm(discA.nome);
+  const bNome = norm(discB.nome);
+  const aOfic = norm(discA.nome_oficial);
+  const bOfic = norm(discB.nome_oficial);
+  const aAbrev = norm(discA.abreviatura);
+  const bAbrev = norm(discB.abreviatura);
+
+  // 1. Mesmo nome normalizado
+  if (aNome && bNome && aNome === bNome) return true;
+
+  // 2. Correspondência via nome_oficial
+  if (aOfic && (aOfic === bOfic || aOfic === bNome)) return true;
+  if (bOfic && bOfic === aNome) return true;
+
+  // 3. Nome cadastrado literalmente como a sigla da outra (ex.: nome="CN" vs abreviatura="CN")
+  if (aNome && bAbrev && aNome === bAbrev) return true;
+  if (bNome && aAbrev && bNome === aAbrev) return true;
+
+  // 4. Mesmo grupo canônico oficial da SEEDF (ex.: CII <-> CN <-> Ciências Naturais, EDF <-> Educação Física)
+  for (const group of SEEDF_CANONICAL_ALIASES) {
+    const variants = [norm(group.canon), ...group.aliases.map(norm)];
+    const matchA =
+      (aNome && variants.includes(aNome)) ||
+      (aOfic && variants.includes(aOfic)) ||
+      (aAbrev && variants.includes(aAbrev));
+    if (!matchA) continue;
+    const matchB =
+      (bNome && variants.includes(bNome)) ||
+      (bOfic && variants.includes(bOfic)) ||
+      (bAbrev && variants.includes(bAbrev));
+    if (matchB) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Motor determinístico (puro) que consolida disciplinas e notas de uma turma:
+ *  - Passo 1: Constrói as disciplinas canônicas exclusivamente a partir da escola/turma
+ *    ativa (modulação -> cargas horárias -> notas da própria escola ordenadas por maior
+ *    adesão na turma), impedindo que disciplinas de outra escola gerem colunas fantasmas
+ *    quando há estudante transferido (RE global).
+ *  - Passo 2: Mapeia cada lançamento válido (`nota IS NOT NULL`) para a disciplina
+ *    canônica correspondente na turma e deduplica por `(aluno_id, disciplina_canonica, bimestre)`,
+ *    priorizando sempre `escola_id` atual > disciplina exata da modulação > ativa > mais recente.
+ */
+export function consolidarRegistrosNotasTurma({
+  escola_id,
+  catalogoEscola = [],
+  modDiscs = [],
+  cargasDiscs = [],
+  rawNotas = [],
+  flagsRows = [],
+  discsProfessor = new Set(),
+  incluirModulacaoSemNota = false,
+}) {
+  const escIdNum = Number(escola_id);
+  const discCatalogoById = new Map();
+  for (const d of catalogoEscola || []) {
+    discCatalogoById.set(Number(d.id), d);
+  }
+
+  const seguirMesclada = (discObj) => {
+    if (!discObj) return null;
+    let atual = discCatalogoById.get(Number(discObj.id)) || discObj;
+    const visitados = new Set();
+    while (atual && atual.mesclada_em && !visitados.has(Number(atual.id))) {
+      visitados.add(Number(atual.id));
+      const pai = discCatalogoById.get(Number(atual.mesclada_em));
+      if (!pai) break;
+      atual = pai;
+    }
+    return atual;
+  };
+
+  const ancoras = [];
+  const sourceToAncora = new Map();
+
+  const registrarAncora = (discRaw, { fromModulacao = false } = {}) => {
+    if (!discRaw) return null;
+    const resolvido =
+      Number(discRaw.escola_id || escIdNum) === escIdNum
+        ? seguirMesclada(discRaw) || discRaw
+        : discRaw;
+    const resId = Number(resolvido.id);
+    if (!resId || Number.isNaN(resId)) return null;
+
+    let existente = sourceToAncora.get(resId) || sourceToAncora.get(Number(discRaw.id));
+    if (!existente) {
+      existente = ancoras.find((anc) => saoDisciplinasEquivalentes(resolvido, anc));
+    }
+
+    if (existente) {
+      existente.sourceIds.add(resId);
+      if (discRaw.id) existente.sourceIds.add(Number(discRaw.id));
+      sourceToAncora.set(resId, existente);
+      if (discRaw.id) sourceToAncora.set(Number(discRaw.id), existente);
+      if (fromModulacao) existente.fromModulacao = true;
+      if (!existente.abreviatura && resolvido.abreviatura) {
+        existente.abreviatura = resolvido.abreviatura;
+      }
+      return existente;
+    }
+
+    const nova = {
+      id: resId,
+      nome: resolvido.nome,
+      nome_oficial: resolvido.nome_oficial || discRaw.nome_oficial || null,
+      abreviatura: resolvido.abreviatura || discRaw.abreviatura || null,
+      mesclada_em: resolvido.mesclada_em || null,
+      escola_id: escIdNum,
+      fromModulacao: Boolean(fromModulacao),
+      sourceIds: new Set([resId, ...(discRaw.id ? [Number(discRaw.id)] : [])]),
+    };
+    ancoras.push(nova);
+    for (const sid of nova.sourceIds) {
+      sourceToAncora.set(sid, nova);
+    }
+    return nova;
+  };
+
+  const ordenarDiscsBase = (lista) =>
+    [...(lista || [])].sort((a, b) => {
+      const mDiff = (a.mesclada_em ? 1 : 0) - (b.mesclada_em ? 1 : 0);
+      if (mDiff !== 0) return mDiff;
+      return String(a.nome || "").localeCompare(String(b.nome || ""), "pt-BR", { sensitivity: "base" });
+    });
+
+  // 1A. Âncoras oficiais da modulação da turma
+  for (const d of ordenarDiscsBase(modDiscs)) {
+    registrarAncora(d, { fromModulacao: true });
+  }
+
+  // 1B. Âncoras das cargas horárias da turma (mesma escola)
+  for (const d of ordenarDiscsBase(cargasDiscs)) {
+    if (!d.escola_id || Number(d.escola_id) === escIdNum) {
+      registrarAncora(d, { fromModulacao: false });
+    }
+  }
+
+  // 1C. Disciplinas com notas lançadas na PRÓPRIA escola (ordenadas por nº de alunos na turma DESC)
+  const statsNotasMesmaEscola = new Map();
+  for (const r of rawNotas || []) {
+    if (r.nota === null || r.nota === undefined || r.nota === "" || Number.isNaN(Number(r.nota))) continue;
+    const isMesmaEscola =
+      Number(r.nota_escola_id) === escIdNum && Number(r.disc_escola_id) === escIdNum;
+    if (!isMesmaEscola) continue;
+
+    const dId = Number(r.disciplina_id);
+    if (!statsNotasMesmaEscola.has(dId)) {
+      statsNotasMesmaEscola.set(dId, {
+        disc: {
+          id: dId,
+          nome: r.disc_nome,
+          nome_oficial: r.disc_nome_oficial || null,
+          abreviatura: r.disc_abreviatura || null,
+          mesclada_em: r.disc_mesclada_em || null,
+          escola_id: escIdNum,
+        },
+        alunosSet: new Set(),
+      });
+    }
+    statsNotasMesmaEscola.get(dId).alunosSet.add(Number(r.aluno_id));
+  }
+
+  const discsMesmaEscolaOrdenadas = [...statsNotasMesmaEscola.values()].sort((a, b) => {
+    const diffAlunos = b.alunosSet.size - a.alunosSet.size;
+    if (diffAlunos !== 0) return diffAlunos;
+    const diffMesclada = (a.disc.mesclada_em ? 1 : 0) - (b.disc.mesclada_em ? 1 : 0);
+    if (diffMesclada !== 0) return diffMesclada;
+    const diffAbrev = (b.disc.abreviatura ? 1 : 0) - (a.disc.abreviatura ? 1 : 0);
+    if (diffAbrev !== 0) return diffAbrev;
+    return a.disc.id - b.disc.id;
+  });
+
+  for (const item of discsMesmaEscolaOrdenadas) {
+    registrarAncora(item.disc, { fromModulacao: false });
+  }
+
+  // Vincular também demais IDs equivalentes do catálogo da própria escola (para flags / minha)
+  for (const d of catalogoEscola || []) {
+    const dId = Number(d.id);
+    if (sourceToAncora.has(dId)) continue;
+    const matchAnc = ancoras.find((anc) => saoDisciplinasEquivalentes(d, anc));
+    if (matchAnc) {
+      matchAnc.sourceIds.add(dId);
+      sourceToAncora.set(dId, matchAnc);
+    }
+  }
+
+  // Passo 2: Deduplicar notas por (aluno_id, ancora.id, bimestre)
+  const melhorCelula = new Map();
+  const compararPrioridade = (novo, atual) => {
+    if (novo.pMesmaEscola !== atual.pMesmaEscola) return novo.pMesmaEscola - atual.pMesmaEscola;
+    if (novo.pExataAncora !== atual.pExataAncora) return novo.pExataAncora - atual.pExataAncora;
+    if (novo.pAtiva !== atual.pAtiva) return novo.pAtiva - atual.pAtiva;
+    if (novo.pTimestamp !== atual.pTimestamp) return novo.pTimestamp - atual.pTimestamp;
+    return novo.pId - atual.pId;
+  };
+
+  for (const r of rawNotas || []) {
+    if (r.nota === null || r.nota === undefined || r.nota === "" || Number.isNaN(Number(r.nota))) continue;
+    const notaVal = Number(r.nota);
+    const dId = Number(r.disciplina_id);
+    const isMesmaEscola =
+      Number(r.nota_escola_id) === escIdNum && Number(r.disc_escola_id) === escIdNum;
+
+    const discCand = {
+      id: dId,
+      nome: r.disc_nome,
+      nome_oficial: r.disc_nome_oficial || null,
+      abreviatura: r.disc_abreviatura || null,
+      mesclada_em: r.disc_mesclada_em || null,
+      escola_id: r.disc_escola_id,
+    };
+
+    let ancora = isMesmaEscola ? sourceToAncora.get(dId) : null;
+    if (!ancora) {
+      ancora = ancoras.find((anc) => saoDisciplinasEquivalentes(discCand, anc)) || null;
+    }
+    // Disciplina exclusiva de outra escola sem equivalente na grade desta turma: ignora coluna fantasma
+    if (!ancora) continue;
+
+    if (isMesmaEscola) {
+      ancora.sourceIds.add(dId);
+      sourceToAncora.set(dId, ancora);
+    }
+
+    const bim = Number(r.bimestre) || 1;
+    const cellKey = `${r.aluno_id}_${ancora.id}_${bim}`;
+    const candidato = {
+      aluno_id: Number(r.aluno_id),
+      ancora_id: ancora.id,
+      bimestre: bim,
+      nota: notaVal,
+      pMesmaEscola: isMesmaEscola ? 1 : 0,
+      pExataAncora: dId === ancora.id ? 1 : 0,
+      pAtiva: !r.disc_mesclada_em ? 1 : 0,
+      pTimestamp: r.data_lancamento ? new Date(r.data_lancamento).getTime() || 0 : 0,
+      pId: Number(r.id) || 0,
+    };
+
+    const existente = melhorCelula.get(cellKey);
+    if (!existente || compararPrioridade(candidato, existente) > 0) {
+      melhorCelula.set(cellKey, candidato);
+    }
+  }
+
+  // Passo 3: Agregar mapas finais
+  const ancorasComNota = new Set();
+  const notasBimestreMap = {};
+  const acumuladorAnual = new Map();
+
+  for (const c of melhorCelula.values()) {
+    ancorasComNota.add(c.ancora_id);
+    const pairKey = `${c.aluno_id}_${c.ancora_id}`;
+    notasBimestreMap[pairKey] = Number(c.nota);
+    acumuladorAnual.set(pairKey, (acumuladorAnual.get(pairKey) || 0) + c.nota);
+  }
+
+  const somasMap = {};
+  const mediasMap = {};
+  for (const [pairKey, somaBruta] of acumuladorAnual.entries()) {
+    somasMap[pairKey] = round1(somaBruta);
+    mediasMap[pairKey] = round1(somaBruta / 4.0);
+  }
+
+  const ancorasFinais = ancoras
+    .filter((anc) => ancorasComNota.has(anc.id) || (incluirModulacaoSemNota && anc.fromModulacao))
+    .sort((a, b) =>
+      String(a.nome || "").localeCompare(String(b.nome || ""), "pt-BR", { sensitivity: "base" })
+    );
+
+  const profSet = new Set([...(discsProfessor || [])].map(Number));
+  const disciplinas = ancorasFinais.map((anc) => ({
+    id: anc.id,
+    nome: anc.nome,
+    abreviatura: anc.abreviatura || null,
+    minha: [...anc.sourceIds].some((sid) => profSet.has(Number(sid))),
+  }));
+
+  const flagsDeduplicadas = new Set();
+  for (const f of flagsRows || []) {
+    const fDiscId = Number(f.disciplina_id);
+    const anc = sourceToAncora.get(fDiscId);
+    const targetDiscId = anc ? anc.id : fDiscId;
+    flagsDeduplicadas.add(`${f.aluno_id}_${targetDiscId}`);
+  }
+
+  return {
+    disciplinas,
+    notasMap: notasBimestreMap,
+    somasMap,
+    mediasMap,
+    flags: [...flagsDeduplicadas],
+  };
+}
+
+/**
+ * Carrega no banco e consolida disciplinas/notas da turma para Mapa de Nota e Média Anual (Web e PDF).
+ */
+export async function consolidarNotasDaTurma(
+  pool,
+  {
+    escola_id,
+    turma_id,
+    alunoIds = [],
+    ano,
+    bimestre = null,
+    flagsRows = [],
+    discsProfessor = new Set(),
+    incluirModulacaoSemNota = false,
+  }
+) {
+  if (!alunoIds || alunoIds.length === 0) {
+    return { disciplinas: [], notasMap: {}, somasMap: {}, mediasMap: {}, flags: [] };
+  }
+
+  const queryCatalogo = async () => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT id, nome, nome_oficial, abreviatura, mesclada_em, escola_id
+         FROM disciplinas
+         WHERE escola_id = ?`,
+        [escola_id]
+      );
+      return rows;
+    } catch {
+      const [rows] = await pool.query(
+        `SELECT id, nome, nome_oficial, abreviatura, NULL AS mesclada_em, escola_id
+         FROM disciplinas
+         WHERE escola_id = ?`,
+        [escola_id]
+      );
+      return rows;
+    }
+  };
+
+  const queryModulacao = async () => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.mesclada_em, d.escola_id
+         FROM modulacao mo
+         JOIN disciplinas d ON d.id = mo.disciplina_id
+         WHERE mo.turma_id = ? AND mo.escola_id = ?`,
+        [turma_id, escola_id]
+      );
+      return rows;
+    } catch {
+      return [];
+    }
+  };
+
+  const queryCargas = async () => {
+    try {
+      const [rows] = await pool.query(
+        `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.mesclada_em, d.escola_id
+         FROM turma_cargas tc
+         JOIN disciplinas d ON d.id = tc.disciplina_id
+         WHERE tc.turma_id = ? AND d.escola_id = ?`,
+        [turma_id, escola_id]
+      );
+      return rows;
+    } catch {
+      return [];
+    }
+  };
+
+  const queryNotas = async () => {
+    const placeholders = alunoIds.map(() => "?").join(",");
+    const params = [...alunoIds, ano];
+    let bimSql = "";
+    if (bimestre !== null && bimestre !== undefined) {
+      bimSql = "AND n.bimestre = ?";
+      params.push(Number(bimestre));
+    }
+
+    try {
+      const [rows] = await pool.query(
+        `SELECT n.id, n.escola_id AS nota_escola_id, n.aluno_id, n.bimestre, n.disciplina_id,
+                n.nota, n.faltas, n.data_lancamento,
+                d.nome AS disc_nome, d.nome_oficial AS disc_nome_oficial,
+                d.abreviatura AS disc_abreviatura, d.mesclada_em AS disc_mesclada_em,
+                d.escola_id AS disc_escola_id
+         FROM notas n
+         JOIN disciplinas d ON d.id = n.disciplina_id
+         WHERE n.aluno_id IN (${placeholders})
+           AND n.ano = ?
+           AND n.nota IS NOT NULL
+           ${bimSql}`,
+        params
+      );
+      return rows;
+    } catch {
+      const [rows] = await pool.query(
+        `SELECT n.id, n.escola_id AS nota_escola_id, n.aluno_id, n.bimestre, n.disciplina_id,
+                n.nota, n.faltas, n.data_lancamento,
+                d.nome AS disc_nome, d.nome_oficial AS disc_nome_oficial,
+                d.abreviatura AS disc_abreviatura, NULL AS disc_mesclada_em,
+                d.escola_id AS disc_escola_id
+         FROM notas n
+         JOIN disciplinas d ON d.id = n.disciplina_id
+         WHERE n.aluno_id IN (${placeholders})
+           AND n.ano = ?
+           AND n.nota IS NOT NULL
+           ${bimSql}`,
+        params
+      );
+      return rows;
+    }
+  };
+
+  const [catalogoEscola, modDiscs, cargasDiscs, rawNotas] = await Promise.all([
+    queryCatalogo(),
+    queryModulacao(),
+    queryCargas(),
+    queryNotas(),
+  ]);
+
+  return consolidarRegistrosNotasTurma({
+    escola_id,
+    catalogoEscola,
+    modDiscs,
+    cargasDiscs,
+    rawNotas,
+    flagsRows,
+    discsProfessor,
+    incluirModulacaoSemNota,
+  });
+}
+
 

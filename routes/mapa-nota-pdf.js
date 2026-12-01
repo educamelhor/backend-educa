@@ -8,6 +8,11 @@ import PDFDocument from "pdfkit";
 import { PassThrough } from "stream";
 import pool from "../db.js";
 import { getEscolaLogos } from "../utils/logoHelper.js";
+import {
+  reconciliarNotasComModulacao,
+  sincronizarDiarioParaBoletim,
+  consolidarNotasDaTurma,
+} from "../utils/disciplinasHelper.js";
 
 const AZUL_HEADER = "#1e3a5f";
 const AZUL_TABELA = "#1e3a8a";
@@ -141,6 +146,10 @@ export async function gerarMapaNotaPdf(req, res) {
       return res.status(404).json({ ok: false, error: "Turma não encontrada." });
     }
 
+    // Sincroniza diário e reconcilia disciplinas da turma antes de emitir o PDF oficial
+    await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
+    await sincronizarDiarioParaBoletim(db, escola_id, { turma_id: Number(turmaId), ano, bimestre }).catch(() => {});
+
     // 3) Alunos matriculados
     const [alunos] = await db.query(
       `SELECT DISTINCT a.id, a.estudante AS nome, a.codigo
@@ -151,75 +160,26 @@ export async function gerarMapaNotaPdf(req, res) {
       [turmaId, escola_id, ano]
     );
 
-    // 4) Notas da turma
-    let notasRows = [];
-    if (alunos.length > 0) {
-      const alunoIds = alunos.map(a => a.id);
-      const placeholders = alunoIds.map(() => "?").join(",");
-      const [rows] = await db.query(
-        `SELECT n.aluno_id, n.disciplina_id, d.nome AS disciplina, d.abreviatura, n.nota
-         FROM notas n
-         JOIN disciplinas d ON d.id = n.disciplina_id
-         WHERE n.aluno_id IN (${placeholders})
-           AND n.bimestre = ?
-           AND n.ano = ?
-         ORDER BY d.nome ASC`,
-        [...alunoIds, bimestre, ano]
-      );
-      notasRows = rows;
-    }
-
-    // 5) Flags
+    // 4) Flags
     const [flagsRows] = await db.query(
       `SELECT aluno_id, disciplina_id
        FROM mapa_nota_flags
        WHERE escola_id = ? AND bimestre = ? AND ano = ? AND flagged = 1`,
       [escola_id, bimestre, ano]
     );
-    const flagsSet = new Set(flagsRows.map(f => `${f.aluno_id}_${f.disciplina_id}`));
 
-    // 6) Lista de disciplinas
-    const discMap = new Map();
-    for (const n of notasRows) {
-      if (!discMap.has(n.disciplina_id)) {
-        discMap.set(n.disciplina_id, {
-          id: n.disciplina_id,
-          nome: n.disciplina,
-          abreviatura: n.abreviatura || null,
-        });
-      }
-    }
-
-    // Complementa com disciplinas da modulação da turma (caso algum professor ainda não tenha lançado)
-    try {
-      const [modDiscs] = await db.query(
-        `SELECT DISTINCT d.id, d.nome, d.abreviatura
-         FROM modulacao mo
-         JOIN disciplinas d ON d.id = mo.disciplina_id
-         WHERE mo.turma_id = ? AND mo.escola_id = ?
-         ORDER BY d.nome ASC`,
-        [turmaId, escola_id]
-      );
-      for (const d of modDiscs) {
-        if (!discMap.has(d.id)) {
-          discMap.set(d.id, {
-            id: d.id,
-            nome: d.nome,
-            abreviatura: d.abreviatura || null,
-          });
-        }
-      }
-    } catch {
-      // Modulação opcional
-    }
-
-    const disciplinas = [...discMap.values()];
-
-    // Mapa de notas: { "alunoId_disciplinaId": nota }
-    const notasMap = {};
-    for (const n of notasRows) {
-      notasMap[`${n.aluno_id}_${n.disciplina_id}`] = Number(n.nota);
-    }
+    // 5) Consolidação canônica de disciplinas e notas da turma (elimina colunas duplicadas de alunos transferidos)
+    const alunoIds = alunos.map(a => a.id);
+    const { disciplinas, notasMap, flags } = await consolidarNotasDaTurma(db, {
+      escola_id,
+      turma_id: Number(turmaId),
+      alunoIds,
+      ano,
+      bimestre,
+      flagsRows,
+      incluirModulacaoSemNota: true,
+    });
+    const flagsSet = new Set(flags);
 
     // 7) Logos da Escola
     const logos = await getEscolaLogos(escola_id);

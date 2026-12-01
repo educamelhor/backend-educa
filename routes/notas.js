@@ -11,7 +11,12 @@
 
 import express from "express";
 import db from "../db.js";
-import { reconciliarNotasComModulacao, sincronizarDiarioParaBoletim } from "../utils/disciplinasHelper.js";
+import {
+  reconciliarNotasComModulacao,
+  sincronizarDiarioParaBoletim,
+  consolidarNotasDaTurma,
+  saoDisciplinasEquivalentes,
+} from "../utils/disciplinasHelper.js";
 import { gerarMapaNotaPdf } from "./mapa-nota-pdf.js";
 import { gerarMediaAnualPdf } from "./media-anual-pdf.js";
 
@@ -55,16 +60,26 @@ router.get("/alunos/:id/notas", verificarEscola, async (req, res) => {
     const { escola_id } = req.user;
 
     const [[alRow]] = await db.query(
-      "SELECT turma_id FROM alunos WHERE id = ? AND escola_id = ? LIMIT 1",
+      `SELECT a.turma_id, t.ano AS turma_ano
+       FROM alunos a
+       LEFT JOIN turmas t ON t.id = a.turma_id
+       WHERE a.id = ? AND a.escola_id = ?
+       LIMIT 1`,
       [alunoId, escola_id]
     );
     if (alRow?.turma_id) {
+      await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(alRow.turma_id) }).catch(() => {});
       await sincronizarDiarioParaBoletim(db, escola_id, { turma_id: Number(alRow.turma_id) }).catch(() => {});
     }
 
     const [rows] = await db.query(
       `SELECT 
-         d.nome      AS disciplina,
+         n.id          AS nota_id,
+         n.escola_id   AS nota_escola_id,
+         d.nome        AS disciplina,
+         d.nome_oficial,
+         d.abreviatura,
+         d.escola_id   AS disc_escola_id,
          n.disciplina_id,
          n.ano,
          n.bimestre,
@@ -79,7 +94,130 @@ router.get("/alunos/:id/notas", verificarEscola, async (req, res) => {
       [alunoId, escola_id]
     );
 
-    return res.status(200).json(rows);
+    if (!rows.length) {
+      return res.status(200).json([]);
+    }
+
+    // Carrega disciplinas canônicas da turma/escola atual para unificar disciplinas equivalentes
+    // de estudantes vindos transferidos de outra escola no mesmo ano letivo.
+    let ancorasEscola = [];
+    try {
+      const [modTurma] = alRow?.turma_id
+        ? await db.query(
+            `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.escola_id
+             FROM modulacao mo
+             JOIN disciplinas d ON d.id = mo.disciplina_id
+             WHERE mo.turma_id = ? AND mo.escola_id = ?`,
+            [alRow.turma_id, escola_id]
+          )
+        : [[]];
+      const [cargasTurma] = alRow?.turma_id
+        ? await db.query(
+            `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.escola_id
+             FROM turma_cargas tc
+             JOIN disciplinas d ON d.id = tc.disciplina_id
+             WHERE tc.turma_id = ? AND d.escola_id = ?`,
+            [alRow.turma_id, escola_id]
+          )
+        : [[]];
+      const [catEscola] = await db.query(
+        `SELECT id, nome, nome_oficial, abreviatura, escola_id
+         FROM disciplinas
+         WHERE escola_id = ?`,
+        [escola_id]
+      );
+      for (const d of [...modTurma, ...cargasTurma, ...catEscola]) {
+        if (!ancorasEscola.some((anc) => saoDisciplinasEquivalentes(d, anc))) {
+          ancorasEscola.push(d);
+        }
+      }
+    } catch {
+      ancorasEscola = [];
+    }
+
+    const anoAlvo = Number(alRow?.turma_ano) || new Date().getFullYear();
+    const historicoAnosAnteriores = [];
+    const melhorAnoAtual = new Map();
+
+    for (const r of rows) {
+      if (Number(r.ano) !== anoAlvo || ancorasEscola.length === 0) {
+        historicoAnosAnteriores.push({
+          disciplina: r.disciplina,
+          disciplina_id: r.disciplina_id,
+          ano: r.ano,
+          bimestre: r.bimestre,
+          nota: r.nota,
+          faltas: r.faltas,
+          aluno_id: r.aluno_id,
+        });
+        continue;
+      }
+
+      const isMesmaEscola =
+        Number(r.nota_escola_id) === Number(escola_id) &&
+        Number(r.disc_escola_id) === Number(escola_id);
+
+      const discCand = {
+        id: r.disciplina_id,
+        nome: r.disciplina,
+        nome_oficial: r.nome_oficial || null,
+        abreviatura: r.abreviatura || null,
+        escola_id: r.disc_escola_id,
+      };
+      const ancora = ancorasEscola.find((anc) => saoDisciplinasEquivalentes(discCand, anc)) || null;
+
+      if (!ancora && !isMesmaEscola) {
+        // Ignora disciplina exclusiva de outra escola sem equivalente na escola atual
+        continue;
+      }
+
+      const targetDiscId = ancora ? ancora.id : r.disciplina_id;
+      const targetDiscNome = ancora ? ancora.nome : r.disciplina;
+      const cellKey = `${r.ano}_${r.bimestre}_${targetDiscId}`;
+
+      const temNota = r.nota !== null && r.nota !== undefined && r.nota !== "";
+      const candidato = {
+        disciplina: targetDiscNome,
+        disciplina_id: targetDiscId,
+        ano: r.ano,
+        bimestre: r.bimestre,
+        nota: r.nota,
+        faltas: r.faltas,
+        aluno_id: r.aluno_id,
+        _pMesmaEscola: isMesmaEscola ? 1 : 0,
+        _pTemNota: temNota ? 1 : 0,
+        _pExata: Number(r.disciplina_id) === Number(targetDiscId) ? 1 : 0,
+        _pId: Number(r.nota_id) || 0,
+      };
+
+      const atual = melhorAnoAtual.get(cellKey);
+      if (!atual) {
+        melhorAnoAtual.set(cellKey, candidato);
+      } else {
+        const ganha =
+          candidato._pTemNota !== atual._pTemNota
+            ? candidato._pTemNota > atual._pTemNota
+            : candidato._pMesmaEscola !== atual._pMesmaEscola
+            ? candidato._pMesmaEscola > atual._pMesmaEscola
+            : candidato._pExata !== atual._pExata
+            ? candidato._pExata > atual._pExata
+            : candidato._pId > atual._pId;
+        if (ganha) {
+          if ((candidato.faltas === null || candidato.faltas === undefined) && atual.faltas != null) {
+            candidato.faltas = atual.faltas;
+          }
+          melhorAnoAtual.set(cellKey, candidato);
+        } else if ((atual.faltas === null || atual.faltas === undefined) && candidato.faltas != null) {
+          atual.faltas = candidato.faltas;
+        }
+      }
+    }
+
+    const consolidadosAnoAtual = [...melhorAnoAtual.values()]
+      .sort((a, b) => Number(a.bimestre) - Number(b.bimestre) || String(a.disciplina || "").localeCompare(String(b.disciplina || ""), "pt-BR"))
+      .map(({ _pMesmaEscola, _pTemNota, _pExata, _pId, ...clean }) => clean);
+
+    return res.status(200).json([...historicoAnosAnteriores, ...consolidadosAnoAtual]);
   } catch (err) {
     console.warn("Notas não encontradas ou erro:", err?.code, err?.message);
     return res.status(200).json([]);
@@ -401,8 +539,8 @@ router.get("/turmas/:turmaId/mapa-nota", verificarEscola, async (req, res) => {
 
     console.log(`[mapa-nota] usuario_id=${usuario_id}, escola_id=${escola_id}, turmaId=${turmaId}, bimestre=${bimestre}, ano=${ano}`);
 
-    // Reconcilia notas x modulação (não-bloqueante) e sincroniza notas completas do Diário para o Boletim
-    reconciliarNotasComModulacao(db, escola_id).catch(() => {});
+    // Reconcilia notas x modulação da turma e sincroniza notas completas do Diário para o Boletim
+    await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
     await sincronizarDiarioParaBoletim(db, escola_id, { turma_id: Number(turmaId), ano, bimestre }).catch(() => {});
 
     // 1) Alunos matriculados na turma (ordenados por nome)
@@ -415,25 +553,12 @@ router.get("/turmas/:turmaId/mapa-nota", verificarEscola, async (req, res) => {
       [turmaId, escola_id, ano]
     );
 
-    // 2) Notas da turma no bimestre/ano (tabela notas = boletim exportado)
     const alunoIds = alunos.map(a => a.id);
     if (alunoIds.length === 0) {
       return res.json({ ok: true, alunos: [], disciplinas: [], notas: {}, flags: [] });
     }
 
-    const placeholders = alunoIds.map(() => "?").join(",");
-    const [notasRows] = await db.query(
-      `SELECT n.aluno_id, n.disciplina_id, d.nome AS disciplina, d.abreviatura, n.nota
-       FROM notas n
-       JOIN disciplinas d ON d.id = n.disciplina_id
-       WHERE n.aluno_id IN (${placeholders})
-         AND n.bimestre = ?
-         AND n.ano = ?
-       ORDER BY d.nome`,
-      [...alunoIds, bimestre, ano]
-    );
-
-    // 3) Flags de "não destaque" do professor logado
+    // 2) Flags de "não destaque" do professor logado
     const [flagsRows] = await db.query(
       `SELECT aluno_id, disciplina_id
        FROM mapa_nota_flags
@@ -441,10 +566,7 @@ router.get("/turmas/:turmaId/mapa-nota", verificarEscola, async (req, res) => {
       [escola_id, usuario_id, bimestre, ano]
     );
 
-    // 4) Disciplina(s) que o professor logado leciona para essa turma
-    // Fonte de verdade: tripla professor_id + disciplina_id + turma_id na tabela modulacao
-    // A ponte usuarios → professores é via CPF (não existe usuario_id em professores)
-    // Um professor pode ter N disciplinas na mesma turma — DISTINCT retorna todas.
+    // 3) Disciplina(s) que o professor logado leciona para essa turma
     const semestreBim = bimestre <= 2 ? 1 : 2;
     let discsProfessor = new Set();
     try {
@@ -464,34 +586,22 @@ router.get("/turmas/:turmaId/mapa-nota", verificarEscola, async (req, res) => {
       discsProfessor = new Set(discProfRows.map(r => r.disciplina_id));
       console.log(`[mapa-nota] usuario_id=${usuario_id} → discsProfessor na turma ${turmaId} (bimestre ${bimestre}, semestre ${semestreBim}):`, [...discsProfessor]);
     } catch (discErr) {
-      // Nao critico: professor nao tera celulas editaveis, mas tabela continua funcional
       console.warn("[mapa-nota] Erro ao buscar disciplinas do professor:", discErr.message);
     }
 
-    // 5) Montar lista de disciplinas únicas (em ordem)
-    const discMap = new Map();
-    for (const n of notasRows) {
-      if (!discMap.has(n.disciplina_id)) {
-        discMap.set(n.disciplina_id, {
-          id: n.disciplina_id,
-          nome: n.disciplina,
-          abreviatura: n.abreviatura || null,
-          minha: discsProfessor.has(n.disciplina_id),
-        });
-      }
-    }
-    const disciplinas = [...discMap.values()];
+    // 4) Consolidação canônica de disciplinas e notas da turma (elimina colunas duplicadas de alunos transferidos)
+    const { disciplinas, notasMap, flags } = await consolidarNotasDaTurma(db, {
+      escola_id,
+      turma_id: Number(turmaId),
+      alunoIds,
+      ano,
+      bimestre,
+      flagsRows,
+      discsProfessor,
+      incluirModulacaoSemNota: false,
+    });
 
-    // 6) Montar mapa de notas: { "alunoId_disciplinaId": nota }
-    const notasMap = {};
-    for (const n of notasRows) {
-      notasMap[`${n.aluno_id}_${n.disciplina_id}`] = Number(n.nota);
-    }
-
-    // 7) Montar set de flags: ["alunoId_disciplinaId"]
-    const flagsSet = flagsRows.map(f => `${f.aluno_id}_${f.disciplina_id}`);
-
-    return res.json({ ok: true, alunos, disciplinas, notas: notasMap, flags: flagsSet });
+    return res.json({ ok: true, alunos, disciplinas, notas: notasMap, flags });
   } catch (err) {
     console.error("[mapa-nota] Erro:", err.message);
     return res.status(500).json({ ok: false, error: "Erro ao carregar mapa de notas." });
@@ -517,7 +627,7 @@ router.get("/turmas/:turmaId/media-anual", verificarEscola, async (req, res) => 
 
     console.log(`[media-anual] escola_id=${escola_id}, turmaId=${turmaId}, ano=${ano}`);
 
-    reconciliarNotasComModulacao(db, escola_id).catch(() => {});
+    await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
     await sincronizarDiarioParaBoletim(db, escola_id, { turma_id: Number(turmaId), ano }).catch(() => {});
 
     // 1) Alunos matriculados na turma (ordenados por nome)
@@ -535,41 +645,14 @@ router.get("/turmas/:turmaId/media-anual", verificarEscola, async (req, res) => 
       return res.json({ ok: true, alunos: [], disciplinas: [], medias: {}, somas: {} });
     }
 
-    // 2) Média anual e soma por aluno e disciplina (soma de notas no ano / 4)
-    const placeholders = alunoIds.map(() => "?").join(",");
-    const [rows] = await db.query(
-      `SELECT n.aluno_id, n.disciplina_id, d.nome AS disciplina, d.abreviatura,
-              ROUND(SUM(n.nota), 1) AS soma,
-              ROUND(SUM(n.nota) / 4.0, 1) AS media
-       FROM notas n
-       JOIN disciplinas d ON d.id = n.disciplina_id
-       WHERE n.aluno_id IN (${placeholders})
-         AND n.ano = ?
-       GROUP BY n.aluno_id, n.disciplina_id, d.nome, d.abreviatura
-       ORDER BY d.nome`,
-      [...alunoIds, ano]
-    );
-
-    // 3) Montar lista de disciplinas únicas
-    const discMap = new Map();
-    for (const r of rows) {
-      if (!discMap.has(r.disciplina_id)) {
-        discMap.set(r.disciplina_id, {
-          id: r.disciplina_id,
-          nome: r.disciplina,
-          abreviatura: r.abreviatura || null,
-        });
-      }
-    }
-    const disciplinas = [...discMap.values()];
-
-    // 4) Montar mapas de médias e somas: { "alunoId_disciplinaId": valor }
-    const mediasMap = {};
-    const somasMap = {};
-    for (const r of rows) {
-      mediasMap[`${r.aluno_id}_${r.disciplina_id}`] = Number(r.media);
-      somasMap[`${r.aluno_id}_${r.disciplina_id}`] = Number(r.soma);
-    }
+    // 2) Consolidação canônica por (aluno_id, disciplina_canonica, bimestre) — sem colunas fantasmas de outra escola
+    const { disciplinas, mediasMap, somasMap } = await consolidarNotasDaTurma(db, {
+      escola_id,
+      turma_id: Number(turmaId),
+      alunoIds,
+      ano,
+      incluirModulacaoSemNota: false,
+    });
 
     return res.json({ ok: true, alunos, disciplinas, medias: mediasMap, somas: somasMap });
   } catch (err) {
