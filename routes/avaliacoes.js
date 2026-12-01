@@ -365,6 +365,20 @@ router.get("/solicitacoes-reabertura", async (req, res) => {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
 
+    // Backfill retroativo e idempotente para solicitações antigas gravadas com professor_id NULL
+    await pool.query(
+      `UPDATE solicitacoes_reabertura_diario s
+       LEFT JOIN diario_fechamento df
+         ON df.plano_id = s.plano_id AND df.turma_id = s.turma_id
+       LEFT JOIN planos_avaliacao av
+         ON av.id = s.plano_id
+       SET s.professor_id = COALESCE(NULLIF(df.fechado_por, 0), NULLIF(av.usuario_id, 0))
+       WHERE s.escola_id = ?
+         AND (s.professor_id IS NULL OR s.professor_id = 0)
+         AND COALESCE(NULLIF(df.fechado_por, 0), NULLIF(av.usuario_id, 0)) IS NOT NULL`,
+      [escola_id]
+    ).catch(() => {});
+
     const whereStatus = statusFiltro === "todas" ? "" : "AND s.status = ?";
     const params = statusFiltro === "todas"
       ? [escola_id]
@@ -372,21 +386,86 @@ router.get("/solicitacoes-reabertura", async (req, res) => {
 
     const [rows] = await pool.query(`
       SELECT
-        s.id, s.plano_id, s.turma_id, s.escola_id,
+        s.id, s.plano_id, s.turma_id, s.escola_id, s.professor_id,
         s.aluno_id, s.aluno_nome, s.motivo, s.status,
         s.resposta_pedagogico, s.respondido_em, s.criado_em,
-        p.nome         AS professor_nome,
-        p.foto         AS professor_foto,
-        t.nome         AS turma_nome,
+        COALESCE(
+          NULLIF(TRIM(u.nome), ''),
+          (SELECT pf.nome
+             FROM professores pf
+            WHERE pf.escola_id = s.escola_id
+              AND REPLACE(REPLACE(COALESCE(pf.cpf, ''), '.', ''), '-', '') =
+                  REPLACE(REPLACE(COALESCE(u.cpf, ''), '.', ''), '-', '')
+              AND TRIM(COALESCE(u.cpf, '')) <> ''
+            LIMIT 1),
+          (SELECT pf2.nome
+             FROM professores pf2
+            WHERE pf2.id = s.professor_id
+              AND pf2.escola_id = s.escola_id
+            LIMIT 1)
+        ) AS professor_nome,
+        COALESCE(
+          (SELECT NULLIF(TRIM(pf.foto), '')
+             FROM professores pf
+            WHERE pf.escola_id = s.escola_id
+              AND REPLACE(REPLACE(COALESCE(pf.cpf, ''), '.', ''), '-', '') =
+                  REPLACE(REPLACE(COALESCE(u.cpf, ''), '.', ''), '-', '')
+              AND TRIM(COALESCE(u.cpf, '')) <> ''
+            LIMIT 1),
+          NULLIF(TRIM(u.foto), '')
+        ) AS professor_foto,
+        COALESCE(t.nome, av.turmas) AS turma_nome,
         av.disciplina,
         av.bimestre
       FROM solicitacoes_reabertura_diario s
-      LEFT JOIN usuarios         p  ON p.id  = s.professor_id
-      LEFT JOIN turmas           t  ON t.id  = s.turma_id
       LEFT JOIN planos_avaliacao av ON av.id = s.plano_id
+      LEFT JOIN usuarios u ON u.id = COALESCE(
+        NULLIF(s.professor_id, 0),
+        (SELECT NULLIF(df.fechado_por, 0)
+           FROM diario_fechamento df
+          WHERE df.plano_id = s.plano_id AND df.turma_id = s.turma_id
+          ORDER BY df.id DESC
+          LIMIT 1),
+        NULLIF(av.usuario_id, 0)
+      )
+      LEFT JOIN turmas t ON t.id = s.turma_id
       WHERE s.escola_id = ? ${whereStatus}
       ORDER BY s.criado_em DESC
     `, params);
+
+    // Fallback adicional via modulação da turma caso alguma solicitação histórica ainda esteja sem professor_nome
+    const semNome = rows.filter((r) => !r.professor_nome && r.turma_id && r.disciplina);
+    if (semNome.length > 0) {
+      try {
+        const [modsEscola] = await pool.query(
+          `SELECT mo.turma_id, mo.semestre, d.id AS disc_id, d.nome, d.nome_oficial, d.abreviatura,
+                  pr.nome AS prof_nome, pr.foto AS prof_foto
+             FROM modulacao mo
+             JOIN disciplinas d ON d.id = mo.disciplina_id
+             JOIN professores pr ON pr.id = mo.professor_id
+            WHERE mo.escola_id = ?`,
+          [escola_id]
+        );
+        for (const r of semNome) {
+          const bimNum = parseBimestre(r.bimestre);
+          const semAlvo = bimNum && bimNum > 2 ? 2 : 1;
+          const candidatos = modsEscola.filter((m) => Number(m.turma_id) === Number(r.turma_id));
+          if (!candidatos.length) continue;
+          const discMatch = resolverDisciplina(r.disciplina, candidatos);
+          if (!discMatch) continue;
+          const modFinal =
+            candidatos.find(
+              (m) => Number(m.disc_id) === Number(discMatch.disc_id) && Number(m.semestre) === semAlvo
+            ) || candidatos.find((m) => Number(m.disc_id) === Number(discMatch.disc_id));
+          if (modFinal?.prof_nome) {
+            r.professor_nome = modFinal.prof_nome;
+            if (!r.professor_foto && modFinal.prof_foto) {
+              r.professor_foto = modFinal.prof_foto;
+            }
+          }
+        }
+      } catch (_) {}
+    }
 
     return res.json({ ok: true, solicitacoes: rows });
   } catch (err) {
@@ -403,7 +482,15 @@ router.get("/solicitacoes-reabertura", async (req, res) => {
 router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
   const { solicitacaoId } = req.params;
   const { status, resposta } = req.body;
-  const respondido_por = req.user?.id || null;
+  const escola_id = req.user?.escola_id || req.headers["x-escola-id"] || null;
+  const respondido_por =
+    req.user?.usuario_id ||
+    req.user?.id ||
+    req.user?.userId ||
+    req.user?.usuarioId ||
+    req.user?.user_id ||
+    req.user?.id_usuario ||
+    null;
 
   if (!["APROVADA", "NEGADA"].includes(status)) {
     return res.status(400).json({ ok: false, error: "Status invalido. Use APROVADA ou NEGADA." });
@@ -413,10 +500,10 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
   try {
     await conn.beginTransaction();
 
-    // Buscar solicitacao
+    // Buscar solicitacao escopada à escola
     const [[sol]] = await conn.query(
-      "SELECT * FROM solicitacoes_reabertura_diario WHERE id = ?",
-      [solicitacaoId]
+      "SELECT * FROM solicitacoes_reabertura_diario WHERE id = ? AND (? IS NULL OR escola_id = ?)",
+      [solicitacaoId, escola_id, escola_id]
     );
     if (!sol) {
       await conn.rollback();
@@ -1593,7 +1680,15 @@ router.post("/:id/exportar-boletim", async (req, res) => {
 router.post("/:id/solicitar-reabertura-diario", async (req, res) => {
   const planoId = req.params.id;
   const { turma_id, motivo, aluno_id, aluno_nome } = req.body;
-  const professor_id = req.user?.id || req.headers["x-professor-id"] || null;
+  const professor_id =
+    req.user?.usuario_id ||
+    req.user?.id ||
+    req.user?.userId ||
+    req.user?.usuarioId ||
+    req.user?.user_id ||
+    req.user?.id_usuario ||
+    req.headers["x-professor-id"] ||
+    null;
   const escola_id = req.user?.escola_id || req.headers["x-escola-id"] || null;
 
   if (!turma_id || !motivo?.trim()) {
