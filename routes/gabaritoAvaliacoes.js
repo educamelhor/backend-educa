@@ -33,12 +33,25 @@ router.get("/", async (req, res) => {
 
     let sql = `
       SELECT ga.*,
-        (SELECT COUNT(*) FROM gabarito_lotes gl JOIN gabarito_arquivos garq ON garq.lote_id = gl.id WHERE gl.avaliacao_id = ga.id AND gl.escola_id = ga.escola_id) AS total_arquivos_lotes,
-        (SELECT COUNT(*) FROM gabarito_respostas gr WHERE gr.avaliacao_id = ga.id AND gr.escola_id = ga.escola_id) AS total_respostas
+        COALESCE(arq_agg.total_arquivos_lotes, 0) AS total_arquivos_lotes,
+        COALESCE(resp_agg.total_respostas, 0) AS total_respostas
       FROM gabarito_avaliacoes ga
+      LEFT JOIN (
+        SELECT gl.avaliacao_id, COUNT(garq.id) AS total_arquivos_lotes
+        FROM gabarito_lotes gl
+        JOIN gabarito_arquivos garq ON garq.lote_id = gl.id
+        WHERE gl.escola_id = ?
+        GROUP BY gl.avaliacao_id
+      ) arq_agg ON arq_agg.avaliacao_id = ga.id
+      LEFT JOIN (
+        SELECT gr.avaliacao_id, COUNT(*) AS total_respostas
+        FROM gabarito_respostas gr
+        WHERE gr.escola_id = ?
+        GROUP BY gr.avaliacao_id
+      ) resp_agg ON resp_agg.avaliacao_id = ga.id
       WHERE ga.escola_id = ?
     `;
-    const params = [escola_id];
+    const params = [escola_id, escola_id, escola_id];
 
     if (status) {
       sql += " AND ga.status = ?";
@@ -49,11 +62,12 @@ router.get("/", async (req, res) => {
       params.push(bimestre);
     }
 
-    sql += " ORDER BY ga.created_at DESC";
+    sql += " ORDER BY ga.created_at DESC, ga.id DESC";
 
-    if (limit) {
+    const limitNum = Number(limit);
+    if (Number.isFinite(limitNum) && limitNum > 0) {
       sql += " LIMIT ?";
-      params.push(Number(limit));
+      params.push(Math.floor(limitNum));
     }
 
     const [rows] = await pool.query(sql, params);
