@@ -92,6 +92,33 @@ function aplicarHintsNoForm(form, hints) {
  * Passe Único OMR v4.0 (/analisar-gabarito) com fallback automático para (/crop-gabarito + /corrigir-bolhas)
  * caso o container Python esteja em meio a rolling deploy.
  */
+/**
+ * Verifica saúde do serviço Python OMR usando AbortSignal.timeout (compatível com node-fetch v3)
+ * e 1 retry rápido caso um worker Gunicorn esteja reciclando (--max-requests).
+ */
+async function verificarSaudeOMR(omrUrl, timeoutMs = 6000) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const resp = await fetch(`${omrUrl}/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (resp.ok) return true;
+      lastErr = new Error(`HTTP ${resp.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt === 1) {
+      await new Promise((r) => setTimeout(r, 600));
+    }
+  }
+  throw lastErr || new Error("OMR health check falhou");
+}
+
+/**
+ * Passe Único OMR v4.2 (/analisar-gabarito) com retry automático p/ falhas transitórias de rede/worker
+ * e fallback para (/crop-gabarito + /corrigir-bolhas) durante rolling deploy.
+ */
 async function executarAnaliseOMRUnificada({
   fileBuffer,
   filename,
@@ -99,72 +126,99 @@ async function executarAnaliseOMRUnificada({
   omrUrl,
   returnAligned = false,
   includeDebug = false,
-  timeoutMs = 45000,
+  timeoutMs = 50000,
 }) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const form = new FormData();
-    form.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
-    aplicarHintsNoForm(form, hints);
-    if (returnAligned) form.append("return_aligned", "1");
-    if (includeDebug) form.append("include_debug", "1");
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const form = new FormData();
+      form.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
+      aplicarHintsNoForm(form, hints);
+      if (returnAligned) form.append("return_aligned", "1");
+      if (includeDebug) form.append("include_debug", "1");
 
-    const resp = await fetch(`${omrUrl}/analisar-gabarito`, {
-      method: "POST",
-      body: form,
-      headers: form.getHeaders(),
-      signal: controller.signal,
-    });
-
-    if (resp.ok) {
-      return await resp.json();
-    }
-
-    // Fallback rolling-deploy: se /analisar-gabarito ainda não existir (404), usa rota legada
-    if (resp.status === 404) {
-      const formCrop = new FormData();
-      formCrop.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
-      const respCrop = await fetch(`${omrUrl}/crop-gabarito`, {
+      const resp = await fetch(`${omrUrl}/analisar-gabarito`, {
         method: "POST",
-        body: formCrop,
-        headers: formCrop.getHeaders(),
+        body: form,
+        headers: form.getHeaders(),
+        signal: controller.signal,
       });
-      if (!respCrop.ok) {
-        const errTxt = await respCrop.text().catch(() => "");
-        throw new Error(`Falha no alinhamento legado (${respCrop.status}): ${errTxt.slice(0, 120)}`);
-      }
-      const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
-      const formBolhas = new FormData();
-      formBolhas.append("file", cropBuffer, { filename: "crop.png" });
-      aplicarHintsNoForm(formBolhas, hints);
-      const respBolhas = await fetch(`${omrUrl}/corrigir-bolhas`, {
-        method: "POST",
-        body: formBolhas,
-        headers: formBolhas.getHeaders(),
-      });
-      if (!respBolhas.ok) {
-        throw new Error(`Falha na leitura de bolhas legada (${respBolhas.status})`);
-      }
-      const bolhasData = await respBolhas.json();
-      return {
-        ...bolhasData,
-        alignedJpgBase64: returnAligned ? cropBuffer.toString("base64") : undefined,
-      };
-    }
 
-    const errBody = await resp.text().catch(() => "");
-    throw new Error(`OMR retornou HTTP ${resp.status}: ${errBody.slice(0, 160)}`);
-  } finally {
-    clearTimeout(timer);
+      if (resp.ok) {
+        return await resp.json();
+      }
+
+      // Fallback rolling-deploy: se /analisar-gabarito ainda não existir (404), usa rota legada
+      if (resp.status === 404) {
+        const formCrop = new FormData();
+        formCrop.append("file", fileBuffer, { filename: filename || "gabarito.jpg" });
+        const respCrop = await fetch(`${omrUrl}/crop-gabarito`, {
+          method: "POST",
+          body: formCrop,
+          headers: formCrop.getHeaders(),
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!respCrop.ok) {
+          const errTxt = await respCrop.text().catch(() => "");
+          throw new Error(`Falha no alinhamento legado (${respCrop.status}): ${errTxt.slice(0, 120)}`);
+        }
+        const cropBuffer = Buffer.from(await respCrop.arrayBuffer());
+        const formBolhas = new FormData();
+        formBolhas.append("file", cropBuffer, { filename: "crop.png" });
+        aplicarHintsNoForm(formBolhas, hints);
+        const respBolhas = await fetch(`${omrUrl}/corrigir-bolhas`, {
+          method: "POST",
+          body: formBolhas,
+          headers: formBolhas.getHeaders(),
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!respBolhas.ok) {
+          throw new Error(`Falha na leitura de bolhas legada (${respBolhas.status})`);
+        }
+        const bolhasData = await respBolhas.json();
+        return {
+          ...bolhasData,
+          alignedJpgBase64: returnAligned ? cropBuffer.toString("base64") : undefined,
+        };
+      }
+
+      // Se for erro transitório de gateway/worker (502/503/504) na 1ª tentativa, tenta mais 1 vez
+      if ([502, 503, 504].includes(resp.status) && attempt === 1) {
+        lastErr = new Error(`OMR HTTP ${resp.status}`);
+        await new Promise((r) => setTimeout(r, 850));
+        continue;
+      }
+
+      const errBody = await resp.text().catch(() => "");
+      throw new Error(`OMR retornou HTTP ${resp.status}: ${errBody.slice(0, 160)}`);
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || "");
+      const transitorio =
+        err?.name === "AbortError" ||
+        err?.code === "ECONNRESET" ||
+        err?.code === "ECONNREFUSED" ||
+        msg.includes("socket hang up") ||
+        msg.includes("OMR HTTP 50");
+      if (attempt === 1 && transitorio) {
+        await new Promise((r) => setTimeout(r, 850));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw lastErr;
 }
 
 /**
- * Contingência automática (Tier 2): acionada EXCLUSIVAMENTE quando o QR Code está fisicamente
- * rasgado/grampeado/ilegível após toda a cascata Python (zxing-cpp + pyzbar + OpenCV).
- * Recorta os 30% superiores do cabeçalho e usa o Azure Computer Vision (já ativo em ocr.js)
- * para cruzar RE ou Nome contra a lista fechada de alunos da turma.
+ * Contingência automática (Tier 2): acionada quando o QR Code está fisicamente
+ * rasgado, grampeado ou borrado (ex: QR denso v1 em baixa resolução).
+ * Recorta os 32% superiores do cabeçalho e usa o Azure Computer Vision
+ * para cruzar RE ou Nome contra os alunos da turma e, em fallback sem ambiguidade, da escola.
  */
 async function identificarAlunoViaOCRFallback({
   rawBuffer,
@@ -184,10 +238,10 @@ async function identificarAlunoViaOCRFallback({
 
     const meta = await sharp(sourceImg).metadata();
     if (meta?.width && meta?.height) {
-      const cropH = Math.max(80, Math.round(meta.height * 0.30));
+      const cropH = Math.max(90, Math.round(meta.height * 0.32));
       sourceImg = await sharp(sourceImg)
         .extract({ left: 0, top: 0, width: meta.width, height: cropH })
-        .jpeg({ quality: 88 })
+        .jpeg({ quality: 90 })
         .toBuffer();
     }
 
@@ -199,7 +253,7 @@ async function identificarAlunoViaOCRFallback({
           "Ocp-Apim-Subscription-Key": apiKey,
           "Content-Type": "image/jpeg",
         },
-        timeout: 10000,
+        timeout: 12000,
       }
     );
 
@@ -211,9 +265,10 @@ async function identificarAlunoViaOCRFallback({
     }
     const textoOcr = linhas.join("\n");
     if (!textoOcr) return null;
+    const textoLinear = textoOcr.replace(/\s+/g, " ");
 
-    // 1) Tentar match exato por código RE (priorizando os matriculados na turma)
-    const reMatches = [...textoOcr.matchAll(/\b(\d{4,10})\b/g)].map((m) => m[1]);
+    // 1) Tentar match exato por código RE nos candidatos da turma/avaliação
+    const reMatches = [...new Set([...textoLinear.matchAll(/\b(\d{4,10})\b/g)].map((m) => m[1]))];
     const mapaTurmaPorCodigo = new Map(alunosTurma.map((a) => [String(a.codigo).trim(), a]));
     for (const candRe of reMatches) {
       if (mapaTurmaPorCodigo.has(candRe)) {
@@ -227,11 +282,11 @@ async function identificarAlunoViaOCRFallback({
       }
     }
 
-    // Se havia "RE:" explícito e o aluno pertence a outra turma da mesma escola
-    const explicitRe = textoOcr.match(/(?:RE|MATR[IÍ]CULA|C[ÓO]DIGO)\s*[:\-–]?\s*(\d{5,10})/i);
+    // 2) Rótulo "RE:" explícito (mesmo quando o Azure separa "RE:" e o número em linhas adjacentes)
+    const explicitRe = textoLinear.match(/(?:RE|MATR[IÍ]CULA|C[ÓO]DIGO)\s*[:\-–.]?\s*(\d{4,10})/i);
     if (explicitRe?.[1]) {
       const [rowsEsc] = await pool.query(
-        "SELECT codigo, estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1",
+        "SELECT codigo, estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? ORDER BY (status = 'ativo') DESC LIMIT 1",
         [explicitRe[1], escolaId]
       );
       if (rowsEsc.length > 0) {
@@ -244,20 +299,37 @@ async function identificarAlunoViaOCRFallback({
       }
     }
 
-    // 2) Tentar match pelo nome impresso em "ALUNO: NOME COMPLETO" restrito aos alunos da turma
-    if (alunosTurma.length > 0) {
+    // 2b) Se havia números de 5..10 dígitos no cabeçalho (ignorando anos 2024..2030), checar match único na escola
+    const codigosCandEsc = reMatches.filter((n) => n.length >= 5 && !/^202\d$/.test(n));
+    if (codigosCandEsc.length > 0) {
+      const [rowsCand] = await pool.query(
+        `SELECT codigo, estudante, turma_id FROM alunos
+         WHERE escola_id = ? AND status = 'ativo' AND codigo IN (?)`,
+        [escolaId, codigosCandEsc]
+      );
+      if (rowsCand.length === 1) {
+        return {
+          codigo_aluno: String(rowsCand[0].codigo),
+          nome_aluno: rowsCand[0].estudante,
+          turma_id: rowsCand[0].turma_id || null,
+          metodo: "ocr_cabecalho_re",
+        };
+      }
+    }
+
+    // 3) Match pelo nome impresso em "ALUNO: NOME COMPLETO" (primeiro na turma; se vazia, nos ativos da escola)
+    const buscarMelhorNome = (listaAlunos, ratioMin, minHits) => {
       const textoNorm = normalizarTextoSimples(textoOcr);
       let melhorAluno = null;
       let melhorScore = 0;
       let empate = false;
-
-      for (const al of alunosTurma) {
+      for (const al of listaAlunos) {
         const nomeNorm = normalizarTextoSimples(al.estudante);
         const tokens = nomeNorm.split(" ").filter((t) => t.length >= 3);
         if (tokens.length < 2) continue;
         const hits = tokens.filter((t) => textoNorm.includes(t)).length;
         const ratio = hits / tokens.length;
-        if (ratio >= 0.80 && hits >= 2) {
+        if (ratio >= ratioMin && hits >= minHits) {
           if (ratio > melhorScore) {
             melhorScore = ratio;
             melhorAluno = al;
@@ -267,12 +339,33 @@ async function identificarAlunoViaOCRFallback({
           }
         }
       }
+      return melhorAluno && !empate ? melhorAluno : null;
+    };
 
-      if (melhorAluno && !empate) {
+    if (alunosTurma.length > 0) {
+      const hitTurma = buscarMelhorNome(alunosTurma, 0.80, 2);
+      if (hitTurma) {
         return {
-          codigo_aluno: String(melhorAluno.codigo),
-          nome_aluno: melhorAluno.estudante,
-          turma_id: melhorAluno.turma_id || null,
+          codigo_aluno: String(hitTurma.codigo),
+          nome_aluno: hitTurma.estudante,
+          turma_id: hitTurma.turma_id || null,
+          metodo: "ocr_cabecalho_nome",
+        };
+      }
+    }
+
+    // Fallback final: se alunosTurma veio vazio (ex: pasta com nome livre), cruza contra alunos ativos da escola c/ rigor alto
+    const [todosEscola] = await pool.query(
+      "SELECT id, codigo, estudante, turma_id FROM alunos WHERE escola_id = ? AND status = 'ativo'",
+      [escolaId]
+    );
+    if (todosEscola.length > 0) {
+      const hitEscola = buscarMelhorNome(todosEscola, 0.86, 3);
+      if (hitEscola) {
+        return {
+          codigo_aluno: String(hitEscola.codigo),
+          nome_aluno: hitEscola.estudante,
+          turma_id: hitEscola.turma_id || null,
           metodo: "ocr_cabecalho_nome",
         };
       }
@@ -535,48 +628,172 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
 });
 
 /**
- * Carrega a lista de alunos ativos da turma de um lote para lookup em memória e contingência OCR.
+ * Extrai chave compacta (série + letra) de um nome de turma ou nome de pasta (ex: "3º A BLOCO 1" -> "3A", "2ª SÉRIE B" -> "2B").
  */
-async function carregarAlunosTurmaDoLote(turmaNome, escolaId) {
-  if (!turmaNome) return [];
+function extrairAssinaturaSerieLetra(str) {
+  const norm = normalizarTextoSimples(str);
+  if (!norm) return null;
+  // Ignorar "1 DIA", "2 DIA", "3 DIA", "BLOCO 1", "BLOCO 2", "BIMESTRE"
+  const limpo = norm
+    .replace(/\b\d+\s*DIA\b/g, " ")
+    .replace(/\bBLOCO\s*\d+\b/g, " ")
+    .replace(/\b\d+\s*BIMESTRE\b/g, " ")
+    .replace(/\b202\d\b/g, " ")
+    .trim();
+  const m = limpo.match(/\b([1-9])\s*(?:ANO|SERIE|EM|EF)?\s*([A-Z])\b/);
+  if (m) return `${m[1]}${m[2]}`;
+  const mCompact = limpo.match(/\b([1-9])([A-Z])\b/);
+  return mCompact ? `${mCompact[1]}${mCompact[2]}` : null;
+}
+
+function detectarTurnoNoTexto(str) {
+  const norm = normalizarTextoSimples(str);
+  if (norm.includes("MATUTINO")) return "MATUTINO";
+  if (norm.includes("VESPERTINO")) return "VESPERTINO";
+  if (norm.includes("NOTURNO")) return "NOTURNO";
+  if (norm.includes("INTEGRAL")) return "INTEGRAL";
+  return null;
+}
+
+/**
+ * Resolve TODOS os alunos ativos elegíveis para um lote (sem usar LIMIT 1 em turmas!),
+ * tratando integralmente:
+ *   1) Escolas semestrais / múltiplos turnos como o POMPS (onde existem turmas homônimas no 1º/2º semestre e turnos);
+ *   2) Pastas de upload com nome livre (ex: "3A MATUTINO", "SCAN_BLOCO2"), recorrendo às turmas vinculadas da avaliação
+ *      ou aos alunos ativos da escola quando necessário.
+ */
+async function carregarAlunosTurmaDoLote(turmaNome, escolaId, opts = {}) {
+  const { turmaIdLote = null, avaliacaoId = null, fallbackEscola = false } = opts;
   try {
-    let [turmaRows] = await pool.query(
-      "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome = ? LIMIT 1",
-      [escolaId, turmaNome]
-    );
-    if (turmaRows.length === 0) {
-      [turmaRows] = await pool.query(
-        "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome LIKE ? LIMIT 1",
-        [escolaId, `%${turmaNome}%`]
+    let avMeta = null;
+    if (avaliacaoId) {
+      const [[avRow]] = await pool.query(
+        "SELECT titulo, turno, turmas_ids FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ? LIMIT 1",
+        [avaliacaoId, escolaId]
       );
+      avMeta = avRow || null;
     }
-    if (turmaRows.length === 0) return [];
-    const turmaId = turmaRows[0].id;
-    const [alunos] = await pool.query(
-      "SELECT id, estudante, codigo, turma_id FROM alunos WHERE turma_id = ? AND escola_id = ? AND status = 'ativo'",
-      [turmaId, escolaId]
+
+    const turnoHint =
+      detectarTurnoNoTexto(turmaNome) ||
+      detectarTurnoNoTexto(avMeta?.turno) ||
+      detectarTurnoNoTexto(avMeta?.titulo);
+
+    const [todasTurmas] = await pool.query(
+      "SELECT id, nome, turno, ano FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+      [escolaId]
     );
-    return alunos || [];
-  } catch {
+
+    const idsCandidatos = new Set();
+    if (turmaIdLote) idsCandidatos.add(Number(turmaIdLote));
+
+    if (turmaNome && todasTurmas.length > 0) {
+      const alvoNorm = normalizarTextoSimples(turmaNome);
+      const alvoSig = extrairAssinaturaSerieLetra(turmaNome);
+
+      // 1) Igualdade exata ou substring normalizada (NUNCA LIMIT 1 -> inclui 1º e 2º semestre!)
+      let matches = todasTurmas.filter((t) => {
+        const tn = normalizarTextoSimples(t.nome);
+        return tn === alvoNorm || (alvoNorm.length >= 3 && (tn.includes(alvoNorm) || alvoNorm.includes(tn)));
+      });
+
+      // 2) Match por assinatura Série+Letra (ex: pasta "3º A BLOCO 1" <-> turma "3ª SÉRIE A")
+      if (matches.length === 0 && alvoSig) {
+        matches = todasTurmas.filter((t) => extrairAssinaturaSerieLetra(t.nome) === alvoSig);
+      }
+
+      // Se há indicação explícita de turno e mais de 1 turma casou, prioriza o turno correspondente (se houver match)
+      if (turnoHint && matches.length > 1) {
+        const matchesTurno = matches.filter(
+          (t) => detectarTurnoNoTexto(t.turno) === turnoHint || detectarTurnoNoTexto(t.nome) === turnoHint
+        );
+        if (matchesTurno.length > 0) matches = matchesTurno;
+      }
+
+      for (const m of matches) idsCandidatos.add(Number(m.id));
+    }
+
+    // Consultar alunos ativos nas turmas candidatas
+    if (idsCandidatos.size > 0) {
+      const [alunosTurma] = await pool.query(
+        `SELECT a.id, a.estudante, a.codigo, a.turma_id, t.nome AS turma_nome
+         FROM alunos a
+         LEFT JOIN turmas t ON t.id = a.turma_id
+         WHERE a.escola_id = ? AND a.status = 'ativo' AND a.turma_id IN (?)
+         ORDER BY a.estudante ASC`,
+        [escolaId, [...idsCandidatos]]
+      );
+      if (alunosTurma.length > 0) return alunosTurma;
+    }
+
+    // Fallback 1: turmas vinculadas à avaliação (avaliacao.turmas_ids)
+    const avTurmasIds = safeJson(avMeta?.turmas_ids);
+    if (Array.isArray(avTurmasIds) && avTurmasIds.length > 0) {
+      const [alunosAv] = await pool.query(
+        `SELECT a.id, a.estudante, a.codigo, a.turma_id, t.nome AS turma_nome
+         FROM alunos a
+         LEFT JOIN turmas t ON t.id = a.turma_id
+         WHERE a.escola_id = ? AND a.status = 'ativo' AND a.turma_id IN (?)
+         ORDER BY a.estudante ASC`,
+        [escolaId, avTurmasIds.map(Number).filter(Boolean)]
+      );
+      if (alunosAv.length > 0) return alunosAv;
+    }
+
+    // Fallback 2 (usado no modal "Vincular aluno" ou quando nome da pasta era genérico): alunos ativos do turno ou escola
+    if (fallbackEscola) {
+      if (turnoHint && todasTurmas.length > 0) {
+        const idsTurno = todasTurmas
+          .filter((t) => detectarTurnoNoTexto(t.turno) === turnoHint)
+          .map((t) => Number(t.id));
+        if (idsTurno.length > 0) {
+          const [alunosTurno] = await pool.query(
+            `SELECT a.id, a.estudante, a.codigo, a.turma_id, t.nome AS turma_nome
+             FROM alunos a
+             LEFT JOIN turmas t ON t.id = a.turma_id
+             WHERE a.escola_id = ? AND a.status = 'ativo' AND a.turma_id IN (?)
+             ORDER BY a.estudante ASC`,
+            [escolaId, idsTurno]
+          );
+          if (alunosTurno.length > 0) return alunosTurno;
+        }
+      }
+      const [alunosEsc] = await pool.query(
+        `SELECT a.id, a.estudante, a.codigo, a.turma_id, t.nome AS turma_nome
+         FROM alunos a
+         LEFT JOIN turmas t ON t.id = a.turma_id
+         WHERE a.escola_id = ? AND a.status = 'ativo'
+         ORDER BY a.estudante ASC`,
+        [escolaId]
+      );
+      return alunosEsc || [];
+    }
+
+    return [];
+  } catch (err) {
+    console.warn("[carregarAlunosTurmaDoLote] Aviso:", err?.message);
     return [];
   }
 }
 
 /**
- * Processa uma lista de arquivos do lote em paralelo (concorrência = 4) usando o Passe Único OMR v4.0
- * e contingência automática via Azure OCR no cabeçalho quando o QR Code estiver fisicamente danificado.
+ * Processa uma lista de arquivos do lote em paralelo controlado (concorrência = 2, casando com os 2 workers isolados do educa-omr)
+ * usando o Passe Único OMR v4.2 e contingência automática via Azure OCR no cabeçalho.
  */
 async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) {
   const [[loteMeta]] = await pool.query(
-    `SELECT avaliacao_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?`,
+    `SELECT avaliacao_id, turma_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?`,
     [loteId, escolaId]
   );
   const loteAvaliacaoId = loteMeta?.avaliacao_id || null;
   const hints = await carregarHintsAvaliacaoOMR(loteAvaliacaoId, escolaId);
-  const alunosTurma = await carregarAlunosTurmaDoLote(loteMeta?.turma_nome, escolaId);
+  const alunosTurma = await carregarAlunosTurmaDoLote(loteMeta?.turma_nome, escolaId, {
+    turmaIdLote: loteMeta?.turma_id,
+    avaliacaoId: loteAvaliacaoId,
+  });
   const temAzureOcr = Boolean(process.env.AZURE_CV_ENDPOINT && process.env.AZURE_CV_KEY);
 
-  const resultados = await runWithConcurrency(arquivos, 4, async (arq) => {
+  const resultados = await runWithConcurrency(arquivos, 2, async (arq) => {
     try {
       if (!arq.arquivo_path || String(arq.arquivo_path).trim() === "") {
         return { id: arq.id, status: arq.status || "pendente", ignorado_placeholder: true };
@@ -744,10 +961,11 @@ router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
   const loteId = req.params.id;
 
   try {
+    // Inclui também arquivos que ficaram em 'erro' por oscilação/timeout anterior do OMR
     const [arquivos] = await pool.query(
       `SELECT id, arquivo_path, arquivo_nome, codigo_aluno, nome_aluno, turma_id, status
        FROM gabarito_arquivos
-       WHERE lote_id = ? AND escola_id = ? AND status = 'pendente'
+       WHERE lote_id = ? AND escola_id = ? AND status IN ('pendente', 'erro')
          AND arquivo_path IS NOT NULL AND arquivo_path != ''`,
       [loteId, escola_id]
     );
@@ -758,12 +976,11 @@ router.post("/:id/processar-qr", verificarEscola, async (req, res) => {
 
     const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
     try {
-      const healthResp = await fetch(`${OMR_URL}/health`, { timeout: 4000 });
-      if (!healthResp.ok) throw new Error("OMR health check falhou");
+      await verificarSaudeOMR(OMR_URL, 6000);
     } catch (omrErr) {
       console.error(`[processar-qr] OMR indisponível em ${OMR_URL}:`, omrErr.code || omrErr.message);
       return res.status(503).json({
-        error: "Serviço de correção OMR indisponível. O serviço Python (educa-omr) não está rodando.",
+        error: "Serviço de correção OMR indisponível. O serviço Python (educa-omr) não está respondendo.",
         detail: `OMR_URL=${OMR_URL}, erro=${omrErr.code || omrErr.message}`,
       });
     }
@@ -827,8 +1044,7 @@ router.post("/:id/reprocessar-omr", verificarEscola, async (req, res) => {
 
     const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
     try {
-      const healthResp = await fetch(`${OMR_URL}/health`, { timeout: 4000 });
-      if (!healthResp.ok) throw new Error("OMR health check falhou");
+      await verificarSaudeOMR(OMR_URL, 6000);
     } catch (omrErr) {
       return res.status(503).json({
         error: "Serviço de correção OMR indisponível no momento.",
@@ -1485,54 +1701,41 @@ router.get("/arquivos/:id/imagem", verificarEscola, async (req, res) => {
 });
 
 // ─── GET /api/gabarito-lotes/:id/alunos-turma ────────────────────────────────
-// Lista alunos da turma para vinculação manual (quando QR falha)
+// Lista alunos da turma para vinculação manual (suporta turmas semestrais/homônimas do POMPS e pastas com nome livre)
 router.get("/:id/alunos-turma", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
   const loteId = req.params.id;
 
   try {
-    // Buscar turma_nome do lote
     const [loteRows] = await pool.query(
-      "SELECT turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?",
+      "SELECT id, avaliacao_id, turma_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?",
       [loteId, escola_id]
     );
     if (loteRows.length === 0) {
       return res.status(404).json({ error: "Lote não encontrado." });
     }
 
-    const turmaNome = loteRows[0].turma_nome;
+    const loteRow = loteRows[0];
+    const turmaNome = loteRow.turma_nome;
 
-    // Buscar turma_id pelo nome (pode ser parcial, ex: "6º ANO B")
-    const [turmaRows] = await pool.query(
-      "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome = ?",
-      [escola_id, turmaNome]
-    );
+    const alunos = await carregarAlunosTurmaDoLote(turmaNome, escola_id, {
+      turmaIdLote: loteRow.turma_id,
+      avaliacaoId: loteRow.avaliacao_id,
+      fallbackEscola: true,
+    });
 
-    if (turmaRows.length === 0) {
-      // Tentar busca parcial (LIKE)
-      const [turmaRowsLike] = await pool.query(
-        "SELECT id, nome FROM turmas WHERE escola_id = ? AND nome LIKE ?",
-        [escola_id, `%${turmaNome}%`]
-      );
-      if (turmaRowsLike.length === 0) {
-        return res.json({ alunos: [], turma_nome: turmaNome, message: "Turma não encontrada no cadastro." });
-      }
-      // Usar primeiro match
-      const turmaId = turmaRowsLike[0].id;
-      const [alunos] = await pool.query(
-        "SELECT id, estudante, codigo FROM alunos WHERE turma_id = ? AND escola_id = ? AND status = 'ativo' ORDER BY estudante ASC",
-        [turmaId, escola_id]
-      );
-      return res.json({ alunos, turma_nome: turmaRowsLike[0].nome, turma_id: turmaId });
-    }
-
-    const turmaId = turmaRows[0].id;
-    const [alunos] = await pool.query(
-      "SELECT id, estudante, codigo FROM alunos WHERE turma_id = ? AND escola_id = ? AND status = 'ativo' ORDER BY estudante ASC",
-      [turmaId, escola_id]
-    );
-
-    res.json({ alunos, turma_nome: turmaRows[0].nome, turma_id: turmaId });
+    res.json({
+      alunos: alunos.map((a) => ({
+        id: a.id,
+        estudante: a.turma_nome && a.turma_nome !== turmaNome ? `${a.estudante} (${a.turma_nome})` : a.estudante,
+        estudante_puro: a.estudante,
+        codigo: a.codigo,
+        turma_id: a.turma_id,
+        turma_nome: a.turma_nome || turmaNome,
+      })),
+      turma_nome: turmaNome,
+      turma_id: alunos[0]?.turma_id || loteRow.turma_id || null,
+    });
   } catch (err) {
     console.error("Erro ao listar alunos da turma:", err);
     res.status(500).json({ error: "Erro ao buscar alunos." });
