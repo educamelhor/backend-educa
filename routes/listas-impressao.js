@@ -1041,6 +1041,71 @@ router.get("/:turmaId", async (req, res) => {
 // LISTA DE NOTAS
 // ══════════════════════════════════════════════════════════════════════════
 
+function normalizarChaveTurmaNotas(nome) {
+  return String(nome || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[º°ª]/g, "")
+    .replace(/[^a-zA-Z0-9]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+function parseIdsJsonSeguro(val) {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.map(Number).filter(Boolean);
+  try {
+    const parsed = JSON.parse(val);
+    return Array.isArray(parsed) ? parsed.map(Number).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function inferirTurnoAvaliacaoNotas(av) {
+  if (av?.turno) return String(av.turno).trim();
+  const t = String(av?.titulo || "").toUpperCase();
+  if (t.includes("MATUTINO")) return "Matutino";
+  if (t.includes("VESPERTINO")) return "Vespertino";
+  if (t.includes("NOTURNO")) return "Noturno";
+  if (t.includes("INTEGRAL")) return "Integral";
+  return null;
+}
+
+function resolverTurmaCanonicaNotas(nomeBruto, av, turmasEscola, anoPreferencial) {
+  const chave = normalizarChaveTurmaNotas(nomeBruto);
+  if (!chave || !Array.isArray(turmasEscola) || turmasEscola.length === 0) return null;
+
+  const candidatas = turmasEscola.filter((t) => normalizarChaveTurmaNotas(t.nome) === chave);
+  if (candidatas.length === 0) return null;
+
+  const vinculadas = new Set(parseIdsJsonSeguro(av?.turmas_ids));
+  const turnoAv = inferirTurnoAvaliacaoNotas(av);
+
+  candidatas.sort((a, b) => {
+    const vincA = vinculadas.has(Number(a.id)) ? 100 : 0;
+    const vincB = vinculadas.has(Number(b.id)) ? 100 : 0;
+    const anoA = Number(a.ano) === Number(anoPreferencial) ? 20 : 0;
+    const anoB = Number(b.ano) === Number(anoPreferencial) ? 20 : 0;
+    const turnoA = turnoAv && String(a.turno || "").toLowerCase() === turnoAv.toLowerCase() ? 10 : 0;
+    const turnoB = turnoAv && String(b.turno || "").toLowerCase() === turnoAv.toLowerCase() ? 10 : 0;
+    return (vincB + anoB + turnoB) - (vincA + anoA + turnoA);
+  });
+
+  return candidatas[0];
+}
+
+function sanitizarParteArquivoPdf(texto) {
+  return String(texto || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[º°ª]/g, "")
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "") || "documento";
+}
+
 // GET /api/listas-impressao/notas/avaliacoes
 // Lista avaliações que possuem gabaritos corrigidos (respostas salvas)
 router.get("/notas/avaliacoes", async (req, res) => {
@@ -1052,10 +1117,12 @@ router.get("/notas/avaliacoes", async (req, res) => {
          ga.id, ga.titulo, ga.bimestre, ga.tipo, ga.nota_total,
          ga.turno, ga.status, ga.created_at,
          COUNT(DISTINCT gr.id) AS total_respostas,
-         COUNT(DISTINCT gl.turma_nome) AS total_turmas
+         COUNT(DISTINCT COALESCE(
+           CAST(gr.turma_id AS CHAR),
+           UPPER(TRIM(REPLACE(REPLACE(gr.turma_nome, '°', 'º'), 'ª', 'º')))
+         )) AS total_turmas
        FROM gabarito_avaliacoes ga
        LEFT JOIN gabarito_respostas gr ON gr.avaliacao_id = ga.id AND gr.escola_id = ga.escola_id
-       LEFT JOIN gabarito_lotes gl ON gl.avaliacao_id = ga.id AND gl.escola_id = ga.escola_id
        WHERE ga.escola_id = ?
          AND ga.status IN ('publicada', 'notas_importadas')
        GROUP BY ga.id
@@ -1072,39 +1139,67 @@ router.get("/notas/avaliacoes", async (req, res) => {
 });
 
 // GET /api/listas-impressao/notas/:avaliacaoId/turmas
-// Lista turmas com respostas para uma avaliação específica.
-// Query vai direto em gabarito_respostas (sem JOIN com gabarito_lotes)
-// para evitar falhas de collation no cruzamento por turma_nome.
+// Lista turmas consolidadas com respostas para uma avaliação específica.
+// Unifica automaticamente variações de grafia ('7° ANO I' vs '7º ANO I') e registros
+// com turma_id nulo na mesma turma canônica, impedindo botões duplicados na UI.
 router.get("/notas/:avaliacaoId/turmas", async (req, res) => {
   try {
     const { escola_id } = req.user;
     const { avaliacaoId } = req.params;
+    const anoLetivo = anoLetivoPadrao();
+
+    const [[av]] = await pool.query(
+      "SELECT id, titulo, turno, turmas_ids FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
+      [avaliacaoId, escola_id]
+    );
+    if (!av) return res.status(404).json({ error: "Avaliação não encontrada." });
+
+    const [turmasEscola] = await pool.query(
+      "SELECT id, nome, turno, ano, serie FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+      [escola_id]
+    );
+    const turmaPorId = new Map(turmasEscola.map((t) => [Number(t.id), t]));
 
     const [rows] = await pool.query(
       `SELECT
          gr.turma_nome,
          gr.turma_id,
-         COUNT(gr.id) AS total_alunos_corrigidos,
-         t.turno
+         COUNT(gr.id) AS total_alunos_corrigidos
        FROM gabarito_respostas gr
-       LEFT JOIN turmas t
-         ON t.id = gr.turma_id
-         AND t.escola_id = gr.escola_id
        WHERE gr.avaliacao_id = ? AND gr.escola_id = ?
-       GROUP BY gr.turma_nome, gr.turma_id, t.turno
-       HAVING total_alunos_corrigidos > 0
-       ORDER BY gr.turma_nome ASC`,
+       GROUP BY gr.turma_nome, gr.turma_id
+       HAVING total_alunos_corrigidos > 0`,
       [avaliacaoId, escola_id]
     );
 
-    // Garantir lote_id compatível com o frontend (usa lote_id como key)
-    const resultado = rows.map((r, i) => ({
-      lote_id: r.turma_id || `turma_${i}`,
-      turma_nome: r.turma_nome,
-      turma_id: r.turma_id,
-      turno: r.turno || null,
-      total_alunos_corrigidos: r.total_alunos_corrigidos,
-    }));
+    const consolidado = new Map();
+
+    for (const r of rows) {
+      const turmaDireta = r.turma_id ? turmaPorId.get(Number(r.turma_id)) : null;
+      const turmaCanonica =
+        turmaDireta || resolverTurmaCanonicaNotas(r.turma_nome, av, turmasEscola, anoLetivo);
+
+      const chaveGrupo = turmaCanonica
+        ? `id_${turmaCanonica.id}`
+        : `nome_${normalizarChaveTurmaNotas(r.turma_nome) || "sem_turma"}`;
+
+      const qtd = Number(r.total_alunos_corrigidos) || 0;
+      if (!consolidado.has(chaveGrupo)) {
+        consolidado.set(chaveGrupo, {
+          lote_id: chaveGrupo,
+          turma_nome: turmaCanonica?.nome || String(r.turma_nome || "Turma").trim(),
+          turma_id: turmaCanonica?.id || null,
+          turno: turmaCanonica?.turno || av.turno || null,
+          total_alunos_corrigidos: qtd,
+        });
+      } else {
+        consolidado.get(chaveGrupo).total_alunos_corrigidos += qtd;
+      }
+    }
+
+    const resultado = Array.from(consolidado.values()).sort((a, b) =>
+      String(a.turma_nome || "").localeCompare(String(b.turma_nome || ""), "pt-BR", { numeric: true })
+    );
 
     res.json(resultado);
   } catch (err) {
@@ -1132,53 +1227,52 @@ router.get("/notas/:avaliacaoId/:turmaId", async (req, res) => {
 
     // ── Dados da avaliação ──
     const [[av]] = await pool.query(
-      "SELECT id, titulo, bimestre, nota_total, tipo, turno FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
+      "SELECT id, titulo, bimestre, nota_total, num_questoes, tipo, turno, turmas_ids FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
       [avaliacaoId, escola_id]
     );
     if (!av) return res.status(404).json({ error: "Avaliação não encontrada." });
 
-    // ── Dados da turma ──
+    const [turmasEscola] = await pool.query(
+      "SELECT id, nome, turno, serie, ano FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+      [escola_id]
+    );
+
+    // ── Dados da turma (resolução por ID ou por nome normalizado respeitando ano/turno) ──
     let turma = null;
-    let turmaNomeConsulta = turmaNomeParam;
-
-    if (turmaId !== "por-nome") {
-      const [[turmaRow]] = await pool.query(
-        "SELECT id, nome, turno, serie FROM turmas WHERE id = ? AND escola_id = ?",
-        [turmaId, escola_id]
-      );
-      if (turmaRow) {
-        turma = turmaRow;
-        turmaNomeConsulta = turmaRow.nome;
-      }
+    if (turmaId !== "por-nome" && !Number.isNaN(Number(turmaId))) {
+      turma = turmasEscola.find((t) => Number(t.id) === Number(turmaId)) || null;
+    }
+    if (!turma && turmaNomeParam) {
+      turma = resolverTurmaCanonicaNotas(turmaNomeParam, av, turmasEscola, anoLetivo);
     }
 
-    // Fallback: busca pelo nome informado
-    if (!turma && turmaNomeConsulta) {
-      const [[turmaRow]] = await pool.query(
-        `SELECT id, nome, turno, serie FROM turmas
-         WHERE escola_id = ?
-           AND CONVERT(nome USING utf8mb4) COLLATE utf8mb4_unicode_ci
-             = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-         LIMIT 1`,
-        [escola_id, turmaNomeConsulta]
-      );
-      if (turmaRow) turma = turmaRow;
-    }
+    const turmaLabel = turma?.nome || turmaNomeParam || "Turma";
+    const turnoLabel = turma?.turno || inferirTurnoAvaliacaoNotas(av) || "";
 
-    const turmaLabel = turma?.nome || turmaNomeConsulta || "Turma";
-    const turnoLabel = turma?.turno || av.turno || "";
+    const chavesAceitas = new Set(
+      [normalizarChaveTurmaNotas(turma?.nome), normalizarChaveTurmaNotas(turmaNomeParam)].filter(Boolean)
+    );
 
-    // ── Notas corrigidas da turma via gabarito ──
-    const [respostas] = await pool.query(
-      `SELECT gr.codigo_aluno, gr.nome_aluno, gr.nota, gr.acertos,
-              (SELECT num_questoes FROM gabarito_avaliacoes WHERE id = gr.avaliacao_id) AS total_questoes
+    // ── Notas corrigidas da turma via gabarito (une match por FK turma_id + fallback normalizado p/ registros sem FK) ──
+    const [todasRespostasAv] = await pool.query(
+      `SELECT gr.codigo_aluno, gr.nome_aluno, gr.nota, gr.acertos, gr.turma_id, gr.turma_nome, gr.total_questoes
        FROM gabarito_respostas gr
        WHERE gr.avaliacao_id = ? AND gr.escola_id = ?
-         AND CONVERT(gr.turma_nome USING utf8mb4) COLLATE utf8mb4_unicode_ci
-           = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
        ORDER BY gr.nome_aluno ASC`,
-      [avaliacaoId, escola_id, turmaNomeConsulta]
+      [avaliacaoId, escola_id]
     );
+
+    const respostas = todasRespostasAv
+      .filter((r) => {
+        if (turma?.id && Number(r.turma_id) === Number(turma.id)) return true;
+        if (!r.turma_id && chavesAceitas.has(normalizarChaveTurmaNotas(r.turma_nome))) return true;
+        if (!turma?.id && chavesAceitas.has(normalizarChaveTurmaNotas(r.turma_nome))) return true;
+        return false;
+      })
+      .map((r) => ({
+        ...r,
+        total_questoes: Number(av.num_questoes) || Number(r.total_questoes) || 0,
+      }));
 
     if (respostas.length === 0) {
       return res.status(404).json({ error: "Nenhuma nota encontrada para esta turma/avaliação." });
@@ -1211,7 +1305,10 @@ router.get("/notas/:avaliacaoId/:turmaId", async (req, res) => {
     });
 
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `inline; filename="lista_notas_${turmaLabel.replace(/\s+/g, "_")}_${av.titulo.replace(/\s+/g, "_")}.pdf"`);
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="lista_notas_${sanitizarParteArquivoPdf(turmaLabel)}_${sanitizarParteArquivoPdf(av.titulo)}.pdf"`
+    );
 
     const pdfChunks = [];
     const { PassThrough } = await import("stream");

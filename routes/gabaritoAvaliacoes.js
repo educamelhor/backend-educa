@@ -914,25 +914,57 @@ router.post("/:id/importar-notas", async (req, res) => {
       return result;
     }
 
-    // ── 8. Cache: turma_id numérico por nome ──────────────────────────────
+    // ── 8. Cache: turma_id numérico + nome canônico (normalizando '°'/'ª'/'º' e filtrando ano/turno) ──
+    const [todasTurmasEscola] = await conn.query(
+      "SELECT id, nome, turno, ano FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+      [escola_id]
+    );
+    const turmaPorIdMap = new Map(todasTurmasEscola.map((t) => [Number(t.id), t]));
+    const turmasVinculadasSet = new Set((safeJson(av.turmas_ids) || []).map(Number).filter(Boolean));
+    const tituloAvUpper = String(av.titulo || "").toUpperCase();
+    const turnoPreferencial =
+      av.turno ||
+      (tituloAvUpper.includes("MATUTINO") ? "Matutino" :
+       tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
+       tituloAvUpper.includes("NOTURNO") ? "Noturno" :
+       tituloAvUpper.includes("INTEGRAL") ? "Integral" : null);
+    const anoCorrente = anoLetivoAtual();
+
+    function normalizarChaveTurmaImport(str) {
+      return String(str || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[º°ª]/g, "")
+        .replace(/[^a-zA-Z0-9]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toUpperCase();
+    }
+
     const turmaIdCache = new Map();
     async function resolverTurmaId(resp) {
       const numId = Number(resp.turma_id);
-      if (numId && numId > 0) return numId; // already a valid FK
+      if (numId && numId > 0 && turmaPorIdMap.has(numId)) return numId; // valid FK of this school
 
-      const nome = resp.turma_nome;
-      if (turmaIdCache.has(nome)) return turmaIdCache.get(nome);
+      const chaveNome = normalizarChaveTurmaImport(resp.turma_nome);
+      if (!chaveNome) return null;
+      if (turmaIdCache.has(chaveNome)) return turmaIdCache.get(chaveNome);
 
-      const [[row]] = await conn.query(
-        `SELECT id FROM turmas
-         WHERE escola_id = ?
-           AND CONVERT(nome USING utf8mb4) COLLATE utf8mb4_unicode_ci
-               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-         LIMIT 1`,
-        [escola_id, nome]
+      const candidatas = todasTurmasEscola.filter(
+        (t) => normalizarChaveTurmaImport(t.nome) === chaveNome
       );
-      const resolved = row?.id || null;
-      turmaIdCache.set(nome, resolved);
+      candidatas.sort((a, b) => {
+        const vincA = turmasVinculadasSet.has(Number(a.id)) ? 100 : 0;
+        const vincB = turmasVinculadasSet.has(Number(b.id)) ? 100 : 0;
+        const anoA = Number(a.ano) === Number(anoCorrente) ? 20 : 0;
+        const anoB = Number(b.ano) === Number(anoCorrente) ? 20 : 0;
+        const turnoA = turnoPreferencial && String(a.turno || "").toLowerCase() === String(turnoPreferencial).toLowerCase() ? 10 : 0;
+        const turnoB = turnoPreferencial && String(b.turno || "").toLowerCase() === String(turnoPreferencial).toLowerCase() ? 10 : 0;
+        return (vincB + anoB + turnoB) - (vincA + anoA + turnoA);
+      });
+
+      const resolved = candidatas[0]?.id || null;
+      turmaIdCache.set(chaveNome, resolved);
       return resolved;
     }
 
@@ -967,19 +999,20 @@ router.post("/:id/importar-notas", async (req, res) => {
         continue;
       }
 
+      const nomeTurmaCanonicaPAP = turmaPorIdMap.get(Number(turmaNumericalId))?.nome || resp.turma_nome;
       let alunoImportou = false;
 
       for (const dc of discConfig) {
-        const pap = await resolverPAP(dc.nome, resp.turma_nome);
+        const pap = await resolverPAP(dc.nome, nomeTurmaCanonicaPAP);
 
         if (!pap) {
-          const avisoKey = `${dc.nome}::${resp.turma_nome}`;
+          const avisoKey = `${dc.nome}::${nomeTurmaCanonicaPAP}`;
           if (!avisos.find(a => a.chave === avisoKey)) {
             avisos.push({
               chave: avisoKey,
               disciplina: dc.nome,
-              turma: resp.turma_nome,
-              motivo: `PAP não encontrado para ${dc.nome} / ${resp.turma_nome} / ${av.bimestre} (status APROVADO ou ENVIADO)`,
+              turma: nomeTurmaCanonicaPAP,
+              motivo: `PAP não encontrado para ${dc.nome} / ${nomeTurmaCanonicaPAP} / ${av.bimestre} (status APROVADO ou ENVIADO)`,
             });
           }
           continue;

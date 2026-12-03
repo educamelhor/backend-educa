@@ -50,6 +50,61 @@ function normalizarTextoSimples(str) {
     .trim();
 }
 
+function normalizarChaveTurmaLote(nome) {
+  return String(nome || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[º°ª]/g, "")
+    .replace(/[^a-zA-Z0-9]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+async function resolverTurmaCanonicaEscola(escolaId, nomeBruto, avaliacao = null) {
+  const chave = normalizarChaveTurmaLote(nomeBruto);
+  if (!chave) return null;
+
+  const [turmasEscola] = await pool.query(
+    "SELECT id, nome, turno, ano, serie FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+    [escolaId]
+  );
+  const candidatas = turmasEscola.filter((t) => normalizarChaveTurmaLote(t.nome) === chave);
+  if (candidatas.length === 0) return null;
+
+  let vinculadas = new Set();
+  try {
+    const rawIds = avaliacao?.turmas_ids;
+    const arr = Array.isArray(rawIds) ? rawIds : rawIds ? JSON.parse(rawIds) : [];
+    if (Array.isArray(arr)) vinculadas = new Set(arr.map(Number).filter(Boolean));
+  } catch {
+    // ignore json parse
+  }
+
+  const tituloUpper = String(avaliacao?.titulo || "").toUpperCase();
+  const turnoAv =
+    avaliacao?.turno ||
+    (tituloUpper.includes("MATUTINO") ? "Matutino" :
+     tituloUpper.includes("VESPERTINO") ? "Vespertino" :
+     tituloUpper.includes("NOTURNO") ? "Noturno" :
+     tituloUpper.includes("INTEGRAL") ? "Integral" : null);
+
+  const hoje = new Date();
+  const anoAtual = hoje.getMonth() + 1 <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
+
+  candidatas.sort((a, b) => {
+    const vincA = vinculadas.has(Number(a.id)) ? 100 : 0;
+    const vincB = vinculadas.has(Number(b.id)) ? 100 : 0;
+    const anoA = Number(a.ano) === anoAtual ? 20 : 0;
+    const anoB = Number(b.ano) === anoAtual ? 20 : 0;
+    const turnoA = turnoAv && String(a.turno || "").toLowerCase() === String(turnoAv).toLowerCase() ? 10 : 0;
+    const turnoB = turnoAv && String(b.turno || "").toLowerCase() === String(turnoAv).toLowerCase() ? 10 : 0;
+    return (vincB + anoB + turnoB) - (vincA + anoA + turnoA);
+  });
+
+  return candidatas[0];
+}
+
 /**
  * Carrega hints de formato (nQ, nA, f, ce) de uma avaliação 1 única vez por lote.
  */
@@ -496,21 +551,27 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
   try {
     // Verificar se avaliação existe e pertence à escola
     const [avRows] = await pool.query(
-      "SELECT id FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
+      "SELECT id, titulo, turno, turmas_ids FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
       [avaliacao_id, escola_id]
     );
     if (avRows.length === 0) {
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
 
+    // Normalizar nome da pasta (ex: '7° ANO H' -> '7º ANO H' oficial da tabela turmas) e resolver turma_id
+    const turmaCanonica = await resolverTurmaCanonicaEscola(escola_id, turma_nome, avRows[0]);
+    const turmaNomeCanonico = turmaCanonica?.nome || turma_nome.trim().replace(/°/g, "º");
+    const turmaIdCanonico = turmaCanonica?.id || null;
+
     // Criar ou atualizar o lote (UPSERT)
     const [loteResult] = await pool.query(
-      `INSERT INTO gabarito_lotes (avaliacao_id, escola_id, turma_nome, total_arquivos, criado_por)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO gabarito_lotes (avaliacao_id, escola_id, turma_nome, turma_id, total_arquivos, criado_por)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
+         turma_id = COALESCE(VALUES(turma_id), turma_id),
          total_arquivos = total_arquivos + VALUES(total_arquivos),
          updated_at = CURRENT_TIMESTAMP`,
-      [avaliacao_id, escola_id, turma_nome.trim(), req.files.length, userId]
+      [avaliacao_id, escola_id, turmaNomeCanonico, turmaIdCanonico, req.files.length, userId]
     );
     const loteId = loteResult.insertId || loteResult.insertId;
 
@@ -519,7 +580,7 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
     if (!finalLoteId || finalLoteId === 0) {
       const [existing] = await pool.query(
         `SELECT id FROM gabarito_lotes WHERE avaliacao_id = ? AND turma_nome = ? AND escola_id = ?`,
-        [avaliacao_id, turma_nome.trim(), escola_id]
+        [avaliacao_id, turmaNomeCanonico, escola_id]
       );
       finalLoteId = existing[0]?.id;
     }
@@ -564,9 +625,9 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
                 });
 
                 const [arqResultPage] = await pool.query(
-                  `INSERT INTO gabarito_arquivos (lote_id, escola_id, arquivo_nome, arquivo_path)
-                   VALUES (?, ?, ?, ?)`,
-                  [finalLoteId, escola_id, pageOrigName, pageObjectKey]
+                  `INSERT INTO gabarito_arquivos (lote_id, escola_id, arquivo_nome, arquivo_path, turma_id)
+                   VALUES (?, ?, ?, ?, ?)`,
+                  [finalLoteId, escola_id, pageOrigName, pageObjectKey, turmaIdCanonico]
                 );
                 arquivos.push({
                   id: arqResultPage.insertId,
@@ -599,9 +660,9 @@ router.post("/upload", verificarEscola, upload.array("files", 100), async (req, 
       });
 
       const [arqResult] = await pool.query(
-        `INSERT INTO gabarito_arquivos (lote_id, escola_id, arquivo_nome, arquivo_path)
-         VALUES (?, ?, ?, ?)`,
-        [finalLoteId, escola_id, file.originalname, objectKey]
+        `INSERT INTO gabarito_arquivos (lote_id, escola_id, arquivo_nome, arquivo_path, turma_id)
+         VALUES (?, ?, ?, ?, ?)`,
+        [finalLoteId, escola_id, file.originalname, objectKey, turmaIdCanonico]
       );
       arquivos.push({
         id: arqResult.insertId,
@@ -1588,9 +1649,10 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
     const codigoAluno = arq.codigo_aluno || `ARQ_${arquivoId}`;
     const nomeAluno   = arq.nome_aluno || arq.arquivo_nome || `Arquivo ${arquivoId}`;
 
-    // Buscar turma_nome do lote
-    const [loteRows] = await pool.query("SELECT turma_nome FROM gabarito_lotes WHERE id = ?", [arq.lote_id]);
+    // Buscar turma_nome e turma_id do lote (garantindo FK canônica mesmo em vínculo manual)
+    const [loteRows] = await pool.query("SELECT turma_nome, turma_id FROM gabarito_lotes WHERE id = ?", [arq.lote_id]);
     const turmaNome = loteRows[0]?.turma_nome || null;
+    const turmaIdResposta = arq.turma_id || loteRows[0]?.turma_id || null;
 
     await pool.query(
       `INSERT INTO gabarito_respostas
@@ -1599,8 +1661,8 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'omr')
        ON DUPLICATE KEY UPDATE
          nome_aluno = VALUES(nome_aluno),
-         turma_id = VALUES(turma_id),
-         turma_nome = VALUES(turma_nome),
+         turma_id = COALESCE(VALUES(turma_id), turma_id),
+         turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
          respostas_aluno = VALUES(respostas_aluno),
          acertos = VALUES(acertos),
          total_questoes = VALUES(total_questoes),
@@ -1611,7 +1673,7 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
       [
         arq.avaliacao_id, escola_id,
         codigoAluno, nomeAluno,
-        arq.turma_id, turmaNome,
+        turmaIdResposta, turmaNome,
         JSON.stringify(respostasAluno),
         acertosOficial, numQuestoesEfetivas, notaOficial,
         acertosPorDisciplina ? JSON.stringify(acertosPorDisciplina) : null,
@@ -1754,10 +1816,10 @@ router.put("/arquivos/:id/vincular-aluno", verificarEscola, async (req, res) => 
   }
 
   try {
-    // Buscar o arquivo
+    // Buscar o arquivo + dados do lote
     const [arqRows] = await pool.query(
-      `SELECT a.id, a.codigo_aluno AS old_codigo, a.nome_aluno AS old_nome, a.lote_id, a.status,
-              l.avaliacao_id
+      `SELECT a.id, a.codigo_aluno AS old_codigo, a.nome_aluno AS old_nome, a.lote_id, a.status, a.turma_id,
+              l.avaliacao_id, l.turma_id AS lote_turma_id, l.turma_nome AS lote_turma_nome
        FROM gabarito_arquivos a
        JOIN gabarito_lotes l ON l.id = a.lote_id
        WHERE a.id = ? AND a.escola_id = ?`,
@@ -1769,21 +1831,42 @@ router.put("/arquivos/:id/vincular-aluno", verificarEscola, async (req, res) => 
 
     const arq = arqRows[0];
 
-    // Atualizar gabarito_arquivos
+    // Resolver turma_id real do aluno (priorizando matrícula ativa no ano atual ou turma do lote)
+    const hoje = new Date();
+    const anoLetivo = hoje.getMonth() + 1 <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
+    const [matRows] = await pool.query(
+      `SELECT m.turma_id
+       FROM alunos al
+       JOIN matriculas m ON m.aluno_id = al.id AND m.ano_letivo = ? AND m.status = 'ativo'
+       WHERE al.codigo = ? AND al.escola_id = ?
+       LIMIT 1`,
+      [anoLetivo, codigo_aluno, escola_id]
+    );
+    const turmaIdResolvido = arq.lote_turma_id || matRows[0]?.turma_id || arq.turma_id || null;
+
+    // Atualizar gabarito_arquivos (incluindo turma_id e promovendo status pendente -> identificado)
     await pool.query(
-      `UPDATE gabarito_arquivos SET codigo_aluno = ?, nome_aluno = ? WHERE id = ?`,
-      [codigo_aluno, nome_aluno, arquivoId]
+      `UPDATE gabarito_arquivos
+       SET codigo_aluno = ?,
+           nome_aluno = ?,
+           turma_id = COALESCE(?, turma_id),
+           status = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END
+       WHERE id = ?`,
+      [codigo_aluno, nome_aluno, turmaIdResolvido, arquivoId]
     );
 
-    // Se já foi corrigido, atualizar gabarito_respostas também
+    // Se já foi corrigido, atualizar gabarito_respostas também (incluindo turma_id)
     if (arq.status === "corrigido") {
       // O registro antigo pode estar com codigo_aluno = "ARQ_<id>" ou o nome arquivo
       const oldCodigo = arq.old_codigo || `ARQ_${arquivoId}`;
       await pool.query(
         `UPDATE gabarito_respostas
-         SET codigo_aluno = ?, nome_aluno = ?
+         SET codigo_aluno = ?,
+             nome_aluno = ?,
+             turma_id = COALESCE(?, turma_id),
+             turma_nome = COALESCE(turma_nome, ?)
          WHERE avaliacao_id = ? AND escola_id = ? AND codigo_aluno = ?`,
-        [codigo_aluno, nome_aluno, arq.avaliacao_id, escola_id, oldCodigo]
+        [codigo_aluno, nome_aluno, turmaIdResolvido, arq.lote_turma_nome || null, arq.avaliacao_id, escola_id, oldCodigo]
       );
     }
 
@@ -2690,14 +2773,39 @@ router.post("/scan-mobile/confirmar", verificarEscola, async (req, res) => {
     const codigoFinal = codigo_aluno || `SCAN_${Date.now()}`;
     const nomeFinal = nome_aluno || `Scan Mobile ${new Date().toLocaleString("pt-BR")}`;
 
+    let scanTurmaId = null;
+    let scanTurmaNome = null;
+    if (lote_id) {
+      const [[lRow]] = await pool.query("SELECT turma_id, turma_nome FROM gabarito_lotes WHERE id = ? AND escola_id = ?", [lote_id, escola_id]);
+      scanTurmaId = lRow?.turma_id || null;
+      scanTurmaNome = lRow?.turma_nome || null;
+    }
+    if ((!scanTurmaId || !scanTurmaNome) && codigo_aluno) {
+      const hoje = new Date();
+      const anoLetivo = hoje.getMonth() + 1 <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
+      const [mRows] = await pool.query(
+        `SELECT t.id AS turma_id, t.nome AS turma_nome
+         FROM alunos al
+         JOIN matriculas m ON m.aluno_id = al.id AND m.ano_letivo = ? AND m.status = 'ativo'
+         JOIN turmas t ON t.id = m.turma_id
+         WHERE al.codigo = ? AND al.escola_id = ?
+         LIMIT 1`,
+        [anoLetivo, codigo_aluno, escola_id]
+      );
+      if (!scanTurmaId) scanTurmaId = mRows[0]?.turma_id || null;
+      if (!scanTurmaNome) scanTurmaNome = mRows[0]?.turma_nome || null;
+    }
+
     // Salvar em gabarito_respostas (UPSERT)
     await pool.query(
       `INSERT INTO gabarito_respostas
-        (avaliacao_id, escola_id, codigo_aluno, nome_aluno, respostas_aluno,
+        (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome, respostas_aluno,
          acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scan_mobile')
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scan_mobile')
        ON DUPLICATE KEY UPDATE
          nome_aluno = VALUES(nome_aluno),
+         turma_id = COALESCE(VALUES(turma_id), turma_id),
+         turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
          respostas_aluno = VALUES(respostas_aluno),
          acertos = VALUES(acertos),
          total_questoes = VALUES(total_questoes),
@@ -2707,6 +2815,7 @@ router.post("/scan-mobile/confirmar", verificarEscola, async (req, res) => {
          corrigido_em = CURRENT_TIMESTAMP`,
       [
         avaliacao_id, escola_id, codigoFinal, nomeFinal,
+        scanTurmaId, scanTurmaNome,
         JSON.stringify(respostas), acertos, totalQuestoesEfetivas, nota,
         acertosPorDisciplina ? JSON.stringify(acertosPorDisciplina) : null,
         JSON.stringify(detalhes),
@@ -2862,11 +2971,12 @@ async function persistirCorrecaoScanMobile({
   const loteIdEfetivo   = loteId || arqAtual?.lote_id || null;
   const codigoEfetivo   = codigoAluno || arqAtual?.codigo_aluno || (arquivoId ? `ARQ_${arquivoId}` : `SCAN_${Date.now()}`);
   const nomeEfetivo     = nomeAluno || arqAtual?.nome_aluno || codigoEfetivo;
-  const turmaIdEfetivo  = turmaId || arqAtual?.turma_id || null;
+  let turmaIdEfetivo    = turmaId || arqAtual?.turma_id || null;
   let turmaNomeEfetivo  = turmaNome || null;
-  if (!turmaNomeEfetivo && loteIdEfetivo) {
-    const [[lRow]] = await pool.query(`SELECT turma_nome FROM gabarito_lotes WHERE id = ?`, [loteIdEfetivo]);
-    turmaNomeEfetivo = lRow?.turma_nome || null;
+  if ((!turmaNomeEfetivo || !turmaIdEfetivo) && loteIdEfetivo) {
+    const [[lRow]] = await pool.query(`SELECT turma_nome, turma_id FROM gabarito_lotes WHERE id = ?`, [loteIdEfetivo]);
+    if (!turmaNomeEfetivo) turmaNomeEfetivo = lRow?.turma_nome || null;
+    if (!turmaIdEfetivo) turmaIdEfetivo = lRow?.turma_id || null;
   }
 
   if (arqAtual?.status === "anulado") {
