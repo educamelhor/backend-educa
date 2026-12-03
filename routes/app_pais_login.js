@@ -18,6 +18,11 @@ import jwt     from "jsonwebtoken";
 import pool    from "../db.js";
 import { pontosEfetivos, calcularEUpsertMerito, calcularEUpsertBonusMedia } from "../utils/disciplinarCalculos.js";
 import { handleGetConteudosDisciplinas, handleGetConteudos } from "../utils/conteudosMobileHelper.js";
+import {
+  obterGovernancaBoletimEscola,
+  filtrarRowsBoletimPorGovernanca,
+  isValorGovernancaAtivo,
+} from "../utils/boletimGovernancaHelper.js";
 
 const router = express.Router();
 
@@ -661,58 +666,10 @@ async function handleBoletimGovernancaConfig(req, res) {
       return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
     }
 
-    const [rows] = await db.query(
-      `SELECT chave, valor FROM configuracoes_escola
-       WHERE escola_id = ? AND (chave LIKE 'boletim.%' OR chave LIKE 'boletim.app.%')`,
-      [escolaId]
-    );
+    const { config, datas_limite_ceo, anoCorrente } =
+      await obterGovernancaBoletimEscola(db, escolaId);
 
-    const DEFAULTS = {
-      "boletim.app.liberar_1bimestre": "1",
-      "boletim.app.liberar_2bimestre": "1",
-      "boletim.app.liberar_3bimestre": "0",
-      "boletim.app.liberar_4bimestre": "0",
-      "boletim.exibir_ano_anterior": "0",
-      "boletim.exibir_media_rodape": "1",
-      "boletim.exibir_faltas": "1",
-      "boletim.exibir_ranking": "1",
-    };
-
-    const config = { ...DEFAULTS };
-    for (const row of rows) {
-      config[row.chave] = row.valor;
-    }
-
-    // ── Override do CEO: se a data limite do bimestre já foi atingida, o
-    // boletim é liberado no app independentemente da chave do diretor.
-    // (Mesma regra de GET /api/governanca/boletim-app-config — o painel web
-    // exibe "Liberado pelo CEO" nesses casos.)
-    const datas_limite_ceo = { "1": null, "2": null, "3": null, "4": null };
-    try {
-      const [tableCheck] = await db.query("SHOW TABLES LIKE 'governanca_ceo_boletim_datas'");
-      if (tableCheck.length > 0) {
-        const [datasRows] = await db.query(
-          `SELECT bimestre, DATE_FORMAT(data_limite, '%Y-%m-%d') AS data_limite
-           FROM governanca_ceo_boletim_datas`
-        );
-        for (const dr of datasRows) {
-          if (dr.data_limite) datas_limite_ceo[String(dr.bimestre)] = dr.data_limite;
-        }
-      }
-    } catch (e) {
-      console.warn("[APP_PAIS][BOLETIM-GOVERNANCA-CONFIG] datas CEO:", e?.message);
-    }
-
-    // Data de hoje no fuso de Brasília (evita virar o dia em UTC às 21h)
-    const hojeStr = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
-    for (let bim = 1; bim <= 4; bim++) {
-      const dLim = datas_limite_ceo[String(bim)];
-      if (dLim && hojeStr >= dLim) {
-        config[`boletim.app.liberar_${bim}bimestre`] = "1";
-      }
-    }
-
-    return res.json({ ok: true, config, datas_limite_ceo });
+    return res.json({ ok: true, config, datas_limite_ceo, ano_corrente: anoCorrente });
   } catch (err) {
     console.error("[APP_PAIS][BOLETIM-GOVERNANCA-CONFIG]", err);
     return res.status(500).json({ ok: false, message: "Erro ao buscar config do boletim." });
@@ -767,10 +724,57 @@ router.get("/ranking", authAppPaisOuAluno, async (req, res) => {
 
     const { escola_id, turma_id, serie, turno } = alRes[0];
 
-    // 2) Soma do aluno no ano
+    // Governança Zero-Trust no Ranking: respeita bloqueio de ranking e de bimestres não liberados
+    const gov = await obterGovernancaBoletimEscola(db, escola_id);
+    if (!isValorGovernancaAtivo(gov.config["boletim.exibir_ranking"], true)) {
+      return res.status(403).json({
+        ok: false,
+        message: "A exibição do ranking está desativada pela direção da escola.",
+      });
+    }
+
+    const bimParam = req.query.bimestre ? Number(req.query.bimestre) : null;
+    if (
+      anoRef >= gov.anoCorrente &&
+      bimParam &&
+      !gov.bimestresLiberados.has(bimParam)
+    ) {
+      return res.status(403).json({
+        ok: false,
+        message: "O ranking deste bimestre ainda não foi liberado pela direção.",
+      });
+    }
+
+    const filtraBimestresAnoAtual = anoRef >= gov.anoCorrente;
+    const bimsPermitidos = gov.bimestresLiberadosArray;
+    if (filtraBimestresAnoAtual && bimsPermitidos.length === 0) {
+      return res.json({
+        ok: true,
+        ranking: {
+          sala: { label: "Sem notas", ...semNotasObj },
+          serie: { label: "Sem notas", ...semNotasObj },
+          turno: { label: "Sem notas", ...semNotasObj },
+          escola: { label: "Sem notas", ...semNotasObj },
+        },
+      });
+    }
+
+    const bimPlaceholders = bimsPermitidos.map(() => "?").join(",");
+    const filtroBimN = filtraBimestresAnoAtual
+      ? ` AND n.bimestre IN (${bimPlaceholders})`
+      : "";
+    const filtroBimN2 = filtraBimestresAnoAtual
+      ? ` AND n2.bimestre IN (${bimPlaceholders})`
+      : "";
+    const filtroBimN3 = filtraBimestresAnoAtual
+      ? ` AND n3.bimestre IN (${bimPlaceholders})`
+      : "";
+    const paramsBim = filtraBimestresAnoAtual ? bimsPermitidos : [];
+
+    // 2) Soma do aluno no ano (apenas bimestres liberados)
     const [somaRes] = await db.query(
-      "SELECT SUM(n.nota) AS soma FROM notas n WHERE n.aluno_id = ? AND n.ano = ?",
-      [alunoId, anoRef]
+      `SELECT SUM(n.nota) AS soma FROM notas n WHERE n.aluno_id = ? AND n.ano = ?${filtroBimN}`,
+      [alunoId, anoRef, ...paramsBim]
     );
     const somaAluno = somaRes[0]?.soma;
 
@@ -783,11 +787,11 @@ router.get("/ranking", authAppPaisOuAluno, async (req, res) => {
           FROM alunos a2
           JOIN notas n2 ON n2.aluno_id = a2.id
           LEFT JOIN turmas t2 ON t2.id = a2.turma_id
-          WHERE n2.ano = ? ${whereClause}
+          WHERE n2.ano = ?${filtroBimN2} ${whereClause}
           GROUP BY a2.id
           HAVING soma_notas IS NOT NULL
         ) x`,
-        [anoRef, ...params]
+        [anoRef, ...paramsBim, ...params]
       );
 
       if (!somaAluno) {
@@ -801,14 +805,14 @@ router.get("/ranking", authAppPaisOuAluno, async (req, res) => {
           FROM alunos a2
           JOIN notas n2 ON n2.aluno_id = a2.id
           LEFT JOIN turmas t2 ON t2.id = a2.turma_id
-          WHERE n2.ano = ? ${whereClause}
+          WHERE n2.ano = ?${filtroBimN2} ${whereClause}
           GROUP BY a2.id
           HAVING soma_notas IS NOT NULL
         ) r
         WHERE r.soma_notas > (
-          SELECT SUM(n3.nota) FROM notas n3 WHERE n3.aluno_id = ? AND n3.ano = ?
+          SELECT SUM(n3.nota) FROM notas n3 WHERE n3.aluno_id = ? AND n3.ano = ?${filtroBimN3}
         )`,
-        [anoRef, ...params, alunoId, anoRef]
+        [anoRef, ...paramsBim, ...params, alunoId, anoRef, ...paramsBim]
       );
 
       return { ranking: posicao || 1, total_alunos: total || 0, semNotas: false };
@@ -870,7 +874,18 @@ router.get("/boletim", authAppPaisOuAluno, async (req, res) => {
       if (ano) { notasQuery += " AND n.ano = ?"; params.push(ano); }
       notasQuery += " ORDER BY n.ano DESC, n.bimestre ASC, d.nome ASC";
       const [rows] = await db.query(notasQuery, params);
-      return res.json({ ok: true, escola_id, aluno_id, rows });
+      const gov = await obterGovernancaBoletimEscola(db, escola_id);
+      const rowsFiltradas = filtrarRowsBoletimPorGovernanca(rows, gov);
+
+      return res.json({
+        ok: true,
+        escola_id,
+        aluno_id,
+        rows: rowsFiltradas,
+        config: gov.config,
+        datas_limite_ceo: gov.datas_limite_ceo,
+        ano_corrente: gov.anoCorrente,
+      });
     }
     // === FIM FLUXO ALUNO ===
 
@@ -929,8 +944,18 @@ router.get("/boletim", authAppPaisOuAluno, async (req, res) => {
     sql += " ORDER BY n.ano DESC, n.bimestre ASC, d.nome ASC";
 
     const [rows] = await db.query(sql, params);
+    const gov = await obterGovernancaBoletimEscola(db, escola_id);
+    const rowsFiltradas = filtrarRowsBoletimPorGovernanca(rows, gov);
 
-    return res.json({ ok: true, escola_id, aluno_id, rows });
+    return res.json({
+      ok: true,
+      escola_id,
+      aluno_id,
+      rows: rowsFiltradas,
+      config: gov.config,
+      datas_limite_ceo: gov.datas_limite_ceo,
+      ano_corrente: gov.anoCorrente,
+    });
 
   } catch (error) {
     console.error("[APP_PAIS_LOGIN] Erro em GET /boletim:", error);

@@ -7,6 +7,10 @@ import pool from "../db.js";
 import { calcularEUpsertMerito, calcularEUpsertBonusMedia, pontosEfetivos as pontosEfDisc } from "../utils/disciplinarCalculos.js";
 import { getSignedGetObjectUrl } from "../storage/spacesUpload.js";
 import { handleGetConteudosDisciplinas, handleGetConteudos } from "../utils/conteudosMobileHelper.js";
+import {
+  obterGovernancaBoletimEscola,
+  filtrarRowsBoletimPorGovernanca,
+} from "../utils/boletimGovernancaHelper.js";
 
 const APP_PAIS_VERSION = "v4-resend-2026-04-24";
 console.log("[APP_PAIS] MÃ³dulo carregado:", APP_PAIS_VERSION);
@@ -1208,7 +1212,17 @@ router.get("/boletim", authAppPaisOuAluno, async (req, res) => {
       if (ano) { notasQuery += ' AND n.ano = ?'; params.push(ano); }
       notasQuery += ' ORDER BY n.ano DESC, n.bimestre ASC, d.nome ASC';
       const [rows] = await db.query(notasQuery, params);
-      return res.json({ ok: true, escola_id, aluno_id, rows });
+      const gov = await obterGovernancaBoletimEscola(db, escola_id);
+      const rowsFiltradas = filtrarRowsBoletimPorGovernanca(rows, gov);
+      return res.json({
+        ok: true,
+        escola_id,
+        aluno_id,
+        rows: rowsFiltradas,
+        config: gov.config,
+        datas_limite_ceo: gov.datas_limite_ceo,
+        ano_corrente: gov.anoCorrente,
+      });
     }
     // === FIM FLUXO ALUNO ===
 
@@ -1401,7 +1415,17 @@ router.get("/boletim", authAppPaisOuAluno, async (req, res) => {
       if (ano) { notasQuery += ' AND n.ano = ?'; params.push(ano); }
       notasQuery += ' ORDER BY n.ano DESC, n.bimestre ASC, d.nome ASC';
       const [rows] = await db.query(notasQuery, params);
-      return res.json({ ok: true, escola_id, aluno_id, rows });
+      const gov = await obterGovernancaBoletimEscola(db, escola_id);
+      const rowsFiltradas = filtrarRowsBoletimPorGovernanca(rows, gov);
+      return res.json({
+        ok: true,
+        escola_id,
+        aluno_id,
+        rows: rowsFiltradas,
+        config: gov.config,
+        datas_limite_ceo: gov.datas_limite_ceo,
+        ano_corrente: gov.anoCorrente,
+      });
     }
     // === FIM FLUXO ALUNO ===
 
@@ -1476,12 +1500,17 @@ router.get("/boletim", authAppPaisOuAluno, async (req, res) => {
     `;
 
     const [rows] = await db.query(sql, params);
+    const gov = await obterGovernancaBoletimEscola(db, escola_id);
+    const rowsFiltradas = filtrarRowsBoletimPorGovernanca(rows, gov);
 
     return res.json({
       ok: true,
       escola_id,
       aluno_id,
-      rows,
+      rows: rowsFiltradas,
+      config: gov.config,
+      datas_limite_ceo: gov.datas_limite_ceo,
+      ano_corrente: gov.anoCorrente,
     });
   } catch (error) {
     console.error("[APP_PAIS] Erro em /boletim:", error);
@@ -1568,9 +1597,9 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
     const escola_id = Number(vinculo.escola_id);
 
     // ----------------------------------------------------------------------
-    // 2) Busca TODAS as notas do ANO (independente do bimestre atual no app)
+    // 2) Busca notas do ANO respeitando estritamente a governança bimestral
     // ----------------------------------------------------------------------
-    const [rows] = await db.query(
+    const [rowsBrutas] = await db.query(
       `
       SELECT
         n.ano,
@@ -1587,6 +1616,8 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
       `,
       [escola_id, aluno_id, ano]
     );
+    const govPdf = await obterGovernancaBoletimEscola(db, escola_id);
+    const rows = filtrarRowsBoletimPorGovernanca(rowsBrutas, govPdf);
 
     // ----------------------------------------------------------------------
     // 3) Ranking (acumulado até o bimestre informado) — mesma lógica do /ranking
