@@ -29,6 +29,7 @@ import {
   calcularCargaEfetivaModulacao,
   isTurmaSemestral,
 } from "../utils/professorVinculosSubstituicaoHelper.js";
+import { verificarBloqueioPorTurmaDisciplinaBimestre } from "../utils/diarioBloqueioHelper.js";
 import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
 import { decrypt } from "../modules/agente/agente.crypt.js";
 import { EducaDFBrowser } from "../modules/agente/educadf/educadf.browser.js";
@@ -3886,6 +3887,31 @@ router.post("/boletim/salvar", autenticarToken, verificarEscola, async (req, res
           return res.status(403).json({
             ok: false,
             message: "Acesso negado: você não está modulado para esta turma e disciplina.",
+          });
+        }
+      }
+    }
+
+    // Zero-Trust: se não for Diretor/Vice-Diretor e o diário desta turma/disciplina/bimestre estiver bloqueado,
+    // impede que o professor altere notas por fora do Diário (via Boletim Manual).
+    if (!isDirecao && !isAgr) {
+      const tentaSalvarNota = lancamentos.some(
+        (l) => l && Object.prototype.hasOwnProperty.call(l, "nota") && l.nota !== undefined
+      );
+      if (tentaSalvarNota) {
+        const bloq = await verificarBloqueioPorTurmaDisciplinaBimestre(pool, {
+          escolaId,
+          turmaId: turma_id,
+          disciplinaId: disciplina_id,
+          ano,
+          bimestre,
+        });
+        if (bloq.bloqueado) {
+          return res.status(403).json({
+            ok: false,
+            message: bloq.bloqueado_pela_direcao
+              ? "Edição de notas bloqueada pela Direção para esta turma/disciplina."
+              : "O diário desta turma/disciplina já está fechado e não permite alterar notas.",
           });
         }
       }

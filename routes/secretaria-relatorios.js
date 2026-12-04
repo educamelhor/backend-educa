@@ -6,6 +6,12 @@
 import express from 'express';
 import pool from '../db.js';
 import { resolverIdsEquivalentes, reconciliarNotasComModulacao, sincronizarDiarioParaBoletim } from '../utils/disciplinasHelper.js';
+import {
+  ensureDiarioBloqueioSchema,
+  extrairBimestreNumero,
+  isPerfilDiretorOuVice,
+  exigirDiretorOuViceDiario,
+} from '../utils/diarioBloqueioHelper.js';
 
 const router = express.Router();
 
@@ -834,10 +840,13 @@ router.get('/acompanhamento-notas/alunos', async (req, res) => {
 // ============================================================================
 router.get('/diarios', async (req, res) => {
   try {
+    await ensureDiarioBloqueioSchema();
     const { escola_id } = req.user;
     const { ano_letivo, bimestre, turno, turma_id } = req.query;
 
     const anoEfetivo = ano_letivo ? Number(ano_letivo) : anoLetivoPadrao();
+    const bimestreFiltroNum = bimestre && bimestre !== 'todos' ? extrairBimestreNumero(bimestre) : null;
+    const turmaIdNum = turma_id && turma_id !== 'todas' ? Number(turma_id) : null;
 
     let extraFilter = '';
     const params = [escola_id, anoEfetivo];
@@ -853,10 +862,18 @@ router.get('/diarios', async (req, res) => {
       params.push(turno);
     }
 
-    if (turma_id && turma_id !== 'todas') {
+    if (turmaIdNum) {
       extraFilter += ` AND t.id = ?`;
-      params.push(Number(turma_id));
+      params.push(turmaIdNum);
     }
+
+    const sqlBimNumExpr = `CASE
+      WHEN pa.bimestre LIKE '%1%' THEN 1
+      WHEN pa.bimestre LIKE '%2%' THEN 2
+      WHEN pa.bimestre LIKE '%3%' THEN 3
+      WHEN pa.bimestre LIKE '%4%' THEN 4
+      ELSE 0
+    END`;
 
     // ── A ponte é: pa.turmas = t.nome  E  pa.disciplina = d.nome
     const sql = `
@@ -866,7 +883,8 @@ router.get('/diarios', async (req, res) => {
         pa.bimestre,
         pa.ano,
         pa.disciplina      AS disciplina_nome,
-        IF(df.id IS NOT NULL, 1, 0) AS diario_fechado,
+        IF(df.id IS NOT NULL OR (dbt.id IS NOT NULL AND dbe.id IS NULL), 1, 0) AS diario_fechado,
+        IF(COALESCE(df.bloqueado_pela_direcao, 0) = 1 OR (dbt.id IS NOT NULL AND dbe.id IS NULL), 1, 0) AS bloqueado_pela_direcao,
         t.id               AS turma_id,
         t.nome             AS turma_nome,
         t.turno,
@@ -900,21 +918,61 @@ router.get('/diarios', async (req, res) => {
        AND CONVERT(mod_prof.disciplina_nome USING utf8mb4) COLLATE utf8mb4_unicode_ci 
          = CONVERT(pa.disciplina USING utf8mb4) COLLATE utf8mb4_unicode_ci
        AND mod_prof.escola_id = pa.escola_id
-      -- Verifica se o diário foi fechado
-      LEFT JOIN diario_fechamento df
+      -- Verifica fechamento individual em diario_fechamento
+      LEFT JOIN (
+        SELECT escola_id, plano_id, turma_id,
+               MAX(id) AS id,
+               MAX(COALESCE(bloqueado_pela_direcao, 0)) AS bloqueado_pela_direcao
+          FROM diario_fechamento
+         GROUP BY escola_id, plano_id, turma_id
+      ) df
         ON df.plano_id  = pa.id
        AND df.turma_id  = t.id
        AND df.escola_id = pa.escola_id
+      -- Verifica bloqueio coletivo da turma no bimestre + exceções individuais
+      LEFT JOIN diario_bloqueio_turma dbt
+        ON dbt.escola_id  = pa.escola_id
+       AND dbt.ano_letivo = pa.ano
+       AND dbt.turma_id   = t.id
+       AND dbt.bimestre   = (${sqlBimNumExpr})
+       AND dbt.bloqueado  = 1
+      LEFT JOIN diario_bloqueio_excecao dbe
+        ON dbe.escola_id = pa.escola_id
+       AND dbe.plano_id  = pa.id
+       AND dbe.turma_id  = t.id
       WHERE pa.escola_id = ?
         AND pa.ano       = ?
         ${extraFilter}
       ORDER BY mod_prof.professor_nome, t.nome, pa.disciplina
     `;
 
-
     const [rows] = await pool.query(sql, params);
 
-    return res.json({ ok: true, diarios: rows });
+    let turmaBloqueadaDb = false;
+    if (bimestreFiltroNum && turmaIdNum) {
+      const [[btRow]] = await pool.query(
+        `SELECT bloqueado
+           FROM diario_bloqueio_turma
+          WHERE escola_id = ? AND ano_letivo = ? AND bimestre = ? AND turma_id = ?
+          LIMIT 1`,
+        [escola_id, anoEfetivo, bimestreFiltroNum, turmaIdNum]
+      );
+      turmaBloqueadaDb = Number(btRow?.bloqueado || 0) === 1;
+    }
+
+    const diariosBloqueadosCount = rows.filter((r) => Number(r.diario_fechado) === 1).length;
+
+    return res.json({
+      ok: true,
+      pode_gerenciar_bloqueio: isPerfilDiretorOuVice(req),
+      turma_bloqueio: {
+        disponivel: Boolean(bimestreFiltroNum && turmaIdNum),
+        turma_bloqueada: Boolean(turmaBloqueadaDb),
+        total_diarios: rows.length,
+        diarios_bloqueados: diariosBloqueadosCount,
+      },
+      diarios: rows,
+    });
   } catch (err) {
     console.error('[relatorios] diarios:', err);
     return res.status(500).json({ ok: false, message: 'Erro ao listar diários.' });
@@ -922,35 +980,253 @@ router.get('/diarios', async (req, res) => {
 });
 
 // ============================================================================
-// 9) ALTERAR STATUS DO DIÁRIO (Secretaria override)
+// 9) ALTERAR STATUS INDIVIDUAL DO DIÁRIO (Exclusivo Diretor / Vice-Diretor)
 // ============================================================================
-router.post('/diarios/toggle-status', async (req, res) => {
+router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res) => {
+  const conn = await pool.getConnection();
   try {
+    await ensureDiarioBloqueioSchema();
     const { escola_id } = req.user;
+    const userId = req.user?.id || req.user?.usuario_id || null;
     const { plano_id, turma_id, acao } = req.body;
 
-    if (!plano_id || !turma_id || !acao) {
+    const plId = Number(plano_id);
+    const trId = Number(turma_id);
+
+    if (!plId || !trId || !['abrir', 'fechar'].includes(acao)) {
+      conn.release();
       return res.status(400).json({ ok: false, error: 'Parâmetros inválidos.' });
     }
 
+    const [[planoRow]] = await conn.query(
+      `SELECT id, ano, bimestre, disciplina FROM planos_avaliacao WHERE id = ? AND escola_id = ? LIMIT 1`,
+      [plId, escola_id]
+    );
+    if (!planoRow) {
+      conn.release();
+      return res.status(404).json({ ok: false, error: 'Plano de avaliação não encontrado nesta escola.' });
+    }
+
+    const [[turmaRow]] = await conn.query(
+      `SELECT id, nome FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`,
+      [trId, escola_id]
+    );
+    if (!turmaRow) {
+      conn.release();
+      return res.status(404).json({ ok: false, error: 'Turma não encontrada nesta escola.' });
+    }
+
+    const anoPlano = Number(planoRow.ano) || anoLetivoPadrao();
+    const bimNum = extrairBimestreNumero(planoRow.bimestre);
+
+    await conn.beginTransaction();
+
     if (acao === 'fechar') {
-      await pool.query(
-        `INSERT IGNORE INTO diario_fechamento (escola_id, plano_id, turma_id, fechado_por, total_alunos, total_notas_exportadas)
-         VALUES (?, ?, ?, ?, 0, 0)`,
-        [escola_id, plano_id, turma_id, req.user.id]
+      await conn.query(
+        `DELETE FROM diario_bloqueio_excecao
+          WHERE escola_id = ? AND plano_id = ? AND turma_id = ?`,
+        [escola_id, plId, trId]
       );
+
+      const [existDf] = await conn.query(
+        `SELECT id FROM diario_fechamento
+          WHERE escola_id = ? AND plano_id = ? AND turma_id = ?
+          ORDER BY id ASC`,
+        [escola_id, plId, trId]
+      );
+      if (existDf.length > 0) {
+        await conn.query(
+          `UPDATE diario_fechamento
+              SET bloqueado_pela_direcao = 1, fechado_por = COALESCE(?, fechado_por)
+            WHERE id = ? AND escola_id = ?`,
+          [userId, existDf[0].id, escola_id]
+        );
+        if (existDf.length > 1) {
+          const extraIds = existDf.slice(1).map((r) => r.id);
+          await conn.query(`DELETE FROM diario_fechamento WHERE id IN (?)`, [extraIds]);
+        }
+      } else {
+        await conn.query(
+          `INSERT INTO diario_fechamento
+             (escola_id, plano_id, turma_id, fechado_por, total_alunos, total_notas_exportadas, bloqueado_pela_direcao)
+           VALUES (?, ?, ?, ?, 0, 0, 1)`,
+          [escola_id, plId, trId, userId]
+        );
+      }
     } else if (acao === 'abrir') {
-      await pool.query(
+      await conn.query(
         `DELETE FROM diario_fechamento
-         WHERE escola_id = ? AND plano_id = ? AND turma_id = ?`,
-        [escola_id, plano_id, turma_id]
+          WHERE escola_id = ? AND plano_id = ? AND turma_id = ?`,
+        [escola_id, plId, trId]
+      );
+
+      // Se a turma inteira estiver bloqueada no bimestre, registra exceção individual para abrir apenas esta disciplina
+      if (bimNum) {
+        const [[btRow]] = await conn.query(
+          `SELECT bloqueado
+             FROM diario_bloqueio_turma
+            WHERE escola_id = ? AND ano_letivo = ? AND bimestre = ? AND turma_id = ?
+            LIMIT 1`,
+          [escola_id, anoPlano, bimNum, trId]
+        );
+        if (Number(btRow?.bloqueado || 0) === 1) {
+          await conn.query(
+            `INSERT INTO diario_bloqueio_excecao (escola_id, plano_id, turma_id, liberado_por)
+             VALUES (?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE liberado_por = VALUES(liberado_por), created_at = CURRENT_TIMESTAMP`,
+            [escola_id, plId, trId, userId]
+          );
+        }
+      }
+    }
+
+    await conn.commit();
+    conn.release();
+
+    return res.json({
+      ok: true,
+      diario_fechado: acao === 'fechar' ? 1 : 0,
+      bloqueado_pela_direcao: acao === 'fechar' ? 1 : 0,
+      message:
+        acao === 'abrir'
+          ? `Edição liberada para ${planoRow.disciplina} (${turmaRow.nome}).`
+          : `Edição bloqueada para ${planoRow.disciplina} (${turmaRow.nome}).`,
+    });
+  } catch (err) {
+    try { await conn.rollback(); } catch {}
+    conn.release();
+    console.error('[relatorios] toggle-status:', err);
+    return res.status(500).json({ ok: false, error: 'Erro ao alterar status do diário.' });
+  }
+});
+
+// ============================================================================
+// 10) BLOQUEAR / DESBLOQUEAR EDIÇÃO EM LOTE POR TURMA + BIMESTRE (ON/OFF Direção)
+// ============================================================================
+router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    await ensureDiarioBloqueioSchema();
+    const { escola_id } = req.user;
+    const userId = req.user?.id || req.user?.usuario_id || null;
+    const { ano_letivo, bimestre, turma_id, bloquear, acao } = req.body || {};
+
+    const anoEfetivo = ano_letivo ? Number(ano_letivo) : anoLetivoPadrao();
+    const bimNum = extrairBimestreNumero(bimestre);
+    const trId = Number(turma_id);
+    const deveBloquear =
+      typeof bloquear === 'boolean'
+        ? bloquear
+        : bloquear === 1 || bloquear === '1' || acao === 'bloquear' || acao === 'fechar';
+
+    if (!bimNum || !trId) {
+      conn.release();
+      return res.status(400).json({
+        ok: false,
+        error: 'Selecione o Bimestre e a Turma para bloquear ou desbloquear a edição.',
+      });
+    }
+
+    const [[turmaRow]] = await conn.query(
+      `SELECT id, nome, turno, ano FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`,
+      [trId, escola_id]
+    );
+    if (!turmaRow) {
+      conn.release();
+      return res.status(404).json({ ok: false, error: 'Turma não encontrada nesta escola.' });
+    }
+
+    // Localiza todos os planos desta turma no bimestre/ano (mesma regra canônica da listagem)
+    const [planosTurma] = await conn.query(
+      `SELECT pa.id AS plano_id
+         FROM planos_avaliacao pa
+        WHERE pa.escola_id = ?
+          AND pa.ano = ?
+          AND (pa.bimestre = ? OR pa.bimestre LIKE ?)
+          AND CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci
+              = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+          AND (pa.turno IS NULL OR
+               CONVERT(pa.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
+               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci)`,
+      [escola_id, anoEfetivo, String(bimNum), `${bimNum}%`, turmaRow.nome, turmaRow.turno]
+    );
+    const planoIds = planosTurma.map((p) => Number(p.plano_id));
+
+    await conn.beginTransaction();
+
+    // 1. Registra o estado mestre da turma no bimestre
+    await conn.query(
+      `INSERT INTO diario_bloqueio_turma (escola_id, ano_letivo, bimestre, turma_id, bloqueado, bloqueado_por)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         bloqueado = VALUES(bloqueado),
+         bloqueado_por = VALUES(bloqueado_por),
+         updated_at = CURRENT_TIMESTAMP`,
+      [escola_id, anoEfetivo, bimNum, trId, deveBloquear ? 1 : 0, userId]
+    );
+
+    // 2. Limpa eventuais exceções individuais anteriores desta turma nos planos do bimestre
+    if (planoIds.length > 0) {
+      await conn.query(
+        `DELETE FROM diario_bloqueio_excecao
+          WHERE escola_id = ? AND turma_id = ? AND plano_id IN (?)`,
+        [escola_id, trId, planoIds]
       );
     }
 
-    return res.json({ ok: true, message: `Diário ${acao === 'abrir' ? 'aberto' : 'fechado'} com sucesso.` });
+    // 3. Sincroniza diario_fechamento de todos os planos existentes da turma no bimestre
+    if (deveBloquear) {
+      for (const plId of planoIds) {
+        const [existDf] = await conn.query(
+          `SELECT id FROM diario_fechamento
+            WHERE escola_id = ? AND plano_id = ? AND turma_id = ?
+            ORDER BY id ASC`,
+          [escola_id, plId, trId]
+        );
+        if (existDf.length > 0) {
+          await conn.query(
+            `UPDATE diario_fechamento
+                SET bloqueado_pela_direcao = 1, fechado_por = COALESCE(?, fechado_por)
+              WHERE id = ? AND escola_id = ?`,
+            [userId, existDf[0].id, escola_id]
+          );
+          if (existDf.length > 1) {
+            const extraIds = existDf.slice(1).map((r) => r.id);
+            await conn.query(`DELETE FROM diario_fechamento WHERE id IN (?)`, [extraIds]);
+          }
+        } else {
+          await conn.query(
+            `INSERT INTO diario_fechamento
+               (escola_id, plano_id, turma_id, fechado_por, total_alunos, total_notas_exportadas, bloqueado_pela_direcao)
+             VALUES (?, ?, ?, ?, 0, 0, 1)`,
+            [escola_id, plId, trId, userId]
+          );
+        }
+      }
+    } else if (planoIds.length > 0) {
+      await conn.query(
+        `DELETE FROM diario_fechamento
+          WHERE escola_id = ? AND turma_id = ? AND plano_id IN (?)`,
+        [escola_id, trId, planoIds]
+      );
+    }
+
+    await conn.commit();
+    conn.release();
+
+    return res.json({
+      ok: true,
+      turma_bloqueada: deveBloquear,
+      total_diarios_afetados: planoIds.length,
+      message: deveBloquear
+        ? `Edição bloqueada em todos os diários da turma ${turmaRow.nome} (${bimNum}º Bimestre).`
+        : `Edição liberada em todos os diários da turma ${turmaRow.nome} (${bimNum}º Bimestre).`,
+    });
   } catch (err) {
-    console.error('[relatorios] toggle-status:', err);
-    return res.status(500).json({ ok: false, error: 'Erro ao alterar status do diário.' });
+    try { await conn.rollback(); } catch {}
+    conn.release();
+    console.error('[relatorios] toggle-turma:', err);
+    return res.status(500).json({ ok: false, error: 'Erro ao alterar bloqueio da turma.' });
   }
 });
 
