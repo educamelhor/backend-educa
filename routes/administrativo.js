@@ -625,6 +625,105 @@ router.post("/ocorrencias", async (req, res) => {
   }
 });
 
+// ── PATCH /api/administrativo/ocorrencias/lote/:loteId/status ────────────────
+// Cancela ou altera o status de todas as ocorrências pertencentes a um Lançamento em Lote
+router.patch("/ocorrencias/lote/:loteId/status", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const loteId = String(req.params.loteId || "").trim();
+  const novoStatus = String(req.body?.status || "").trim();
+  const idsExtras = Array.isArray(req.body?.ids)
+    ? req.body.ids.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
+
+  if (!escolaId || (!loteId && idsExtras.length === 0) || !novoStatus) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureAdministrativoTables(db);
+
+    const [rows] = idsExtras.length
+      ? await db.query(
+          "SELECT ocorrencia_uid, dados_json FROM administrativo_ocorrencias WHERE escola_id = ? AND (lote_id = ? OR ocorrencia_uid IN (?))",
+          [escolaId, loteId, idsExtras]
+        )
+      : await db.query(
+          "SELECT ocorrencia_uid, dados_json FROM administrativo_ocorrencias WHERE escola_id = ? AND lote_id = ?",
+          [escolaId, loteId]
+        );
+
+    for (const r of rows) {
+      const atual = safeJsonParse(r.dados_json, {});
+      const atualizado = {
+        ...atual,
+        id: r.ocorrencia_uid,
+        status: novoStatus,
+        atualizado_em: new Date().toISOString(),
+      };
+      await db.query(
+        "UPDATE administrativo_ocorrencias SET status = ?, dados_json = ?, atualizado_em = CURRENT_TIMESTAMP WHERE escola_id = ? AND ocorrencia_uid = ?",
+        [novoStatus, JSON.stringify(atualizado), escolaId, r.ocorrencia_uid]
+      );
+    }
+
+    return res.json({
+      ok: true,
+      lote_id: loteId,
+      status: novoStatus,
+      atualizados: rows.length,
+    });
+  } catch (err) {
+    console.error("[ADMINISTRATIVO][STATUS_LOTE_OCORRENCIA]", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao atualizar status do lançamento em lote.",
+    });
+  }
+});
+
+// ── DELETE /api/administrativo/ocorrencias/lote/:loteId ──────────────────────
+// Exclui definitivamente todas as ocorrências pertencentes a um Lançamento em Lote
+router.delete("/ocorrencias/lote/:loteId", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const loteId = String(req.params.loteId || "").trim();
+  const idsExtras = Array.isArray(req.body?.ids)
+    ? req.body.ids.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
+
+  if (!escolaId || (!loteId && idsExtras.length === 0)) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureAdministrativoTables(db);
+    let result;
+    if (idsExtras.length > 0) {
+      [result] = await db.query(
+        "DELETE FROM administrativo_ocorrencias WHERE escola_id = ? AND (lote_id = ? OR ocorrencia_uid IN (?))",
+        [escolaId, loteId, idsExtras]
+      );
+    } else {
+      [result] = await db.query(
+        "DELETE FROM administrativo_ocorrencias WHERE escola_id = ? AND lote_id = ?",
+        [escolaId, loteId]
+      );
+    }
+    return res.json({
+      ok: true,
+      lote_id: loteId,
+      excluidos: result?.affectedRows || 0,
+    });
+  } catch (err) {
+    console.error("[ADMINISTRATIVO][EXCLUIR_LOTE_OCORRENCIA]", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao excluir lançamento em lote.",
+    });
+  }
+});
+
 // ── PATCH /api/administrativo/ocorrencias/:uid/status ────────────────────────
 router.patch("/ocorrencias/:uid/status", async (req, res) => {
   const db = req.db || pool;
