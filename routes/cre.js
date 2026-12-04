@@ -19,10 +19,12 @@ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import pool from "../db.js";
 import {
   ensureFinanceiroTables,
+  ANO_MARCO_ZERO_PDAF,
   parseExercicio,
   toCents,
   centsToDecimal,
   calcularExercicioCompletoPdaf,
+  resolverCadeiaMultiAnualPdaf,
   carregarDadosCompletosPdafEscola,
   gerarBufferPlanilhaPdaf,
 } from "./financeiro.js";
@@ -46,12 +48,16 @@ function getGestorCreLabel(req) {
 // ── Carregador em lote dos dados PDAF de todas as escolas de uma Regional ──
 async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRaw) {
   const exercicio = parseExercicio(exercicioRaw);
+  const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, exercicio);
   const escolaIds = (escolasRows || [])
     .map((e) => Number(e.id))
     .filter((id) => id > 0);
 
   const anoAtual = new Date().getFullYear();
-  const anosSet = new Set([anoAtual + 1, anoAtual, anoAtual - 1, exercicio]);
+  const anosSet = new Set([exercicio]);
+  for (let a = ANO_MARCO_ZERO_PDAF; a <= anoAtual + 1; a++) {
+    anosSet.add(a);
+  }
 
   const uexMap = new Map();
   const portariasMap = new Map();
@@ -86,15 +92,15 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
            DATE_FORMAT(data_pagamento_credito, '%Y-%m-%d') AS data_pagamento_credito,
            destinacao_oficio, atualizado_em
          FROM financeiro_pdaf_portarias
-         WHERE exercicio = ? AND escola_id IN (${placeholders})
-         ORDER BY eh_reprogramado DESC, data_portaria ASC, id ASC`,
-        [exercicio, ...escolaIds]
+         WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})
+         ORDER BY exercicio ASC, eh_reprogramado DESC, data_portaria ASC, id ASC`,
+        [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(
-        `SELECT escola_id, mes, valor, atualizado_em
+        `SELECT escola_id, exercicio, mes, valor, atualizado_em
            FROM financeiro_pdaf_rendimentos
-          WHERE exercicio = ? AND escola_id IN (${placeholders})`,
-        [exercicio, ...escolaIds]
+          WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})`,
+        [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(
         `SELECT
@@ -109,9 +115,9 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
            d.atualizado_em
          FROM financeiro_pdaf_despesas d
          LEFT JOIN financeiro_pdaf_portarias p ON p.id = d.portaria_id
-         WHERE d.exercicio = ? AND d.escola_id IN (${placeholders})
-         ORDER BY d.data_pagamento ASC, d.id ASC`,
-        [exercicio, ...escolaIds]
+         WHERE d.exercicio BETWEEN ? AND ? AND d.escola_id IN (${placeholders})
+         ORDER BY d.exercicio ASC, d.data_pagamento ASC, d.id ASC`,
+        [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(
         `SELECT
@@ -132,8 +138,16 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       ),
     ]);
 
-    for (const r of anosPort || []) if (r?.exercicio) anosSet.add(Number(r.exercicio));
-    for (const r of anosDesp || []) if (r?.exercicio) anosSet.add(Number(r.exercicio));
+    for (const r of anosPort || []) {
+      if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+        anosSet.add(Number(r.exercicio));
+      }
+    }
+    for (const r of anosDesp || []) {
+      if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+        anosSet.add(Number(r.exercicio));
+      }
+    }
 
     for (const u of uexRows || []) {
       uexMap.set(Number(u.escola_id), u);
@@ -144,6 +158,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       if (!portariasMap.has(eid)) portariasMap.set(eid, []);
       portariasMap.get(eid).push({
         ...p,
+        exercicio: Number(p.exercicio),
         eh_reprogramado: Number(p.eh_reprogramado) === 1,
         trimestre_entrada: Number(p.trimestre_entrada || 1),
         credito_custeio: Number(p.credito_custeio || 0),
@@ -153,14 +168,16 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
 
     for (const r of rendRows || []) {
       const eid = Number(r.escola_id);
-      if (!rendMapPorEscola.has(eid)) {
-        const zero = {};
-        for (let m = 0; m <= 12; m++) zero[m] = 0;
-        rendMapPorEscola.set(eid, zero);
+      const anoR = Number(r.exercicio);
+      if (!rendMapPorEscola.has(eid)) rendMapPorEscola.set(eid, {});
+      const porAno = rendMapPorEscola.get(eid);
+      if (!porAno[anoR]) {
+        porAno[anoR] = {};
+        for (let m = 0; m <= 12; m++) porAno[anoR][m] = 0;
       }
       const m = Number(r.mes);
       if (m >= 0 && m <= 12) {
-        rendMapPorEscola.get(eid)[m] = Number(r.valor || 0);
+        porAno[anoR][m] = Number(r.valor || 0);
       }
     }
 
@@ -169,6 +186,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       if (!despesasMap.has(eid)) despesasMap.set(eid, []);
       despesasMap.get(eid).push({
         ...d,
+        exercicio: Number(d.exercicio),
         trimestre: Number(d.trimestre || 1),
         portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
         fonte_codigo:
@@ -201,27 +219,27 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       endereco: uexRow?.endereco || "",
     };
 
-    const portarias = portariasMap.get(eid) || [];
-    const rendimentosMap = rendMapPorEscola.get(eid) || {};
-    const despesas = despesasMap.get(eid) || [];
+    const portariasHistoricas = portariasMap.get(eid) || [];
+    const rendimentosPorAno = rendMapPorEscola.get(eid) || {};
+    const despesasHistoricas = despesasMap.get(eid) || [];
     const prestacoesMap = prestacoesMapPorEscola.get(eid) || {};
 
-    const calc = calcularExercicioCompletoPdaf({
+    const resolvido = resolverCadeiaMultiAnualPdaf({
       exercicio,
       uex,
-      portarias,
-      rendimentosMap,
-      despesas,
-      prestacoesMap,
+      portariasHistoricas,
+      rendimentosPorAno,
+      despesasHistoricas,
+      prestacoesMapAlvo: prestacoesMap,
     });
 
     calculosPorEscola.set(eid, {
       uex,
-      portarias,
-      rendimentosMap,
-      despesas,
+      portarias: resolvido.portariasEfetivas,
+      rendimentosMap: resolvido.rendimentosMapEfetivo,
+      despesas: resolvido.despesasAno,
       prestacoesMap,
-      calculado: calc,
+      calculado: resolvido.calculado,
     });
   }
 

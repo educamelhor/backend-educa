@@ -19,6 +19,7 @@ const router = express.Router();
 const FONTES_VALIDAS = new Set(["ORDINARIO", "EMENDA", "RENDIMENTO"]);
 const TIPOS_PORTARIA_VALIDOS = new Set(["ORDINARIO", "EMENDA"]);
 const STATUS_BLOQUEADOS_ESCOLA = new Set(["ENVIADO_UNIAG", "EM_ANALISE", "VALIDADO_SEI"]);
+export const ANO_MARCO_ZERO_PDAF = 2025;
 
 export const PERIODOS_TRIMESTRE_LABEL = Object.freeze({
   1: "01/01 a 31/03",
@@ -281,20 +282,22 @@ function montarTituloPadraoPortaria(numeroPortaria, dataIso) {
 
 async function verificarTrimestreBloqueado(db, escolaId, exercicio, trimestreAlvo) {
   const [[row]] = await db.query(
-    `SELECT trimestre, status
+    `SELECT exercicio, trimestre, status
        FROM financeiro_pdaf_prestacoes
       WHERE escola_id = ?
-        AND exercicio = ?
-        AND trimestre >= ?
+        AND (
+          (exercicio = ? AND trimestre >= ?)
+          OR (exercicio > ?)
+        )
         AND status IN ('ENVIADO_UNIAG', 'EM_ANALISE', 'VALIDADO_SEI')
-      ORDER BY trimestre ASC
+      ORDER BY exercicio ASC, trimestre ASC
       LIMIT 1`,
-    [escolaId, exercicio, trimestreAlvo]
+    [escolaId, exercicio, trimestreAlvo, exercicio]
   );
   if (!row) return null;
   const st = String(row.status || "").toUpperCase();
   return STATUS_BLOQUEADOS_ESCOLA.has(st)
-    ? `${row.trimestre}º Trimestre (${st})`
+    ? `${row.trimestre}º Trimestre/${row.exercicio} (${st})`
     : null;
 }
 
@@ -401,7 +404,13 @@ export function calcularExercicioCompletoPdaf({
       if (triEntrada === tri) {
         credCusteioCents = toCents(p.credito_custeio);
         credCapitalCents = toCents(p.credito_capital);
-        origemCredito = Number(p.eh_reprogramado) === 1 ? "REPROGRAMADO_ANO_ANTERIOR" : "NOVA_PORTARIA";
+        if (p.eh_transporte_anual) {
+          origemCredito = `SALDO_ANO_${p.ano_transporte_origem || exercicio - 1}`;
+        } else if (Number(p.eh_reprogramado) === 1) {
+          origemCredito = "REPROGRAMADO_2024";
+        } else {
+          origemCredito = "NOVA_PORTARIA";
+        }
       } else {
         const prev = saldoAnteriorPortaria.get(pid) || { custeio: 0, capital: 0 };
         credCusteioCents = prev.custeio;
@@ -422,6 +431,9 @@ export function calcularExercicioCompletoPdaf({
 
       const linha = {
         portaria_id: pid,
+        exercicio_origem: Number(p.exercicio_origem || p.exercicio || exercicio),
+        eh_transporte_anual: Boolean(p.eh_transporte_anual),
+        ano_transporte_origem: p.ano_transporte_origem || null,
         tipo: p.tipo,
         numero_portaria: p.numero_portaria,
         titulo_portaria: p.titulo_portaria || montarTituloPadraoPortaria(p.numero_portaria, p.data_portaria),
@@ -723,9 +735,139 @@ export function calcularExercicioCompletoPdaf({
   };
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// MOTOR MULTI-ANUAL MARCO ZERO (2025 -> 2026 -> 2027...)
+// - Exercício 2025 (Marco Zero): recebe o Saldo Reprogramado de 2024 cadastrado
+//   exclusivamente no 1º Trimestre/2025 (Portarias/Emendas < 2025 + Rendimento mês 0).
+// - Exercício >= 2026: transporta automaticamente os saldos remanescentes do
+//   4º Trimestre do exercício anterior (por Portaria/Emenda + Rendimento), sem
+//   necessidade de redigitação manual.
+// ══════════════════════════════════════════════════════════════════════════════
+export function resolverCadeiaMultiAnualPdaf({
+  exercicio,
+  uex,
+  portariasHistoricas = [],
+  rendimentosPorAno = {},
+  despesasHistoricas = [],
+  prestacoesMapAlvo = {},
+}) {
+  const anoAlvo = parseExercicio(exercicio);
+  const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, anoAlvo);
+
+  let portariasTransportadas = [];
+  let saldoRendTransportado = 0;
+
+  for (let ano = anoInicial; ano <= anoAlvo; ano++) {
+    const portariasNativas = portariasHistoricas
+      .filter((p) => Number(p.exercicio) === ano)
+      .map((p) => ({
+        ...p,
+        exercicio_origem: Number(p.exercicio || ano),
+        eh_transporte_anual: false,
+        eh_reprogramado: ano === ANO_MARCO_ZERO_PDAF ? Boolean(p.eh_reprogramado) : false,
+      }));
+
+    const idsTransportados = new Set(portariasTransportadas.map((pt) => Number(pt.id)));
+    const portariasEfetivas = [
+      ...portariasTransportadas,
+      ...portariasNativas.filter((pn) => !idsTransportados.has(Number(pn.id))),
+    ];
+
+    const rendBrutoAno = rendimentosPorAno[ano] || {};
+    const rendMapEfetivo = {};
+    for (let m = 1; m <= 12; m++) {
+      rendMapEfetivo[m] = Number(rendBrutoAno[m] || 0);
+    }
+    rendMapEfetivo[0] =
+      ano === ANO_MARCO_ZERO_PDAF
+        ? Number(rendBrutoAno[0] || 0)
+        : saldoRendTransportado;
+
+    const despesasAno = despesasHistoricas.filter((d) => Number(d.exercicio) === ano);
+
+    const calcAno = calcularExercicioCompletoPdaf({
+      exercicio: ano,
+      uex,
+      portarias: portariasEfetivas,
+      rendimentosMap: rendMapEfetivo,
+      despesas: despesasAno,
+      prestacoesMap: ano === anoAlvo ? prestacoesMapAlvo : {},
+    });
+
+    if (ano === anoAlvo) {
+      let reprogramado2024 = null;
+      if (anoAlvo === ANO_MARCO_ZERO_PDAF) {
+        const portarias2024 = portariasNativas.filter((p) => Boolean(p.eh_reprogramado));
+        const cust2024Cents = portarias2024.reduce(
+          (acc, p) => acc + toCents(p.credito_custeio),
+          0
+        );
+        const cap2024Cents = portarias2024.reduce(
+          (acc, p) => acc + toCents(p.credito_capital),
+          0
+        );
+        const rend2024Cents = toCents(rendMapEfetivo[0] || 0);
+        reprogramado2024 = {
+          custeio: centsToDecimal(cust2024Cents),
+          capital: centsToDecimal(cap2024Cents),
+          rendimento: centsToDecimal(rend2024Cents),
+          total: centsToDecimal(cust2024Cents + cap2024Cents + rend2024Cents),
+          portarias: portarias2024,
+        };
+      }
+
+      return {
+        calculado: calcAno,
+        portariasEfetivas,
+        portariasNativas,
+        rendimentosMapEfetivo: rendMapEfetivo,
+        despesasAno,
+        reprogramado_2024: reprogramado2024,
+      };
+    }
+
+    // Prepara transporte automático do 4º Trimestre de `ano` para o 1º Trimestre de `ano + 1`
+    const tri4 = calcAno.trimestres?.[4];
+    saldoRendTransportado = Number(tri4?.rendimentos?.saldo_final || 0);
+
+    const linhasFinais = [
+      ...(tri4?.ordinario?.linhas || []),
+      ...(tri4?.emendas?.linhas || []),
+    ];
+    const mapaOrig = new Map(portariasEfetivas.map((p) => [Number(p.id), p]));
+
+    portariasTransportadas = [];
+    for (const l of linhasFinais) {
+      const temSaldo =
+        Math.abs(toCents(l.saldo_custeio)) > 0 ||
+        Math.abs(toCents(l.saldo_capital)) > 0;
+      const usadaNoFuturo = despesasHistoricas.some(
+        (d) =>
+          Number(d.exercicio) > ano &&
+          Number(d.portaria_id) === Number(l.portaria_id)
+      );
+      if (temSaldo || usadaNoFuturo) {
+        const base = mapaOrig.get(Number(l.portaria_id)) || {};
+        portariasTransportadas.push({
+          ...base,
+          id: Number(l.portaria_id),
+          exercicio_origem: Number(base.exercicio_origem || base.exercicio || ano),
+          eh_reprogramado: true,
+          eh_transporte_anual: true,
+          ano_transporte_origem: ano,
+          trimestre_entrada: 1,
+          credito_custeio: Number(l.saldo_custeio || 0),
+          credito_capital: Number(l.saldo_capital || 0),
+        });
+      }
+    }
+  }
+}
+
 export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRaw) {
   await ensureFinanceiroTables(db);
   const exercicio = parseExercicio(exercicioRaw);
+  const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, exercicio);
 
   const [
     [escolaRows],
@@ -755,16 +897,16 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
          DATE_FORMAT(data_pagamento_credito, '%Y-%m-%d') AS data_pagamento_credito,
          destinacao_oficio, observacoes, criado_por, criado_em, atualizado_em
        FROM financeiro_pdaf_portarias
-       WHERE escola_id = ? AND exercicio = ?
-       ORDER BY eh_reprogramado DESC, data_portaria ASC, id ASC`,
-      [escolaId, exercicio]
+       WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
+       ORDER BY exercicio ASC, eh_reprogramado DESC, data_portaria ASC, id ASC`,
+      [escolaId, anoInicial, exercicio]
     ),
     db.query(
-      `SELECT mes, valor, observacoes, atualizado_por, atualizado_em
+      `SELECT exercicio, mes, valor, observacoes, atualizado_por, atualizado_em
          FROM financeiro_pdaf_rendimentos
-        WHERE escola_id = ? AND exercicio = ?
-        ORDER BY mes ASC`,
-      [escolaId, exercicio]
+        WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
+        ORDER BY exercicio ASC, mes ASC`,
+      [escolaId, anoInicial, exercicio]
     ),
     db.query(
       `SELECT
@@ -779,9 +921,9 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
          d.observacoes, d.criado_por, d.criado_em, d.atualizado_em
        FROM financeiro_pdaf_despesas d
        LEFT JOIN financeiro_pdaf_portarias p ON p.id = d.portaria_id
-       WHERE d.escola_id = ? AND d.exercicio = ?
-       ORDER BY d.data_pagamento ASC, d.id ASC`,
-      [escolaId, exercicio]
+       WHERE d.escola_id = ? AND d.exercicio BETWEEN ? AND ?
+       ORDER BY d.exercicio ASC, d.data_pagamento ASC, d.id ASC`,
+      [escolaId, anoInicial, exercicio]
     ),
     db.query(
       `SELECT
@@ -809,25 +951,31 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     escola_apelido: esc.apelido || esc.nome || "",
   };
 
-  const portarias = (portariasRows || []).map((p) => ({
+  const portariasHistoricas = (portariasRows || []).map((p) => ({
     ...p,
+    exercicio: Number(p.exercicio),
     eh_reprogramado: Number(p.eh_reprogramado) === 1,
     trimestre_entrada: Number(p.trimestre_entrada || 1),
     credito_custeio: Number(p.credito_custeio || 0),
     credito_capital: Number(p.credito_capital || 0),
   }));
 
-  const rendimentosMap = {};
-  for (let m = 0; m <= 12; m++) rendimentosMap[m] = 0;
+  const rendimentosPorAno = {};
   for (const r of rendRows || []) {
+    const anoR = Number(r.exercicio);
     const mesNum = Number(r.mes);
+    if (!rendimentosPorAno[anoR]) {
+      rendimentosPorAno[anoR] = {};
+      for (let m = 0; m <= 12; m++) rendimentosPorAno[anoR][m] = 0;
+    }
     if (mesNum >= 0 && mesNum <= 12) {
-      rendimentosMap[mesNum] = Number(r.valor || 0);
+      rendimentosPorAno[anoR][mesNum] = Number(r.valor || 0);
     }
   }
 
-  const despesas = (despesasRows || []).map((d) => ({
+  const despesasHistoricas = (despesasRows || []).map((d) => ({
     ...d,
+    exercicio: Number(d.exercicio),
     trimestre: parseTrimestre(d.trimestre, d.data_pagamento),
     portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
     fonte_codigo:
@@ -844,32 +992,46 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   }
 
   const anoAtual = new Date().getFullYear();
-  const anosSet = new Set([anoAtual + 1, anoAtual, anoAtual - 1, exercicio]);
-  for (const r of anosPort || []) if (r?.exercicio) anosSet.add(Number(r.exercicio));
-  for (const r of anosDesp || []) if (r?.exercicio) anosSet.add(Number(r.exercicio));
+  const anosSet = new Set([exercicio]);
+  for (let a = ANO_MARCO_ZERO_PDAF; a <= anoAtual + 1; a++) {
+    anosSet.add(a);
+  }
+  for (const r of anosPort || []) {
+    if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+      anosSet.add(Number(r.exercicio));
+    }
+  }
+  for (const r of anosDesp || []) {
+    if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+      anosSet.add(Number(r.exercicio));
+    }
+  }
   const exerciciosDisponiveis = Array.from(anosSet).sort((a, b) => b - a);
 
-  const calculado = calcularExercicioCompletoPdaf({
+  const resolvido = resolverCadeiaMultiAnualPdaf({
     exercicio,
     uex,
-    portarias,
-    rendimentosMap,
-    despesas,
-    prestacoesMap,
+    portariasHistoricas,
+    rendimentosPorAno,
+    despesasHistoricas,
+    prestacoesMapAlvo: prestacoesMap,
   });
 
   return {
     ok: true,
     escola_id: escolaId,
     exercicio,
+    ano_marco_zero: ANO_MARCO_ZERO_PDAF,
     exercicios_disponiveis: exerciciosDisponiveis,
     uex,
-    portarias,
-    rendimentos_mensais: rendimentosMap,
-    despesas,
-    trimestres: calculado.trimestres,
-    fichas_emendas: calculado.fichas_emendas,
-    resumo: calculado.resumo,
+    portarias: resolvido.portariasEfetivas,
+    portarias_nativas: resolvido.portariasNativas,
+    reprogramado_2024: resolvido.reprogramado_2024,
+    rendimentos_mensais: resolvido.rendimentosMapEfetivo,
+    despesas: resolvido.despesasAno,
+    trimestres: resolvido.calculado.trimestres,
+    fichas_emendas: resolvido.calculado.fichas_emendas,
+    resumo: resolvido.calculado.resumo,
   };
 }
 
@@ -1367,6 +1529,25 @@ router.post("/pdaf/portarias", async (req, res) => {
   if (custeioCents < 0 || capitalCents < 0 || custeioCents + capitalCents <= 0) {
     return res.status(400).json({ ok: false, message: "Informe um valor maior que zero em Crédito Custeio e/ou Capital." });
   }
+  if (ehReprogramado) {
+    if (exercicio !== ANO_MARCO_ZERO_PDAF) {
+      return res.status(400).json({
+        ok: false,
+        message: "O cadastro manual de Saldo Reprogramado de 2024 é exclusivo do Exercício 2025 (1º Trimestre). A partir de 2026 o transporte é automático.",
+      });
+    }
+    if (!dataPortaria || dataPortaria >= `${ANO_MARCO_ZERO_PDAF}-01-01`) {
+      return res.status(400).json({
+        ok: false,
+        message: "Para compor o Saldo Reprogramado de 2024, informe uma Portaria ou Emenda com data de publicação anterior a 01/01/2025.",
+      });
+    }
+  } else if (dataPortaria && dataPortaria < `${ANO_MARCO_ZERO_PDAF}-01-01` && exercicio === ANO_MARCO_ZERO_PDAF) {
+    return res.status(400).json({
+      ok: false,
+      message: "Portarias com data anterior a 2025 identificam o Saldo Reprogramado de 2024 — registre-as na aba '0. Saldo Reprogramado 2024' do 1º Trimestre de 2025.",
+    });
+  }
 
   const tituloPortaria =
     String(body.titulo_portaria || "").trim() ||
@@ -1461,6 +1642,26 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
     );
     if (!atual) {
       return res.status(404).json({ ok: false, message: "Portaria não encontrada." });
+    }
+
+    if (ehReprogramado) {
+      if (Number(atual.exercicio) !== ANO_MARCO_ZERO_PDAF) {
+        return res.status(400).json({
+          ok: false,
+          message: "O Saldo Reprogramado manual de 2024 pertence exclusivamente ao Marco Zero (Exercício 2025).",
+        });
+      }
+      if (!dataPortaria || dataPortaria >= `${ANO_MARCO_ZERO_PDAF}-01-01`) {
+        return res.status(400).json({
+          ok: false,
+          message: "Informe uma data de publicação anterior a 01/01/2025 para Portarias/Emendas do Saldo Reprogramado de 2024.",
+        });
+      }
+    } else if (dataPortaria && dataPortaria < `${ANO_MARCO_ZERO_PDAF}-01-01` && Number(atual.exercicio) === ANO_MARCO_ZERO_PDAF) {
+      return res.status(400).json({
+        ok: false,
+        message: "Portarias com data anterior a 2025 devem ser registradas em '0. Saldo Reprogramado 2024' (1º Trimestre/2025).",
+      });
     }
 
     const statusBloq = await verificarTrimestreBloqueado(db, escolaId, atual.exercicio, Math.min(atual.trimestre_entrada, trimestreEntrada));
@@ -1580,6 +1781,12 @@ router.put("/pdaf/rendimentos", async (req, res) => {
     for (const item of itens) {
       const mes = Number(item?.mes);
       if (!Number.isInteger(mes) || mes < 0 || mes > 12) continue;
+      if (mes === 0 && exercicio !== ANO_MARCO_ZERO_PDAF) {
+        return res.status(400).json({
+          ok: false,
+          message: "O lançamento manual de Saldo de Rendimento Reprogramado (2024) é exclusivo do Exercício 2025 (1º Trimestre). Nos anos seguintes o saldo anterior é transportado automaticamente.",
+        });
+      }
       const triAlvo = mes === 0 ? 1 : Math.ceil(mes / 3);
       const statusBloq = await verificarTrimestreBloqueado(db, escolaId, exercicio, triAlvo);
       if (statusBloq) {
@@ -1681,7 +1888,7 @@ router.post("/pdaf/despesas", async (req, res) => {
           });
         }
         const [[portRow]] = await db.query(
-          "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio = ? LIMIT 1",
+          "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
           [portariaId, escolaId, ano]
         );
         if (!portRow) {
@@ -1819,7 +2026,7 @@ router.put("/pdaf/despesas/:id", async (req, res) => {
         return res.status(400).json({ ok: false, message: "Selecione a Portaria vinculada à despesa." });
       }
       const [[portRow]] = await db.query(
-        "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio = ? LIMIT 1",
+        "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
         [portariaId, escolaId, ano]
       );
       if (!portRow) {
