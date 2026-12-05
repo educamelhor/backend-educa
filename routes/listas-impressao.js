@@ -80,12 +80,14 @@ async function obterBimestreAtualEscola(escola_id, anoLetivo = anoLetivoPadrao()
   return fallback;
 }
 
+const round2Pdf = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+
 function calcularPontosFaltantesPdf(media, soma) {
   if (media === null || media === undefined || Number.isNaN(Number(media))) return null;
-  if (Number(media) >= 5.0) return 0;
-  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : Number(media) * 4;
-  const faltam = Math.max(0, 20.0 - somaAtual);
-  return Number(faltam.toFixed(1));
+  const mediaR = round2Pdf(media);
+  if (mediaR >= 5.0) return 0;
+  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : mediaR * 4;
+  return round2Pdf(Math.max(0.01, 20.0 - somaAtual));
 }
 
 function drawCheckmarkPdf(doc, x, y, size = 7.5, color = "#15803d") {
@@ -1146,7 +1148,7 @@ router.get("/notas-faltantes/:turmaId", async (req, res) => {
           } else {
             doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#fee2e2", "#e2e8f0");
             doc.font("Helvetica-Bold").fontSize(7.1).fillColor("#b91c1c")
-              .text(pontos.toFixed(1), cellX, currentY + textOffsetY, {
+              .text(pontos.toFixed(2).replace(".", ","), cellX, currentY + textOffsetY, {
                 width: discColW,
                 align: "center",
                 lineBreak: false,
@@ -2301,7 +2303,7 @@ router.get("/medias/:turmaId", async (req, res) => {
 
     const respostas = alunos.map(a => {
       const stats = mapMedias[a.id];
-      const media = stats.qtd > 0 ? (stats.soma / stats.qtd) : 0;
+      const media = stats.qtd > 0 ? round2Pdf(stats.soma / stats.qtd) : 0;
       return {
         ...a,
         media,
@@ -2442,11 +2444,11 @@ router.get("/medias/:turmaId", async (req, res) => {
     const statH = 22;
     const statW = PW / 5;
     const stats = [
-      { label: "Média da Turma", value: mediaTurma.toFixed(1), cor: COR_AZUL, bg: "#f0f4ff", border: "#c7d2fe" },
+      { label: "Média da Turma", value: round2Pdf(mediaTurma).toFixed(2).replace(".", ","), cor: COR_AZUL, bg: "#f0f4ff", border: "#c7d2fe" },
       { label: "Aprovados", value: `${aprov} (${Math.round((aprov / totalComNota) * 100)}%)`, cor: COR_VERDE, bg: COR_VERDE_BG, border: "#86efac" },
       { label: "Reprovados", value: `${reprov} (${Math.round((reprov / totalComNota) * 100)}%)`, cor: COR_VERMELHO, bg: COR_VERMELHO_BG, border: "#fca5a5" },
-      { label: "Maior Média", value: maiorNota.toFixed(1), cor: COR_VERDE, bg: COR_VERDE_BG, border: "#86efac" },
-      { label: "Menor Média", value: menorNota.toFixed(1), cor: COR_VERMELHO, bg: COR_VERMELHO_BG, border: "#fca5a5" },
+      { label: "Maior Média", value: round2Pdf(maiorNota).toFixed(2).replace(".", ","), cor: COR_VERDE, bg: COR_VERDE_BG, border: "#86efac" },
+      { label: "Menor Média", value: round2Pdf(menorNota).toFixed(2).replace(".", ","), cor: COR_VERMELHO, bg: COR_VERMELHO_BG, border: "#fca5a5" },
     ];
     stats.forEach((s, i) => {
       const sx = L + statW * i + (i > 0 ? 3 : 0);
@@ -2524,7 +2526,7 @@ router.get("/medias/:turmaId", async (req, res) => {
       const bNotaCor = r.hasNotas ? (aprovado ? COR_VERDE : COR_VERMELHO) : "#64748b";
       doc.roundedRect(bNotaX, rowY + 3, bNotaW, bNotaH, 3).fill(bNotaBg);
       doc.font("Helvetica-Bold").fontSize(9).fillColor(bNotaCor)
-        .text(r.hasNotas ? nota.toFixed(1) : "—", bNotaX, rowY + 5, { width: bNotaW, align: "center", lineBreak: false });
+        .text(r.hasNotas ? round2Pdf(nota).toFixed(2).replace(".", ",") : "—", bNotaX, rowY + 5, { width: bNotaW, align: "center", lineBreak: false });
 
       doc.y = rowY + TR;
     });

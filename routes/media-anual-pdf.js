@@ -29,20 +29,22 @@ function drawCheckmark(doc, x, y, size = 8, color = "#15803d") {
   doc.restore();
 }
 
+const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+
 function calcularPontosFaltantes(media, soma) {
   if (media === null || media === undefined || isNaN(media)) return null;
-  if (media >= 5.0) return 0;
-  const somaAtual = soma !== undefined && soma !== null ? soma : (media * 4);
-  const faltam = Math.max(0, 20.0 - somaAtual);
-  return Number(faltam.toFixed(1));
+  const mediaR = round2(media);
+  if (mediaR >= 5.0) return 0;
+  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : (mediaR * 4);
+  return round2(Math.max(0.01, 20.0 - somaAtual));
 }
 
 function getMediaColors(media) {
   if (media === null || media === undefined || isNaN(media)) {
     return { bg: "#f8fafc", text: "#94a3b8", label: "—" };
   }
-  const val = Number(media);
-  const formatted = val.toFixed(1).replace(".", ",");
+  const val = round2(media);
+  const formatted = val.toFixed(2).replace(".", ",");
   if (val >= 7.0) {
     return { bg: "#dcfce7", text: "#15803d", label: formatted }; // Verde
   }
@@ -348,7 +350,7 @@ export async function gerarMediaAnualPdf(req, res) {
             } else {
               doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#fee2e2", "#cbd5e1");
               doc.font("Helvetica-Bold").fontSize(7).fillColor("#b91c1c")
-                .text(pontos.toFixed(1).replace(".", ","), cellX, currentY + 3.2, { width: discColW, align: "center", lineBreak: false });
+                .text(pontos.toFixed(2).replace(".", ","), cellX, currentY + 3.2, { width: discColW, align: "center", lineBreak: false });
             }
           } else {
             const cellInfo = getMediaColors(media);
@@ -393,7 +395,7 @@ export async function gerarMediaAnualPdf(req, res) {
           let countAbaixo = 0;
           for (const a of alunos) {
             const val = mediasMap[`${a.id}_${d.id}`];
-            if (val !== undefined && val !== null && Number(val) < 5.0) {
+            if (val !== undefined && val !== null && round2(val) < 5.0) {
               countAbaixo++;
             }
           }

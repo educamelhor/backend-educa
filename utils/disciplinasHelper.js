@@ -699,6 +699,7 @@ export async function sincronizarDiarioParaBoletim(pool, escola_id, opts = {}) {
 }
 
 const round1 = (v) => Math.round((Number(v) + Number.EPSILON) * 10) / 10;
+const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
 
 /**
  * Verifica se duas disciplinas representam o mesmo componente curricular.
@@ -985,8 +986,8 @@ export function consolidarRegistrosNotasTurma({
   const somasMap = {};
   const mediasMap = {};
   for (const [pairKey, somaBruta] of acumuladorAnual.entries()) {
-    somasMap[pairKey] = round1(somaBruta);
-    mediasMap[pairKey] = round1(somaBruta / 4.0);
+    somasMap[pairKey] = round2(somaBruta);
+    mediasMap[pairKey] = round2(somaBruta / 4.0);
   }
 
   const ancorasFinais = ancoras

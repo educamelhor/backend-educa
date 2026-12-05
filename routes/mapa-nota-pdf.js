@@ -19,12 +19,14 @@ const AZUL_TABELA = "#1e3a8a";
 const DOURADO = "#b8860b";
 const CINZA_LABEL = "#555555";
 
+const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+
 function getNotaColors(nota, isFlagged) {
   if (nota === null || nota === undefined || isNaN(nota)) {
     return { bg: "#f8fafc", text: "#94a3b8", label: "—" };
   }
-  const val = Number(nota);
-  const formatted = val.toFixed(1).replace(".", ",");
+  const val = round2(nota);
+  const formatted = val.toFixed(2).replace(".", ",");
   if (isFlagged) {
     return { bg: "#fef3c7", text: "#92400e", label: formatted }; // Amarelo
   }

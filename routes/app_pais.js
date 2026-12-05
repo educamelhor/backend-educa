@@ -1574,7 +1574,8 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
         a.turma_id  AS turma_id,
         t.nome      AS turma_nome,
         t.serie     AS turma_serie,
-        t.turno     AS turma_turno
+        t.turno     AS turma_turno,
+        t.regime    AS turma_regime
       FROM responsaveis_alunos ra
       INNER JOIN alunos a ON a.id = ra.aluno_id
       LEFT JOIN turmas t ON t.id = a.turma_id
@@ -1752,11 +1753,33 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
     const xTF = xB4 + W_BIM + GAP;
     const xRes = xTF + W_FALTAS + GAP;
 
-    function classificarResultado(media) {
-      if (media == null || !Number.isFinite(media)) return "—";
-      if (media >= 7.0) return "Aprovado";
-      if (media >= 5.0) return "Recuperação";
-      return "Reprovado";
+    const round2App = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    const isTurmaSemestral = String(vinculo.turma_regime || "").toLowerCase() === "semestral";
+
+    function classificarResultadoDisciplina(data) {
+      if (!data) return "—";
+      const n1 = data[1]?.nota != null ? Number(data[1].nota) : null;
+      const n2 = data[2]?.nota != null ? Number(data[2].nota) : null;
+      const n3 = data[3]?.nota != null ? Number(data[3].nota) : null;
+      const n4 = data[4]?.nota != null ? Number(data[4].nota) : null;
+
+      if (isTurmaSemestral) {
+        if (n3 !== null || n4 !== null) {
+          if (n3 === null || n4 === null || !Number.isFinite(n3) || !Number.isFinite(n4)) return "Cursando...";
+          const mSem2 = round2App((n3 + n4) / 2);
+          return mSem2 >= 5.0 ? "Aprovado" : "Recuperação";
+        }
+        if (n1 !== null && n2 !== null && Number.isFinite(n1) && Number.isFinite(n2)) {
+          const mSem1 = round2App((n1 + n2) / 2);
+          return mSem1 >= 5.0 ? "Aprovado" : "Recuperação";
+        }
+        return "Cursando...";
+      }
+
+      if (n1 === null || n2 === null || n3 === null || n4 === null) return "Cursando...";
+      if (![n1, n2, n3, n4].every(Number.isFinite)) return "Cursando...";
+      const mediaFinal = round2App((n1 + n2 + n3 + n4) / 4);
+      return mediaFinal >= 5.0 ? "Aprovado" : "Recuperação";
     }
 
     function printTabelaHeader() {
@@ -1790,6 +1813,8 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
     } else {
       printTabelaHeader();
 
+      const resultadosDisciplinas = [];
+
       for (const disc of disciplinasOrdenadas) {
         // Quebra de página: se estiver no final, adiciona página e reimprime header
         if (doc.y > 760) {
@@ -1803,7 +1828,7 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
         const formatNota = (cell) => {
           if (!cell || cell.nota == null) return "—";
           const n = Number(cell.nota);
-          return Number.isFinite(n) ? n.toFixed(1) : "—";
+          return Number.isFinite(n) ? round2App(n).toFixed(2).replace(".", ",") : "—";
         };
 
         // Total faltas (somando as faltas dos bimestres existentes)
@@ -1813,15 +1838,8 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
           (data[3]?.faltas != null ? Number(data[3].faltas) : 0) +
           (data[4]?.faltas != null ? Number(data[4].faltas) : 0);
 
-        // Média anual da disciplina (apenas bimestres com nota)
-        const notas = [data[1], data[2], data[3], data[4]]
-          .map((c) => (c?.nota == null ? null : Number(c.nota)))
-          .filter((v) => Number.isFinite(v));
-
-        const mediaDisc =
-          notas.length > 0 ? notas.reduce((acc, v) => acc + v, 0) / notas.length : null;
-
-        const resultado = classificarResultado(mediaDisc);
+        const resultado = classificarResultadoDisciplina(data);
+        resultadosDisciplinas.push(resultado);
 
         const y = doc.y;
 
@@ -1869,17 +1887,27 @@ router.get("/boletim-pdf", authAppPais, async (req, res) => {
       // 3) Média geral do ano
       const mediaAno =
         notasAno.length > 0
-          ? notasAno.reduce((acc, v) => acc + v, 0) / notasAno.length
+          ? round2App(notasAno.reduce((acc, v) => acc + v, 0) / notasAno.length)
           : null;
 
-      const resultadoFinalAno = classificarResultado(mediaAno);
+      const resultadosPorDisc = disciplinasOrdenadas.map((d) =>
+        classificarResultadoDisciplina(porDisciplina.get(d))
+      );
+      const resultadoFinalAno =
+        resultadosPorDisc.length === 0
+          ? "—"
+          : resultadosPorDisc.some((r) => r === "Cursando...")
+          ? "Cursando..."
+          : resultadosPorDisc.every((r) => r === "Aprovado")
+          ? "Aprovado"
+          : "Recuperação";
 
       // ------------------------------------------------------------
       // FORÇA DE LAYOUT: sempre começar no X padrão e com largura total
       // ------------------------------------------------------------
       const BOX_X = 40;
       const BOX_W = 555 - 40; // mesma largura útil do conteúdo (A4 com margin 40)
-      const mediaTexto = mediaAno == null ? "—" : mediaAno.toFixed(1);
+      const mediaTexto = mediaAno == null ? "—" : mediaAno.toFixed(2).replace(".", ",");
 
       // Espaço antes do resumo
       doc.moveDown(0.8);
