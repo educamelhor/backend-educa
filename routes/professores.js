@@ -29,7 +29,10 @@ import {
   calcularCargaEfetivaModulacao,
   isTurmaSemestral,
 } from "../utils/professorVinculosSubstituicaoHelper.js";
-import { verificarBloqueioPorTurmaDisciplinaBimestre } from "../utils/diarioBloqueioHelper.js";
+import {
+  verificarBloqueioPorTurmaDisciplinaBimestre,
+  isPerfilDiretorOuVice,
+} from "../utils/diarioBloqueioHelper.js";
 import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
 import { decrypt } from "../modules/agente/agente.crypt.js";
 import { EducaDFBrowser } from "../modules/agente/educadf/educadf.browser.js";
@@ -3892,9 +3895,10 @@ router.post("/boletim/salvar", autenticarToken, verificarEscola, async (req, res
       }
     }
 
-    // Zero-Trust: se não for Diretor/Vice-Diretor e o diário desta turma/disciplina/bimestre estiver bloqueado,
-    // impede que o professor altere notas por fora do Diário (via Boletim Manual).
-    if (!isDirecao && !isAgr) {
+    // Zero-Trust: quando o diário desta turma/disciplina/bimestre está fechado/bloqueado,
+    // nenhuma edição avulsa de nota pelo Boletim Manual é permitida; o único canal autorizado
+    // pós-fechamento é a Direção (Diretor/Vice-Diretor) via Conselho de Classe -> Mapa de Nota.
+    if (!isAgr) {
       const tentaSalvarNota = lancamentos.some(
         (l) => l && Object.prototype.hasOwnProperty.call(l, "nota") && l.nota !== undefined
       );
@@ -3909,7 +3913,9 @@ router.post("/boletim/salvar", autenticarToken, verificarEscola, async (req, res
         if (bloq.bloqueado) {
           return res.status(403).json({
             ok: false,
-            message: bloq.bloqueado_pela_direcao
+            message: isPerfilDiretorOuVice(req)
+              ? "Diário bloqueado. Para manter Diário e Boletim sincronizados, realize o ajuste de nota em Conselho de Classe → Mapa de Nota."
+              : bloq.bloqueado_pela_direcao
               ? "Edição de notas bloqueada pela Direção para esta turma/disciplina."
               : "O diário desta turma/disciplina já está fechado e não permite alterar notas.",
           });

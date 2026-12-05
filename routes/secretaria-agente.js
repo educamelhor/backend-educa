@@ -7,6 +7,7 @@ import { Router } from "express";
 import multer from "multer";
 import pool from "../db.js";
 import { resolverDisciplina, reconciliarNotasComModulacao, sincronizarDiarioParaBoletim } from "../utils/disciplinasHelper.js";
+import { verificarBloqueioPorTurmaDisciplinaBimestre } from "../utils/diarioBloqueioHelper.js";
 import { extrairPaginasPdf, segmentarAlunos, extrairTabelaAluno } from "../utils/boletimEducadfParser.js";
 
 const router = Router();
@@ -148,6 +149,8 @@ router.post("/importar-boletim", verificarEscola, upload.array("files"), async (
 
   // Cache de disciplinas por turma para priorizar correspondência com a modulação da turma
   const turmaDisciplinasMap = new Map();
+  // Cache de bloqueio de diário por (turma_id, discId) no bimestre/ano da importação
+  const diarioBloqueadoCache = new Map();
 
   try {
     // A coluna `nota` aceita NULL? (define como tratar "faltas sem nota")
@@ -327,6 +330,35 @@ router.post("/importar-boletim", verificarEscola, upload.array("files"), async (
 
           // Célula do bimestre selecionado — vazia continua vazia
           const cel = linha.bim[bimNum];
+
+          // Proteção Zero-Trust: diários fechados/bloqueados não têm suas notas sobrescritas pela importação PDF da Secretaria
+          if (dbA.turma_id) {
+            const cacheKeyBloq = `${dbA.turma_id}_${discId}`;
+            if (!diarioBloqueadoCache.has(cacheKeyBloq)) {
+              const infoBloq = await verificarBloqueioPorTurmaDisciplinaBimestre(conn, {
+                escolaId: escola_id,
+                turmaId: dbA.turma_id,
+                disciplinaId: discId,
+                ano: anoNum,
+                bimestre: bimNum,
+              });
+              diarioBloqueadoCache.set(cacheKeyBloq, Boolean(infoBloq?.bloqueado));
+            }
+            if (diarioBloqueadoCache.get(cacheKeyBloq)) {
+              if (faltasActive && cel.faltas !== null) {
+                await conn.query(
+                  `UPDATE notas SET faltas = ?
+                    WHERE escola_id = ? AND aluno_id = ? AND ano = ? AND bimestre = ? AND disciplina_id = ?`,
+                  [cel.faltas, escola_id, dbA.id, anoNum, bimNum, discId]
+                );
+              }
+              logs.push(
+                `  🔒 ${rotulo} | ${bimNum}º Bim: diário bloqueado — nota preservada (ajustável somente pela Direção no Conselho de Classe).`
+              );
+              continue;
+            }
+          }
+
           const r = await gravarCelula(conn, {
             escola_id,
             alunoId: dbA.id,

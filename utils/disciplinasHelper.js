@@ -557,12 +557,23 @@ export async function sincronizarDiarioParaBoletim(pool, escola_id, opts = {}) {
         `SELECT * FROM itens_avaliacao WHERE plano_id IN (?) ORDER BY plano_id ASC, id ASC`,
         [planoIds]
       ),
-      pool.query(
-        `SELECT id, aluno_id, disciplina_id, bimestre, nota, faltas, data_lancamento
-         FROM notas
-         WHERE escola_id = ? AND ano = ? AND aluno_id IN (?) ${notasWhereBim}`,
-        notasParams
-      ),
+      pool
+        .query(
+          `SELECT id, aluno_id, disciplina_id, bimestre, nota, faltas, data_lancamento,
+                  COALESCE(editado_conselho, 0) AS editado_conselho
+           FROM notas
+           WHERE escola_id = ? AND ano = ? AND aluno_id IN (?) ${notasWhereBim}`,
+          notasParams
+        )
+        .catch(() =>
+          pool.query(
+            `SELECT id, aluno_id, disciplina_id, bimestre, nota, faltas, data_lancamento,
+                    0 AS editado_conselho
+             FROM notas
+             WHERE escola_id = ? AND ano = ? AND aluno_id IN (?) ${notasWhereBim}`,
+            notasParams
+          )
+        ),
     ]);
 
     const itensPorPlano = new Map();
@@ -655,6 +666,9 @@ export async function sincronizarDiarioParaBoletim(pool, escola_id, opts = {}) {
           inseridas++;
         }
       } else {
+        if (Number(nb.editado_conselho) === 1) {
+          continue;
+        }
         const vb = Math.round(Number(nb.nota) * 100) / 100;
         if (Math.abs(total - vb) > 0.05 && g.max_upd && nb.data_lancamento) {
           const dtDiario = new Date(g.max_upd).getTime();

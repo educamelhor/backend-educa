@@ -1,7 +1,8 @@
 // utils/diarioBloqueioHelper.js
 // ============================================================================
 // Governança Institucional Zero-Trust de Bloqueio de Diários (Direção)
-// - Restringe ações de bloqueio/desbloqueio estritamente a `diretor` e `vice_diretor`
+// - Restringe ações de bloqueio/desbloqueio e ajustes pós-fechamento no Conselho
+//   de Classe estritamente a `diretor` e `vice_diretor`
 // - Suporta bloqueio coletivo por Turma + Bimestre + Ano (`diario_bloqueio_turma`),
 //   cobrindo inclusive planos criados após o acionamento da trava
 // - Suporta bloqueio/desbloqueio individual por Professor/Disciplina (`diario_fechamento`
@@ -11,6 +12,7 @@
 // ============================================================================
 
 import pool from "../db.js";
+import { saoDisciplinasEquivalentes } from "./disciplinasHelper.js";
 
 const PERFIS_DIRECAO_DIARIO = new Set([
   "diretor",
@@ -39,8 +41,8 @@ export function exigirDiretorOuViceDiario(req, res, next) {
   }
   return res.status(403).json({
     ok: false,
-    error: "Apenas Diretor e Vice-Diretor podem bloquear ou desbloquear a edição de diários.",
-    message: "Apenas Diretor e Vice-Diretor podem bloquear ou desbloquear a edição de diários.",
+    error: "Apenas Diretor e Vice-Diretor possuem permissão para esta operação.",
+    message: "Apenas Diretor e Vice-Diretor possuem permissão para esta operação.",
   });
 }
 
@@ -137,6 +139,54 @@ export function ensureDiarioBloqueioSchema() {
             liberado_por INT DEFAULT NULL,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE KEY uk_excecao_plano_turma (escola_id, plano_id, turma_id)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
+
+        // 4. Coluna `editado_conselho` na tabela `notas` para blindar ajustes deliberados em Conselho de Classe
+        try {
+          const [colsNotas] = await pool.query(`
+            SELECT COLUMN_NAME
+              FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE()
+               AND TABLE_NAME = 'notas'
+               AND COLUMN_NAME = 'editado_conselho'
+          `);
+          if (colsNotas.length === 0) {
+            await pool
+              .query(
+                `ALTER TABLE notas
+                   ADD COLUMN editado_conselho TINYINT(1) NOT NULL DEFAULT 0
+                   COMMENT '1 = Ajustado pela Direção em Conselho de Classe'`
+              )
+              .catch(() => {});
+          }
+        } catch {
+          // não crítico
+        }
+
+        // 5. Tabela imutável de auditoria de edições de notas realizadas em Conselho de Classe pela Direção
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS conselho_notas_audit_log (
+            id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            escola_id INT NOT NULL,
+            ano_letivo INT NOT NULL,
+            bimestre TINYINT NOT NULL,
+            turma_id INT NOT NULL,
+            aluno_id INT NOT NULL,
+            disciplina_id INT NOT NULL,
+            plano_id INT DEFAULT NULL,
+            modo VARCHAR(32) NOT NULL COMMENT 'DIARIO_SINCRONIZADO | DIRETO_BOLETIM',
+            nota_anterior DECIMAL(5,2) DEFAULT NULL,
+            nota_nova DECIMAL(5,2) DEFAULT NULL,
+            detalhe_json JSON DEFAULT NULL,
+            observacao VARCHAR(255) DEFAULT NULL,
+            usuario_id INT DEFAULT NULL,
+            usuario_nome VARCHAR(150) DEFAULT NULL,
+            usuario_perfil VARCHAR(40) DEFAULT NULL,
+            ip_origem VARCHAR(64) DEFAULT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX idx_conselho_audit_celula (escola_id, turma_id, aluno_id, disciplina_id, ano_letivo, bimestre),
+            INDEX idx_conselho_audit_data (escola_id, created_at)
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         `);
       } catch (err) {
@@ -246,12 +296,12 @@ export async function verificarEstadoBloqueioDiario(
 }
 
 /**
- * Verifica se há bloqueio de edição para `(escolaId, turmaId, disciplinaId, ano, bimestre)`
- * usado em rotas onde não há `plano_id` direto no payload (ex.: `POST /api/professores/boletim/salvar`).
+ * Localiza o plano de avaliação (suportando aliases SEEDF via `saoDisciplinasEquivalentes`)
+ * e retorna o estado Zero-Trust de bloqueio para `(escolaId, turmaId, disciplinaId, ano, bimestre)`.
  */
-export async function verificarBloqueioPorTurmaDisciplinaBimestre(
+export async function resolverPlanoEBloqueioDisciplinaTurma(
   dbConnOrPool,
-  { escolaId, turmaId, disciplinaId, ano, bimestre }
+  { escolaId, turmaId, disciplinaId, discObj = null, ano, bimestre }
 ) {
   await ensureDiarioBloqueioSchema();
   const dbRef = dbConnOrPool || pool;
@@ -262,7 +312,7 @@ export async function verificarBloqueioPorTurmaDisciplinaBimestre(
   const bimNum = extrairBimestreNumero(bimestre);
 
   if (!escId || !trId || !bimNum) {
-    return { bloqueado: false, bloqueado_pela_direcao: false };
+    return { bloqueado: false, bloqueado_pela_direcao: false, turma_bloqueada: false, plano: null };
   }
 
   const [[turmaRow]] = await dbRef.query(
@@ -270,28 +320,28 @@ export async function verificarBloqueioPorTurmaDisciplinaBimestre(
     [trId, escId]
   );
   if (!turmaRow) {
-    return { bloqueado: false, bloqueado_pela_direcao: false };
+    return { bloqueado: false, bloqueado_pela_direcao: false, turma_bloqueada: false, plano: null };
   }
 
-  let discNome = null;
-  if (discId) {
+  let discAlvo = discObj;
+  if (!discAlvo && discId) {
     const [[dRow]] = await dbRef.query(
-      `SELECT nome FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1`,
+      `SELECT id, nome, nome_oficial, abreviatura, escola_id
+         FROM disciplinas
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
       [discId, escId]
     );
-    discNome = dRow?.nome || null;
+    discAlvo = dRow || null;
   }
 
-  // Tenta localizar plano correspondente (se existir) para checar fechamento/exceção individual
-  if (discNome) {
-    const [planos] = await dbRef.query(
-      `SELECT id, ano, bimestre
+  if (discAlvo) {
+    const [planosCandidatos] = await dbRef.query(
+      `SELECT id, ano, bimestre, disciplina, turmas, turno, status, usuario_id
          FROM planos_avaliacao
         WHERE escola_id = ?
           AND ano = ?
           AND (bimestre = ? OR bimestre LIKE ?)
-          AND CONVERT(disciplina USING utf8mb4) COLLATE utf8mb4_unicode_ci
-              = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
           AND (
             CONVERT(turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci
               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
@@ -300,22 +350,40 @@ export async function verificarBloqueioPorTurmaDisciplinaBimestre(
               REPLACE(CONVERT(turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci, ', ', ',')
             ) > 0
           )
-        ORDER BY id DESC
-        LIMIT 1`,
-      [escId, anoNum, String(bimNum), `${bimNum}%`, discNome, turmaRow.nome, turmaRow.nome]
+          AND (
+            turno IS NULL
+            OR CONVERT(turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
+               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+          )
+        ORDER BY
+          CASE WHEN status = 'APROVADO' THEN 0 WHEN status = 'ENVIADO' THEN 1 ELSE 2 END,
+          id DESC`,
+      [escId, anoNum, String(bimNum), `${bimNum}%`, turmaRow.nome, turmaRow.nome, turmaRow.turno]
     );
 
-    if (planos.length > 0) {
+    const nomeAlvoNorm = String(discAlvo.nome || "").trim().toLowerCase();
+    let planoMatch = planosCandidatos.find(
+      (p) => String(p.disciplina || "").trim().toLowerCase() === nomeAlvoNorm
+    );
+    if (!planoMatch) {
+      planoMatch = planosCandidatos.find((p) =>
+        saoDisciplinasEquivalentes({ nome: p.disciplina, escola_id: escId }, discAlvo)
+      );
+    }
+
+    if (planoMatch) {
       const est = await verificarEstadoBloqueioDiario(dbRef, {
         escolaId: escId,
-        planoId: planos[0].id,
+        planoId: planoMatch.id,
         turmaId: trId,
-        anoPlano: planos[0].ano,
-        bimestrePlano: planos[0].bimestre,
+        anoPlano: planoMatch.ano,
+        bimestrePlano: planoMatch.bimestre,
       });
       return {
         bloqueado: est.fechado,
         bloqueado_pela_direcao: est.bloqueado_pela_direcao,
+        turma_bloqueada: est.turma_bloqueada,
+        plano: planoMatch,
       };
     }
   }
@@ -332,5 +400,159 @@ export async function verificarBloqueioPorTurmaDisciplinaBimestre(
   return {
     bloqueado: bloqTurma,
     bloqueado_pela_direcao: bloqTurma,
+    turma_bloqueada: bloqTurma,
+    plano: null,
+  };
+}
+
+/**
+ * Mapeia em lote (1 consulta SQL) o status de bloqueio de todas as disciplinas de uma turma/bimestre,
+ * alimentar o Mapa de Nota sem N+1 queries.
+ */
+export async function mapearBloqueiosDisciplinasTurma(
+  dbConnOrPool,
+  { escolaId, turmaId, ano, bimestre, disciplinas = [] }
+) {
+  await ensureDiarioBloqueioSchema();
+  const dbRef = dbConnOrPool || pool;
+  const escId = Number(escolaId);
+  const trId = Number(turmaId);
+  const anoNum = Number(ano) || new Date().getFullYear();
+  const bimNum = extrairBimestreNumero(bimestre);
+  const resultado = {};
+
+  if (!escId || !trId || !bimNum || !Array.isArray(disciplinas) || disciplinas.length === 0) {
+    return resultado;
+  }
+
+  const [[turmaRow]] = await dbRef.query(
+    `SELECT id, nome, turno FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`,
+    [trId, escId]
+  );
+  if (!turmaRow) return resultado;
+
+  const [[[btRow]], [planosRows]] = await Promise.all([
+    dbRef.query(
+      `SELECT bloqueado
+         FROM diario_bloqueio_turma
+        WHERE escola_id = ? AND ano_letivo = ? AND bimestre = ? AND turma_id = ?
+        LIMIT 1`,
+      [escId, anoNum, bimNum, trId]
+    ),
+    dbRef.query(
+      `SELECT
+         pa.id AS plano_id,
+         pa.disciplina,
+         pa.status,
+         df.id AS df_id,
+         COALESCE(df.bloqueado_pela_direcao, 0) AS df_bloq_dir,
+         dbe.id AS dbe_id
+       FROM planos_avaliacao pa
+       LEFT JOIN (
+         SELECT escola_id, plano_id, turma_id,
+                MAX(id) AS id,
+                MAX(COALESCE(bloqueado_pela_direcao, 0)) AS bloqueado_pela_direcao
+           FROM diario_fechamento
+          GROUP BY escola_id, plano_id, turma_id
+       ) df
+         ON df.escola_id = pa.escola_id
+        AND df.plano_id = pa.id
+        AND df.turma_id = ?
+       LEFT JOIN diario_bloqueio_excecao dbe
+         ON dbe.escola_id = pa.escola_id
+        AND dbe.plano_id = pa.id
+        AND dbe.turma_id = ?
+       WHERE pa.escola_id = ?
+         AND pa.ano = ?
+         AND (pa.bimestre = ? OR pa.bimestre LIKE ?)
+         AND (
+           CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci
+             = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+           OR FIND_IN_SET(
+             CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci,
+             REPLACE(CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci, ', ', ',')
+           ) > 0
+         )
+         AND (
+           pa.turno IS NULL
+           OR CONVERT(pa.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
+              = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         )
+       ORDER BY
+         CASE WHEN pa.status = 'APROVADO' THEN 0 WHEN pa.status = 'ENVIADO' THEN 1 ELSE 2 END,
+         pa.id DESC`,
+      [
+        trId,
+        trId,
+        escId,
+        anoNum,
+        String(bimNum),
+        `${bimNum}%`,
+        turmaRow.nome,
+        turmaRow.nome,
+        turmaRow.turno,
+      ]
+    ),
+  ]);
+
+  const turmaBloqueada = Number(btRow?.bloqueado || 0) === 1;
+
+  for (const disc of disciplinas) {
+    const discId = Number(disc.id);
+    if (!discId) continue;
+
+    const nomeAlvoNorm = String(disc.nome || "").trim().toLowerCase();
+    let planoMatch = planosRows.find(
+      (p) => String(p.disciplina || "").trim().toLowerCase() === nomeAlvoNorm
+    );
+    if (!planoMatch) {
+      planoMatch = planosRows.find((p) =>
+        saoDisciplinasEquivalentes({ nome: p.disciplina, escola_id: escId }, disc)
+      );
+    }
+
+    if (planoMatch) {
+      const temDf = Boolean(planoMatch.df_id);
+      const temExcecao = Boolean(planoMatch.dbe_id);
+      const bloqueado = temDf || (turmaBloqueada && !temExcecao);
+      const bloqueadoPelaDirecao =
+        Number(planoMatch.df_bloq_dir) === 1 || (turmaBloqueada && !temExcecao);
+
+      resultado[discId] = {
+        bloqueado,
+        bloqueado_pela_direcao: bloqueadoPelaDirecao,
+        plano_id: Number(planoMatch.plano_id),
+      };
+    } else {
+      resultado[discId] = {
+        bloqueado: turmaBloqueada,
+        bloqueado_pela_direcao: turmaBloqueada,
+        plano_id: null,
+      };
+    }
+  }
+
+  return resultado;
+}
+
+/**
+ * Verifica se há bloqueio de edição para `(escolaId, turmaId, disciplinaId, ano, bimestre)`
+ * usado em rotas onde não há `plano_id` direto no payload (ex.: `POST /api/professores/boletim/salvar`).
+ */
+export async function verificarBloqueioPorTurmaDisciplinaBimestre(
+  dbConnOrPool,
+  { escolaId, turmaId, disciplinaId, ano, bimestre }
+) {
+  const res = await resolverPlanoEBloqueioDisciplinaTurma(dbConnOrPool, {
+    escolaId,
+    turmaId,
+    disciplinaId,
+    ano,
+    bimestre,
+  });
+  return {
+    bloqueado: res.bloqueado,
+    bloqueado_pela_direcao: res.bloqueado_pela_direcao,
+    plano_id: res.plano?.id || null,
   };
 }

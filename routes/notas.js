@@ -16,7 +16,16 @@ import {
   sincronizarDiarioParaBoletim,
   consolidarNotasDaTurma,
   saoDisciplinasEquivalentes,
+  resolverIdsEquivalentes,
+  calcularTotalDiarioAluno,
 } from "../utils/disciplinasHelper.js";
+import {
+  isPerfilDiretorOuVice,
+  exigirDiretorOuViceDiario,
+  ensureDiarioBloqueioSchema,
+  mapearBloqueiosDisciplinasTurma,
+  resolverPlanoEBloqueioDisciplinaTurma,
+} from "../utils/diarioBloqueioHelper.js";
 import { gerarMapaNotaPdf } from "./mapa-nota-pdf.js";
 import { gerarMediaAnualPdf } from "./media-anual-pdf.js";
 
@@ -601,7 +610,24 @@ router.get("/turmas/:turmaId/mapa-nota", verificarEscola, async (req, res) => {
       incluirModulacaoSemNota: false,
     });
 
-    return res.json({ ok: true, alunos, disciplinas, notas: notasMap, flags });
+    const podeEditarConselho = isPerfilDiretorOuVice(req);
+    const bloqueiosDisciplinas = await mapearBloqueiosDisciplinasTurma(db, {
+      escolaId: escola_id,
+      turmaId: Number(turmaId),
+      ano,
+      bimestre,
+      disciplinas,
+    });
+
+    return res.json({
+      ok: true,
+      alunos,
+      disciplinas,
+      notas: notasMap,
+      flags,
+      pode_editar_conselho: podeEditarConselho,
+      bloqueios_disciplinas: bloqueiosDisciplinas,
+    });
   } catch (err) {
     console.error("[mapa-nota] Erro:", err.message);
     return res.status(500).json({ ok: false, error: "Erro ao carregar mapa de notas." });
@@ -738,5 +764,612 @@ router.post("/mapa-nota/flag", verificarEscola, async (req, res) => {
     return res.status(500).json({ ok: false, error: "Erro ao salvar flag." });
   }
 });
+
+// ---------------------------------------------------------------------------
+// GET /turmas/:turmaId/conselho-celula
+// Carrega os detalhes granulares do Diário (colunas avaliativas + notas atuais)
+// ou fallback direto para edição em Conselho de Classe pela Direção.
+// Zero-Trust: exclusivo `diretor` / `vice_diretor` E exige diário bloqueado.
+// ---------------------------------------------------------------------------
+router.get(
+  "/turmas/:turmaId/conselho-celula",
+  verificarEscola,
+  exigirDiretorOuViceDiario,
+  async (req, res) => {
+    try {
+      await ensureDiarioBloqueioSchema();
+      const escola_id = Number(req.user.escola_id);
+      const turmaId = Number(req.params.turmaId);
+      const alunoId = Number(req.query.aluno_id);
+      const disciplinaId = Number(req.query.disciplina_id);
+      const bimestre = parseInt(req.query.bimestre, 10) || 1;
+      const ano = parseInt(req.query.ano, 10) || new Date().getFullYear();
+
+      if (!turmaId || !alunoId || !disciplinaId || bimestre < 1 || bimestre > 4) {
+        return res.status(400).json({ ok: false, error: "Parâmetros inválidos para consulta da célula." });
+      }
+
+      const [[[turmaRow]], [[alunoRow]], [[discRow]], [catalogoEscola]] = await Promise.all([
+        db.query(`SELECT id, nome, turno, ano FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`, [turmaId, escola_id]),
+        db.query(`SELECT id, estudante AS nome, codigo FROM alunos WHERE id = ? AND escola_id = ? LIMIT 1`, [alunoId, escola_id]),
+        db.query(
+          `SELECT id, nome, nome_oficial, abreviatura, escola_id FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1`,
+          [disciplinaId, escola_id]
+        ),
+        db.query(`SELECT id, nome, nome_oficial, abreviatura, escola_id FROM disciplinas WHERE escola_id = ?`, [escola_id]),
+      ]);
+
+      if (!turmaRow) return res.status(404).json({ ok: false, error: "Turma não encontrada nesta escola." });
+      if (!alunoRow) return res.status(404).json({ ok: false, error: "Estudante não encontrado nesta escola." });
+      if (!discRow) return res.status(404).json({ ok: false, error: "Disciplina não encontrada nesta escola." });
+
+      const estBloq = await resolverPlanoEBloqueioDisciplinaTurma(db, {
+        escolaId: escola_id,
+        turmaId,
+        disciplinaId,
+        discObj: discRow,
+        ano,
+        bimestre,
+      });
+
+      if (!estBloq.bloqueado) {
+        return res.status(403).json({
+          ok: false,
+          codigo: "DIARIO_ABERTO",
+          error:
+            "A edição pelo Conselho de Classe só é liberada quando o diário desta disciplina/turma estiver bloqueado.",
+        });
+      }
+
+      const eqDiscIds = resolverIdsEquivalentes(discRow, catalogoEscola);
+      const idsConsulta = eqDiscIds.length > 0 ? eqDiscIds : [disciplinaId];
+
+      const [[[notaAtualRow]], [historicoRows]] = await Promise.all([
+        db.query(
+          `SELECT id, disciplina_id, nota, faltas, data_lancamento
+             FROM notas
+            WHERE escola_id = ? AND aluno_id = ? AND ano = ? AND bimestre = ?
+              AND disciplina_id IN (?)
+              AND nota IS NOT NULL
+            ORDER BY (disciplina_id = ?) DESC, data_lancamento DESC, id DESC
+            LIMIT 1`,
+          [escola_id, alunoId, ano, bimestre, idsConsulta, disciplinaId]
+        ),
+        db.query(
+          `SELECT id, modo, nota_anterior, nota_nova, observacao, usuario_nome, usuario_perfil,
+                  DATE_FORMAT(created_at, '%d/%m/%Y %H:%i') AS data_fmt
+             FROM conselho_notas_audit_log
+            WHERE escola_id = ? AND turma_id = ? AND aluno_id = ? AND ano_letivo = ? AND bimestre = ?
+              AND disciplina_id IN (?)
+            ORDER BY id DESC
+            LIMIT 5`,
+          [escola_id, turmaId, alunoId, ano, bimestre, idsConsulta]
+        ),
+      ]);
+
+      const notaBoletimAtual =
+        notaAtualRow && notaAtualRow.nota !== null && notaAtualRow.nota !== undefined
+          ? Number(notaAtualRow.nota)
+          : null;
+
+      if (estBloq.plano) {
+        const [itensRaw] = await db.query(
+          `SELECT * FROM itens_avaliacao WHERE plano_id = ? ORDER BY id ASC`,
+          [estBloq.plano.id]
+        );
+
+        if (Array.isArray(itensRaw) && itensRaw.length > 0) {
+          const [[ndRows], [profRows]] = await Promise.all([
+            db.query(
+              `SELECT item_idx, oportunidade_idx, nota, cor
+                 FROM notas_diario
+                WHERE plano_id = ? AND turma_id = ? AND aluno_id = ? AND escola_id = ?`,
+              [estBloq.plano.id, turmaId, alunoId, escola_id]
+            ),
+            db.query(
+              `SELECT p.nome AS professor_nome
+                 FROM modulacao mo
+                 JOIN professores p ON p.id = mo.professor_id
+                WHERE mo.turma_id = ? AND mo.escola_id = ? AND mo.disciplina_id IN (?)
+                LIMIT 1`,
+              [turmaId, escola_id, idsConsulta]
+            ),
+          ]);
+
+          const notasDiario = {};
+          const coresDiario = {};
+          const mapaCalc = {};
+          for (const r of ndRows) {
+            const k = `${r.item_idx}_${r.oportunidade_idx}`;
+            notasDiario[k] = Number(r.nota);
+            if (r.cor) coresDiario[k] = r.cor;
+            mapaCalc[k] = { nota: Number(r.nota), cor: r.cor };
+          }
+
+          const { total } = calcularTotalDiarioAluno(itensRaw, mapaCalc);
+
+          const itensNormalizados = itensRaw.map((it, idx) => {
+            const freq = Math.max(1, Number(it.oportunidades) || 1);
+            const isExtra =
+              Boolean(it.ponto_extra) ||
+              Boolean(it.eh_ponto_extra) ||
+              it.tipo_avaliacao === "Ponto Extra";
+            const isFixo = Boolean(it.fixo_direcao);
+            const notaTotal = Number(it.nota_total || 0);
+            const maxPorOportunidade =
+              isFixo || isExtra ? notaTotal : Math.round((notaTotal / freq) * 100) / 100;
+
+            return {
+              id: it.id,
+              item_idx: idx,
+              atividade: it.atividade || it.tipo_avaliacao || `Avaliação ${idx + 1}`,
+              tipo_avaliacao: it.tipo_avaliacao || null,
+              nota_total: notaTotal,
+              oportunidades: freq,
+              max_por_oportunidade: maxPorOportunidade,
+              fixo_direcao: isFixo,
+              ponto_extra: isExtra,
+            };
+          });
+
+          return res.json({
+            ok: true,
+            modo: "DIARIO_SINCRONIZADO",
+            aluno: alunoRow,
+            turma: turmaRow,
+            disciplina: {
+              id: discRow.id,
+              nome: discRow.nome,
+              abreviatura: discRow.abreviatura,
+            },
+            bimestre,
+            ano,
+            plano: {
+              id: estBloq.plano.id,
+              disciplina: estBloq.plano.disciplina,
+              bimestre: estBloq.plano.bimestre,
+              professor_nome: profRows[0]?.professor_nome || null,
+            },
+            itens: itensNormalizados,
+            notas_diario: notasDiario,
+            cores_diario: coresDiario,
+            total_diario_calculado: total,
+            nota_boletim_atual: notaBoletimAtual,
+            historico_ajustes: historicoRows,
+          });
+        }
+      }
+
+      // Fallback: sem plano/itens avaliativos no diário (ex.: aluno transferido com nota avulsa)
+      return res.json({
+        ok: true,
+        modo: "DIRETO_BOLETIM",
+        aluno: alunoRow,
+        turma: turmaRow,
+        disciplina: {
+          id: discRow.id,
+          nome: discRow.nome,
+          abreviatura: discRow.abreviatura,
+        },
+        bimestre,
+        ano,
+        plano: null,
+        itens: [],
+        notas_diario: {},
+        cores_diario: {},
+        total_diario_calculado: null,
+        nota_boletim_atual: notaBoletimAtual,
+        historico_ajustes: historicoRows,
+      });
+    } catch (err) {
+      console.error("[conselho-celula][GET] Erro:", err);
+      return res.status(500).json({ ok: false, error: "Erro ao carregar dados da nota para o Conselho." });
+    }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// PUT /turmas/:turmaId/conselho-celula
+// Salva atomicamente o ajuste de nota autorizado em Conselho de Classe pela Direção:
+//  • Modo DIARIO_SINCRONIZADO: atualiza `notas_diario` (mantendo Diário e Agente EDUCADF
+//    100% fiéis) + recalcula e grava em `notas` + registra auditoria.
+//  • Modo DIRETO_BOLETIM (fallback sem plano): grava em `notas` (`editado_conselho = 1`)
+//    + registra auditoria.
+// Zero-Trust: exclusivo `diretor` / `vice_diretor` E exige diário bloqueado.
+// ---------------------------------------------------------------------------
+router.put(
+  "/turmas/:turmaId/conselho-celula",
+  verificarEscola,
+  exigirDiretorOuViceDiario,
+  async (req, res) => {
+    const conn = await db.getConnection();
+    let inTx = false;
+    try {
+      await ensureDiarioBloqueioSchema();
+      const escola_id = Number(req.user.escola_id);
+      const userId =
+        Number(
+          req.user?.usuario_id ||
+            req.user?.id ||
+            req.user?.userId ||
+            req.user?.user_id ||
+            0
+        ) || null;
+      const perfilUsuario = String(req.user?.perfil || "").toLowerCase().trim() || null;
+      const ipOrigem =
+        String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "")
+          .split(",")[0]
+          .trim()
+          .slice(0, 64) || null;
+
+      const turmaId = Number(req.params.turmaId);
+      const {
+        aluno_id,
+        disciplina_id,
+        bimestre,
+        ano,
+        notas_diario,
+        cores_diario,
+        nota_direta,
+        observacao,
+      } = req.body || {};
+
+      const alunoId = Number(aluno_id);
+      const disciplinaId = Number(disciplina_id);
+      const bimNum = parseInt(bimestre, 10) || 0;
+      const anoNum = parseInt(ano, 10) || new Date().getFullYear();
+      const obsLimpa = observacao ? String(observacao).trim().slice(0, 255) : null;
+
+      if (!turmaId || !alunoId || !disciplinaId || bimNum < 1 || bimNum > 4) {
+        conn.release();
+        return res.status(400).json({ ok: false, error: "Parâmetros inválidos para salvar ajuste do Conselho." });
+      }
+
+      const [[turmaRow]] = await conn.query(
+        `SELECT id, nome, turno FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`,
+        [turmaId, escola_id]
+      );
+      if (!turmaRow) {
+        conn.release();
+        return res.status(404).json({ ok: false, error: "Turma não encontrada nesta escola." });
+      }
+
+      const [[alunoRow]] = await conn.query(
+        `SELECT id, estudante AS nome FROM alunos WHERE id = ? AND escola_id = ? LIMIT 1`,
+        [alunoId, escola_id]
+      );
+      if (!alunoRow) {
+        conn.release();
+        return res.status(404).json({ ok: false, error: "Estudante não encontrado nesta escola." });
+      }
+
+      const [[discRow]] = await conn.query(
+        `SELECT id, nome, nome_oficial, abreviatura, escola_id
+           FROM disciplinas
+          WHERE id = ? AND escola_id = ?
+          LIMIT 1`,
+        [disciplinaId, escola_id]
+      );
+      if (!discRow) {
+        conn.release();
+        return res.status(404).json({ ok: false, error: "Disciplina não encontrada nesta escola." });
+      }
+
+      const estBloq = await resolverPlanoEBloqueioDisciplinaTurma(conn, {
+        escolaId: escola_id,
+        turmaId,
+        disciplinaId,
+        discObj: discRow,
+        ano: anoNum,
+        bimestre: bimNum,
+      });
+
+      if (!estBloq.bloqueado) {
+        conn.release();
+        return res.status(403).json({
+          ok: false,
+          codigo: "DIARIO_ABERTO",
+          error:
+            "A edição pelo Conselho de Classe só é permitida quando o diário desta disciplina/turma estiver bloqueado.",
+        });
+      }
+
+      // Resolve nome do diretor/vice para auditoria
+      let usuarioNome = req.user?.nome || null;
+      if (!usuarioNome && userId) {
+        const [[uRow]] = await conn.query(`SELECT nome FROM usuarios WHERE id = ? LIMIT 1`, [userId]);
+        usuarioNome = uRow?.nome || null;
+      }
+
+      // Resolve IDs equivalentes da disciplina e a disciplina canônica modulada na turma
+      const [catalogoEscola] = await conn.query(
+        `SELECT id, nome, nome_oficial, abreviatura, escola_id FROM disciplinas WHERE escola_id = ?`,
+        [escola_id]
+      );
+      const eqDiscIds = resolverIdsEquivalentes(discRow, catalogoEscola);
+      const idsEquiv = eqDiscIds.length > 0 ? eqDiscIds : [disciplinaId];
+
+      let targetDiscId = disciplinaId;
+      const [modRows] = await conn.query(
+        `SELECT disciplina_id
+           FROM modulacao
+          WHERE escola_id = ? AND turma_id = ? AND disciplina_id IN (?)
+          LIMIT 1`,
+        [escola_id, turmaId, idsEquiv]
+      );
+      if (modRows.length > 0 && modRows[0].disciplina_id) {
+        targetDiscId = Number(modRows[0].disciplina_id);
+      }
+
+      // Lê nota anterior e eventuais faltas já registradas em `notas`
+      const [notasExistentes] = await conn.query(
+        `SELECT id, disciplina_id, nota, faltas
+           FROM notas
+          WHERE escola_id = ? AND aluno_id = ? AND ano = ? AND bimestre = ?
+            AND disciplina_id IN (?)
+          ORDER BY (disciplina_id = ?) DESC, (nota IS NOT NULL) DESC, id DESC`,
+        [escola_id, alunoId, anoNum, bimNum, idsEquiv, targetDiscId]
+      );
+      const notaAnterior =
+        notasExistentes.length > 0 && notasExistentes[0].nota !== null && notasExistentes[0].nota !== undefined
+          ? Number(notasExistentes[0].nota)
+          : null;
+      const faltasPreservadas =
+        notasExistentes.find((n) => n.faltas !== null && n.faltas !== undefined)?.faltas ?? null;
+
+      // Verifica se há plano com itens para operar em modo DIARIO_SINCRONIZADO
+      let itensPlano = [];
+      if (estBloq.plano) {
+        const [iRows] = await conn.query(
+          `SELECT * FROM itens_avaliacao WHERE plano_id = ? ORDER BY id ASC`,
+          [estBloq.plano.id]
+        );
+        itensPlano = iRows || [];
+      }
+
+      let notaFinal = 0;
+      let modoEfetivo = "DIRETO_BOLETIM";
+      let detalheAudit = {};
+
+      if (estBloq.plano && itensPlano.length > 0) {
+        modoEfetivo = "DIARIO_SINCRONIZADO";
+        if (!notas_diario || typeof notas_diario !== "object") {
+          conn.release();
+          return res.status(400).json({
+            ok: false,
+            error: "Informe as notas das colunas avaliativas do diário.",
+          });
+        }
+
+        const [ndAntigosRows] = await conn.query(
+          `SELECT id, item_idx, oportunidade_idx, nota, cor
+             FROM notas_diario
+            WHERE plano_id = ? AND turma_id = ? AND aluno_id = ? AND escola_id = ?`,
+          [estBloq.plano.id, turmaId, alunoId, escola_id]
+        );
+        const snapshotAntes = {};
+        for (const r of ndAntigosRows) {
+          snapshotAntes[`${r.item_idx}_${r.oportunidade_idx}`] = {
+            nota: Number(r.nota),
+            cor: r.cor || null,
+          };
+        }
+
+        const valuesUpsert = [];
+        const keysNovas = new Set();
+        const mapaNotasNovo = {};
+        const snapshotDepois = {};
+
+        for (const [rawKey, rawVal] of Object.entries(notas_diario)) {
+          if (rawVal === "" || rawVal === null || rawVal === undefined) continue;
+          const parts = String(rawKey).split("_");
+          if (parts.length < 2) continue;
+
+          const itemIdx = parseInt(parts[0], 10);
+          const opIdx = parseInt(parts[1], 10);
+          if (Number.isNaN(itemIdx) || Number.isNaN(opIdx)) continue;
+          if (itemIdx < 0 || itemIdx >= itensPlano.length) {
+            conn.release();
+            return res.status(400).json({ ok: false, error: `Coluna de avaliação inválida (${itemIdx}).` });
+          }
+
+          const itemDef = itensPlano[itemIdx];
+          const freq = Math.max(1, Number(itemDef.oportunidades) || 1);
+          const isExtra =
+            Boolean(itemDef.ponto_extra) ||
+            Boolean(itemDef.eh_ponto_extra) ||
+            itemDef.tipo_avaliacao === "Ponto Extra";
+          const isFixo = Boolean(itemDef.fixo_direcao);
+          const notaTotal = Number(itemDef.nota_total || 0);
+          const maxOcorrencia = isFixo || isExtra ? notaTotal : notaTotal / freq;
+
+          let numVal = parseFloat(String(rawVal).replace(",", "."));
+          if (Number.isNaN(numVal) || numVal < 0) {
+            conn.release();
+            return res.status(400).json({
+              ok: false,
+              error: `Valor inválido na atividade "${itemDef.atividade}".`,
+            });
+          }
+          if (numVal > maxOcorrencia + 0.01) {
+            conn.release();
+            return res.status(400).json({
+              ok: false,
+              error: `A nota informada em "${itemDef.atividade}" excede o máximo permitido (${maxOcorrencia
+                .toFixed(2)
+                .replace(".", ",")} pts).`,
+            });
+          }
+          numVal = Math.min(maxOcorrencia, Math.max(0, Math.round(numVal * 100) / 100));
+
+          const k = `${itemIdx}_${opIdx}`;
+          const corVal = cores_diario?.[k] || null;
+
+          valuesUpsert.push([
+            escola_id,
+            estBloq.plano.id,
+            turmaId,
+            alunoId,
+            itemIdx,
+            opIdx,
+            numVal,
+            corVal,
+          ]);
+          keysNovas.add(k);
+          mapaNotasNovo[k] = { nota: numVal, cor: corVal };
+          snapshotDepois[k] = { nota: numVal, cor: corVal };
+        }
+
+        if (keysNovas.size === 0) {
+          conn.release();
+          return res.status(400).json({
+            ok: false,
+            error: "Preencha ao menos uma coluna de avaliação antes de salvar.",
+          });
+        }
+
+        const { total } = calcularTotalDiarioAluno(itensPlano, mapaNotasNovo);
+        notaFinal = Math.min(10, Math.max(0, Math.round(total * 100) / 100));
+
+        const idsDeletarNd = ndAntigosRows
+          .filter((r) => !keysNovas.has(`${r.item_idx}_${r.oportunidade_idx}`))
+          .map((r) => r.id);
+
+        detalheAudit = {
+          plano_id: estBloq.plano.id,
+          antes: snapshotAntes,
+          depois: snapshotDepois,
+        };
+
+        await conn.beginTransaction();
+        inTx = true;
+
+        if (idsDeletarNd.length > 0) {
+          await conn.query(`DELETE FROM notas_diario WHERE id IN (?)`, [idsDeletarNd]);
+        }
+
+        if (valuesUpsert.length > 0) {
+          await conn.query(
+            `INSERT INTO notas_diario
+               (escola_id, plano_id, turma_id, aluno_id, item_idx, oportunidade_idx, nota, cor)
+             VALUES ?
+             ON DUPLICATE KEY UPDATE
+               nota = VALUES(nota),
+               cor = VALUES(cor),
+               updated_at = NOW()`,
+            [valuesUpsert]
+          );
+        }
+      } else {
+        // Fallback: modo DIRETO_BOLETIM (sem plano/itens avaliativos)
+        if (nota_direta === "" || nota_direta === null || nota_direta === undefined) {
+          conn.release();
+          return res.status(400).json({ ok: false, error: "Informe a nota final entre 0,0 e 10,0." });
+        }
+        const parsed = parseFloat(String(nota_direta).replace(",", "."));
+        if (Number.isNaN(parsed) || parsed < 0 || parsed > 10) {
+          conn.release();
+          return res.status(400).json({
+            ok: false,
+            error: "A nota final deve estar entre 0,0 e 10,0.",
+          });
+        }
+        notaFinal = Math.round(parsed * 100) / 100;
+        detalheAudit = { nota_direta: notaFinal };
+
+        await conn.beginTransaction();
+        inTx = true;
+      }
+
+      // Upsert consolidado na tabela `notas` preservando faltas e marcando `editado_conselho = 1`
+      await conn.query(
+        `INSERT INTO notas
+           (escola_id, aluno_id, ano, bimestre, disciplina_id, nota, faltas, editado_conselho, data_lancamento)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, NOW())
+         ON DUPLICATE KEY UPDATE
+           nota = VALUES(nota),
+           faltas = COALESCE(notas.faltas, VALUES(faltas)),
+           editado_conselho = 1,
+           data_lancamento = NOW()`,
+        [
+          escola_id,
+          alunoId,
+          anoNum,
+          bimNum,
+          targetDiscId,
+          notaFinal.toFixed(2),
+          faltasPreservadas,
+        ]
+      );
+
+      // Remove eventuais linhas duplicadas em IDs equivalentes da mesma escola no mesmo bimestre
+      const idsSecundarios = idsEquiv.filter((id) => Number(id) !== Number(targetDiscId));
+      if (idsSecundarios.length > 0) {
+        await conn.query(
+          `DELETE FROM notas
+            WHERE escola_id = ? AND aluno_id = ? AND ano = ? AND bimestre = ?
+              AND disciplina_id IN (?)`,
+          [escola_id, alunoId, anoNum, bimNum, idsSecundarios]
+        );
+      }
+
+      // Registra log de auditoria imutável do Conselho de Classe
+      await conn.query(
+        `INSERT INTO conselho_notas_audit_log
+           (escola_id, ano_letivo, bimestre, turma_id, aluno_id, disciplina_id, plano_id,
+            modo, nota_anterior, nota_nova, detalhe_json, observacao,
+            usuario_id, usuario_nome, usuario_perfil, ip_origem)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          escola_id,
+          anoNum,
+          bimNum,
+          turmaId,
+          alunoId,
+          targetDiscId,
+          estBloq.plano?.id || null,
+          modoEfetivo,
+          notaAnterior !== null ? notaAnterior.toFixed(2) : null,
+          notaFinal.toFixed(2),
+          JSON.stringify(detalheAudit),
+          obsLimpa,
+          userId,
+          usuarioNome,
+          perfilUsuario,
+          ipOrigem,
+        ]
+      );
+
+      await conn.commit();
+      inTx = false;
+      conn.release();
+
+      const notaExibicao = Math.round((notaFinal + Number.EPSILON) * 10) / 10;
+
+      return res.json({
+        ok: true,
+        modo: modoEfetivo,
+        aluno_id: alunoId,
+        disciplina_id: disciplinaId,
+        nota_anterior: notaAnterior,
+        nota_nova: notaExibicao,
+        nota_nova_exata: notaFinal,
+        message:
+          modoEfetivo === "DIARIO_SINCRONIZADO"
+            ? `Nota atualizada com sucesso no Diário e no Boletim (${notaExibicao.toFixed(1).replace(".", ",")}).`
+            : `Nota atualizada com sucesso no Boletim (${notaExibicao.toFixed(1).replace(".", ",")}).`,
+      });
+    } catch (err) {
+      if (inTx) {
+        try {
+          await conn.rollback();
+        } catch {}
+      }
+      conn.release();
+      console.error("[conselho-celula][PUT] Erro:", err);
+      return res.status(500).json({ ok: false, error: "Erro interno ao salvar ajuste de nota do Conselho." });
+    }
+  }
+);
 
 export default router;

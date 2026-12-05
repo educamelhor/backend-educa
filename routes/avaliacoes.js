@@ -1,7 +1,11 @@
 import express from "express";
 import pool from "../db.js";
 import { resolverDisciplina, sincronizarDiarioParaBoletim } from "../utils/disciplinasHelper.js";
-import { verificarEstadoBloqueioDiario, isPerfilDiretorOuVice } from "../utils/diarioBloqueioHelper.js";
+import {
+  verificarEstadoBloqueioDiario,
+  isPerfilDiretorOuVice,
+  ensureDiarioBloqueioSchema,
+} from "../utils/diarioBloqueioHelper.js";
 
 const router = express.Router();
 
@@ -1742,6 +1746,8 @@ router.post("/:id/exportar-boletim", async (req, res) => {
       return res.status(400).json({ error: "Nenhuma nota encontrada no diário para exportar." });
     }
 
+    await ensureDiarioBloqueioSchema();
+
     // 6) Transação: UPSERT nas notas + registrar fechamento
     await conn.beginTransaction();
     inTransaction = true;
@@ -1752,9 +1758,9 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     for (const row of totais) {
       const nota = Math.min(10, Math.max(0, Number(row.total))).toFixed(2);
       const [result] = await conn.query(
-        `INSERT INTO notas (escola_id, aluno_id, ano, bimestre, disciplina_id, nota, data_lancamento)
-         VALUES (?, ?, ?, ?, ?, ?, NOW())
-         ON DUPLICATE KEY UPDATE nota = VALUES(nota), data_lancamento = NOW()`,
+        `INSERT INTO notas (escola_id, aluno_id, ano, bimestre, disciplina_id, nota, editado_conselho, data_lancamento)
+         VALUES (?, ?, ?, ?, ?, ?, 0, NOW())
+         ON DUPLICATE KEY UPDATE nota = VALUES(nota), editado_conselho = 0, data_lancamento = NOW()`,
         [escola_id, row.aluno_id, ano, bimestreNum, disciplinaId, nota]
       );
       if (result.insertId > 0) inseridas++;
