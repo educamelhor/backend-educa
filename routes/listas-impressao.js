@@ -1336,7 +1336,8 @@ router.get("/ranking", async (req, res) => {
         ? String(tituloParam).trim().toUpperCase()
         : `LISTA DE RANKING — ${escopoCurto}`;
 
-    // ── 3) Sincronizar Diário -> Boletim em lote ──
+    // ── 3) Sincronizar Diário -> Boletim apenas quando escopado a 1 turma individual
+    // (evita varrer ~150 mil células de todas as 40 turmas da escola em escopo de Série/Turno, o que estourava 30s no container)
     if (isEscopoTurma) {
       await reconciliarNotasComModulacao(pool, escola_id, {
         turma_id: Number(turmasAlvo[0].id),
@@ -1344,11 +1345,6 @@ router.get("/ranking", async (req, res) => {
       await sincronizarDiarioParaBoletim(pool, escola_id, {
         ano: anoLetivo,
         turma_id: Number(turmasAlvo[0].id),
-        bimestre: isAnual ? null : bimestreNum,
-      }).catch(() => {});
-    } else {
-      await sincronizarDiarioParaBoletim(pool, escola_id, {
-        ano: anoLetivo,
         bimestre: isAnual ? null : bimestreNum,
       }).catch(() => {});
     }
@@ -1389,36 +1385,44 @@ router.get("/ranking", async (req, res) => {
       return res.status(404).json({ error: "Nenhum estudante matriculado encontrado para o filtro selecionado." });
     }
 
-    // ── 5) Agregar notas deduplicadas por (aluno_id, disciplina_canonica, bimestre) em consulta única ──
+    // ── 5) Buscar notas em consulta indexada simples e deduplicar em memória (< 1ms, sem filesort/GROUP BY pesado) ──
     const alunoIds = alunos.map((a) => a.id);
     const notasParams = isAnual ? [alunoIds, anoLetivo] : [alunoIds, anoLetivo, bimestreNum];
-    const [notasAgr] = await pool.query(
+    const [notasRows] = await pool.query(
       `SELECT n.aluno_id,
-              UPPER(TRIM(d.nome)) AS disc_chave,
+              d.nome AS disc_nome,
               n.bimestre,
-              MAX(n.nota) AS nota
+              n.nota
          FROM notas n
          INNER JOIN disciplinas d ON d.id = n.disciplina_id
         WHERE n.aluno_id IN (?)
           AND n.ano = ?
           AND n.nota IS NOT NULL
-          ${isAnual ? "" : "AND n.bimestre = ?"}
-        GROUP BY n.aluno_id, UPPER(TRIM(d.nome)), n.bimestre`,
+          ${isAnual ? "" : "AND n.bimestre = ?"}`,
       notasParams
     );
+
+    // Deduplica por (aluno_id, disciplina_normalizada, bimestre) mantendo a maior nota caso haja IDs legados equivalentes
+    const dedupNotaMap = new Map();
+    for (const r of notasRows) {
+      const val = Number(r.nota);
+      if (Number.isNaN(val)) continue;
+      const chave = `${r.aluno_id}|${normTextoSimples(r.disc_nome)}|${r.bimestre}`;
+      const prev = dedupNotaMap.get(chave);
+      if (!prev || val > prev.nota) {
+        dedupNotaMap.set(chave, { aluno_id: Number(r.aluno_id), nota: val });
+      }
+    }
 
     const statsPorAluno = new Map();
     for (const aid of alunoIds) {
       statsPorAluno.set(aid, { soma: 0, qtd: 0 });
     }
-    for (const r of notasAgr) {
-      const st = statsPorAluno.get(Number(r.aluno_id));
+    for (const item of dedupNotaMap.values()) {
+      const st = statsPorAluno.get(item.aluno_id);
       if (!st) continue;
-      const val = Number(r.nota);
-      if (!Number.isNaN(val)) {
-        st.soma += val;
-        st.qtd += 1;
-      }
+      st.soma += item.nota;
+      st.qtd += 1;
     }
 
     // ── 6) Ordenar e calcular posição oficial de Ranking (empate técnico compartilha posição) ──
