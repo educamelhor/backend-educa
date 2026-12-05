@@ -95,8 +95,11 @@ const pool = mysql.createPool({
   timezone: "+00:00",
 
   waitForConnections: true,
-  connectionLimit: 10,
+  connectionLimit: Number(process.env.MYSQL_CONNECTION_LIMIT || 25),
   queueLimit: 0,
+  connectTimeout: 15000,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000,
 
   ...(ssl ? { ssl } : {}),
 });
@@ -173,7 +176,9 @@ pool
           descricao VARCHAR(255) DEFAULT NULL,
           criado_em DATETIME DEFAULT CURRENT_TIMESTAMP,
           atualizado_em DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+      // Índice composto para acelerar sincronizarDiarioParaBoletim por escola + turma
+      "ALTER TABLE notas_diario ADD INDEX idx_nd_escola_turma (escola_id, turma_id)"
     ];
     for (const sql of migrations) {
       try {

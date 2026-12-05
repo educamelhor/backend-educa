@@ -34,9 +34,64 @@ function verificarEscola(req, res, next) {
 // Helpers
 // -----------------------------------------------------------------------------
 
-/**
- * Lança o Chromium com flags seguras e otimizadas para memória no ambiente do servidor (Docker/DigitalOcean).
- */
+// -----------------------------------------------------------------------------
+// Gerenciamento de Browser Aquecido + Semáforo de Concorrência
+// Evita cold-start de 2–4s a cada turma impressa e impede OOM por múltiplos Chromiums.
+// -----------------------------------------------------------------------------
+const MAX_CONCURRENT_PRINTS = Number(process.env.BOLETINS_MAX_CONCURRENCY || 2);
+const IDLE_BROWSER_TTL_MS = 5 * 60 * 1000; // Fecha Chromium após 5 min ocioso
+
+let sharedBrowser = null;
+let launchingBrowserPromise = null;
+let idleCloseTimer = null;
+let activePrintJobs = 0;
+const waitQueue = [];
+
+function clearIdleTimer() {
+  if (idleCloseTimer) {
+    clearTimeout(idleCloseTimer);
+    idleCloseTimer = null;
+  }
+}
+
+function scheduleIdleClose() {
+  clearIdleTimer();
+  if (activePrintJobs > 0 || !sharedBrowser) return;
+  idleCloseTimer = setTimeout(async () => {
+    if (activePrintJobs === 0 && sharedBrowser) {
+      const b = sharedBrowser;
+      sharedBrowser = null;
+      try {
+        await b.close();
+      } catch {
+        // noop
+      }
+    }
+  }, IDLE_BROWSER_TTL_MS);
+  if (typeof idleCloseTimer.unref === "function") idleCloseTimer.unref();
+}
+
+function acquirePrintSlot() {
+  if (activePrintJobs < MAX_CONCURRENT_PRINTS) {
+    activePrintJobs++;
+    clearIdleTimer();
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    waitQueue.push(resolve);
+  });
+}
+
+function releasePrintSlot() {
+  if (waitQueue.length > 0) {
+    const next = waitQueue.shift();
+    next();
+    return;
+  }
+  activePrintJobs = Math.max(0, activePrintJobs - 1);
+  scheduleIdleClose();
+}
+
 async function launchBrowser() {
   return chromium.launch({
     headless: true,
@@ -60,43 +115,70 @@ async function launchBrowser() {
   });
 }
 
+async function getSharedBrowser() {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (!launchingBrowserPromise) {
+    launchingBrowserPromise = launchBrowser()
+      .then((browser) => {
+        sharedBrowser = browser;
+        browser.on("disconnected", () => {
+          if (sharedBrowser === browser) {
+            sharedBrowser = null;
+          }
+        });
+        return browser;
+      })
+      .finally(() => {
+        launchingBrowserPromise = null;
+      });
+  }
+  return launchingBrowserPromise;
+}
+
 /**
  * Tenta navegar para a URL com estratégias de espera diferentes.
- * Aumenta a chance de evitar TimeoutError por conta de requests longas.
  */
 async function robustGoto(page, url) {
-  const TIMEOUT = 180_000; // 180s
-  // 1) Primeira tentativa: 'domcontentloaded'
+  const TIMEOUT = 120_000;
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: TIMEOUT });
     return;
   } catch (_) {
     // continua para fallback
   }
-  // 2) Segunda tentativa: 'load'
   try {
     await page.goto(url, { waitUntil: "load", timeout: TIMEOUT });
     return;
   } catch (_) {
     // continua para fallback
   }
-  // 3) Terceira tentativa: 'networkidle'
   await page.goto(url, { waitUntil: "networkidle", timeout: TIMEOUT });
 }
 
 /**
- * Espera pelo seletor final de render (#render-completo) com um pequeno delay
- * para estabilizar o layout antes de imprimir.
+ * Espera pelo seletor #render-completo OU falha imediatamente se #render-erro aparecer
+ * (impedindo emissão de PDF falso "Nenhum aluno encontrado" em caso de falha de API).
  */
 async function waitRenderComplete(page) {
-  // Aguarda o elemento #render-completo ser inserido no DOM.
-  // Usamos state:'attached' porque o elemento tem display:none por design
-  // (o padrão 'visible' nunca seria satisfeito e causaria timeout).
-  await page.waitForSelector("#render-completo", {
-    state: "attached",
-    timeout: 120_000,
+  await page.waitForFunction(
+    () => Boolean(document.querySelector("#render-completo") || document.querySelector("#render-erro")),
+    { timeout: 120_000 }
+  );
+
+  const erroMsg = await page.evaluate(() => {
+    const el = document.querySelector("#render-erro");
+    if (!el) return null;
+    return el.getAttribute("data-error") || el.textContent || "Falha ao carregar dados do boletim.";
   });
-  
+
+  if (erroMsg) {
+    const err = new Error(`Falha ao carregar dados da turma para o boletim: ${erroMsg}`);
+    err.statusCode = 502;
+    throw err;
+  }
+
   // Aguarda todas as imagens serem completamente carregadas
   await page.evaluate(() => {
     return Promise.all(
@@ -104,31 +186,20 @@ async function waitRenderComplete(page) {
         if (img.complete) return Promise.resolve();
         return new Promise((resolve) => {
           img.onload = resolve;
-          img.onerror = resolve; // Resolve mesmo com erro para não travar
+          img.onerror = resolve;
         });
       })
     );
   });
 
-  // Grace period mínimo para fontes terminarem de renderizar
-  await new Promise((r) => setTimeout(r, 600));
+  // Grace period curto para fontes terminarem de estabilizar
+  await new Promise((r) => setTimeout(r, 350));
 }
 
-/**
- * Ativa o modo de mídia CSS 'print' na página.
- * SEM isso, as regras @media print do CSS Module são IGNORADAS pelo Playwright,
- * causando página em branco (min-height:100vh) e conteúdo sem centralizar.
- */
 async function enablePrintMedia(page) {
   await page.emulateMedia({ media: "print" });
 }
 
-/**
- * Gera um buffer de PDF em A4 landscape, com margens ajustadas.
- * - top 28mm: margem superior generosa. O CSS @page usa margin:0 para não
- *   conflitar — o Playwright é o único responsável pelas margens do PDF.
- * - bottom 10mm / left+right 18mm.
- */
 async function makePDF(page) {
   return page.pdf({
     format: "A4",
@@ -137,6 +208,47 @@ async function makePDF(page) {
     margin: { top: "28mm", bottom: "10mm", left: "18mm", right: "18mm" },
     preferCSSPageSize: false,
   });
+}
+
+async function renderBoletimPdf({ url, token, escola_id }) {
+  await acquirePrintSlot();
+  let context = null;
+  try {
+    let browser = await getSharedBrowser();
+    try {
+      context = await browser.newContext();
+    } catch {
+      // Se o processo Chromium desconectou no exato instante, relança uma vez
+      sharedBrowser = null;
+      browser = await getSharedBrowser();
+      context = await browser.newContext();
+    }
+
+    const page = await context.newPage();
+    await page.addInitScript(
+      ({ tk, escId }) => {
+        try {
+          localStorage.setItem("token", tk || "");
+          if (escId) localStorage.setItem("escola_id", String(escId));
+        } catch {
+          // ignore storage errors
+        }
+      },
+      { tk: token, escId: escola_id }
+    );
+
+    await enablePrintMedia(page);
+    await robustGoto(page, url);
+    await waitRenderComplete(page);
+    await enablePrintMedia(page);
+
+    return await makePDF(page);
+  } finally {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    releasePrintSlot();
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -181,58 +293,23 @@ router.post("/gerar", verificarEscola, async (req, res) => {
       turma_id
     )}&secret=${encodeURIComponent(PRINT_SECRET)}${anoParam}`;
 
-    let browser;
-    try {
-      // 4) Browser + Página
-      browser = await launchBrowser();
-      const page = await browser.newPage();
+    const pdfBuffer = await renderBoletimPdf({ url, token, escola_id });
 
-      // 5) Injeta token e escola_id no localStorage ANTES de navegar
-      //    → Evita que o React redirecione para /login por falta de autenticação
-      await page.addInitScript(({ token, escola_id }) => {
-        try {
-          localStorage.setItem("token", token || "");
-          if (escola_id) localStorage.setItem("escola_id", String(escola_id));
-        } catch (e) {
-          // ignore storage errors (sandboxed environments)
-        }
-      }, { token, escola_id });
-
-      // 5b) Ativa @media print — sem isso as regras print do CSS Module
-      //     (min-height:unset, margens, etc.) são IGNORADAS pelo Playwright.
-      await enablePrintMedia(page);
-
-      // 6) Navega com robustez e espera sinal de render
-      await robustGoto(page, url);
-      await waitRenderComplete(page);
-
-      // 6b) Garante que o modo print está ativo após a navegação
-      //     (navegar pode fazer reset da emulação em alguns browsers)
-      await enablePrintMedia(page);
-
-      // 7) Gera o PDF
-      const pdfBuffer = await makePDF(page);
-
-      // 8) Envia resposta
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-          "Content-Disposition",
-          `attachment; filename=Boletins_Turma_${turma_id}.pdf`
-      );
-      res.send(pdfBuffer);
-    } finally {
-      if (browser) await browser.close();
-    }
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename=Boletins_Turma_${turma_id}.pdf`
+    );
+    return res.send(pdfBuffer);
   } catch (error) {
     console.error("Erro ao gerar PDF com Playwright:", error);
-    return res.status(500).json({ error: "Erro ao gerar PDF", message: error.message, stack: error.stack });
+    const status = error?.statusCode || 500;
+    return res.status(status).json({ error: "Erro ao gerar PDF", message: error.message });
   }
 });
 
 // ============================================================================
 // ROTA 2: POST /api/boletins/gerar-turma
-// - Gera boletins da turma inteira
-// - Injeta token e escola_id no localStorage ANTES do front carregar
 // ============================================================================
 router.post("/gerar-turma", verificarEscola, async (req, res) => {
   const { turma_id, ano } = req.body;
@@ -243,7 +320,6 @@ router.post("/gerar-turma", verificarEscola, async (req, res) => {
   }
 
   try {
-    // 1) Confere turma x escola
     const [[turma]] = await pool.query(
       "SELECT id FROM turmas WHERE id = ? AND escola_id = ?",
       [turma_id, escola_id]
@@ -254,11 +330,9 @@ router.post("/gerar-turma", verificarEscola, async (req, res) => {
       });
     }
 
-    // 2) Token do header (Authorization: Bearer <token>)
     const authHeader = req.headers.authorization || "";
     const token = authHeader.replace(/^Bearer\s+/i, "");
 
-    // 3) URL de impressão
     const requestOrigin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : null);
     const finalBaseUrl = process.env.PRINT_BASE_URL || requestOrigin || BASE_URL;
     const anoParam = ano ? `&ano=${encodeURIComponent(ano)}` : "";
@@ -266,54 +340,23 @@ router.post("/gerar-turma", verificarEscola, async (req, res) => {
       turma_id
     )}&secret=${encodeURIComponent(PRINT_SECRET)}${anoParam}`;
 
-    let browser;
-    try {
-      // 4) Browser + nova página
-      browser = await launchBrowser();
-      const page = await browser.newPage();
+    const pdfBuffer = await renderBoletimPdf({ url, token, escola_id });
 
-      // 5) Injeta token/escola_id no localStorage ANTES do app montar
-      await page.addInitScript(({ token, escola_id }) => {
-        try {
-          localStorage.setItem("token", token || "");
-          if (escola_id) localStorage.setItem("escola_id", String(escola_id));
-        } catch (e) {
-          // ignore storage errors
-        }
-      }, { token, escola_id });
-
-      // 5b) Ativa @media print (mesmo motivo da rota /gerar)
-      await enablePrintMedia(page);
-
-      // 6) Navega com robustez e espera render final
-      await robustGoto(page, url);
-      await waitRenderComplete(page);
-
-      // 6b) Re-aplica print media após navegação
-      await enablePrintMedia(page);
-
-      // 7) Gera PDF
-      const pdfBuffer = await makePDF(page);
-
-      // 8) Envia resultado
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-          "Content-Disposition",
-          `attachment; filename=Boletins_Turma_${turma_id}.pdf`
-      );
-      res.send(pdfBuffer);
-    } finally {
-      if (browser) await browser.close();
-    }
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename=Boletins_Turma_${turma_id}.pdf`
+    );
+    return res.send(pdfBuffer);
   } catch (error) {
     console.error("Erro ao gerar PDF de turma com Playwright:", error);
-    return res.status(500).json({ error: "Erro ao gerar PDF da turma", message: error.message, stack: error.stack });
+    const status = error?.statusCode || 500;
+    return res.status(status).json({ error: "Erro ao gerar PDF da turma", message: error.message });
   }
 });
 
 // ============================================================================
 // ROTA 3: POST /api/boletins/gerar-aluno
-// - Gera boletim de um único aluno
 // ============================================================================
 router.post("/gerar-aluno", verificarEscola, async (req, res) => {
   const { turma_id, aluno_id, ano } = req.body;
@@ -324,7 +367,6 @@ router.post("/gerar-aluno", verificarEscola, async (req, res) => {
   }
 
   try {
-    // 1) Confere turma x escola
     const [[turma]] = await pool.query(
       "SELECT id FROM turmas WHERE id = ? AND escola_id = ?",
       [turma_id, escola_id]
@@ -335,11 +377,9 @@ router.post("/gerar-aluno", verificarEscola, async (req, res) => {
       });
     }
 
-    // 2) Token do header
     const authHeader = req.headers.authorization || "";
     const token = authHeader.replace(/^Bearer\s+/i, "");
 
-    // 3) URL de impressão com aluno_id
     const requestOrigin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : null);
     const finalBaseUrl = process.env.PRINT_BASE_URL || requestOrigin || BASE_URL;
     const anoParam = ano ? `&ano=${encodeURIComponent(ano)}` : "";
@@ -347,38 +387,18 @@ router.post("/gerar-aluno", verificarEscola, async (req, res) => {
       turma_id
     )}&aluno_id=${encodeURIComponent(aluno_id)}&secret=${encodeURIComponent(PRINT_SECRET)}${anoParam}`;
 
-    let browser;
-    try {
-      browser = await launchBrowser();
-      const page = await browser.newPage();
+    const pdfBuffer = await renderBoletimPdf({ url, token, escola_id });
 
-      await page.addInitScript(({ token, escola_id }) => {
-        try {
-          localStorage.setItem("token", token || "");
-          if (escola_id) localStorage.setItem("escola_id", String(escola_id));
-        } catch (e) {
-        }
-      }, { token, escola_id });
-
-      await enablePrintMedia(page);
-      await robustGoto(page, url);
-      await waitRenderComplete(page);
-      await enablePrintMedia(page);
-
-      const pdfBuffer = await makePDF(page);
-
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-          "Content-Disposition",
-          `attachment; filename=Boletim_${aluno_id}.pdf`
-      );
-      res.send(pdfBuffer);
-    } finally {
-      if (browser) await browser.close();
-    }
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename=Boletim_${aluno_id}.pdf`
+    );
+    return res.send(pdfBuffer);
   } catch (error) {
     console.error("Erro ao gerar PDF de aluno com Playwright:", error);
-    return res.status(500).json({ error: "Erro ao gerar PDF do aluno", message: error.message, stack: error.stack });
+    const status = error?.statusCode || 500;
+    return res.status(status).json({ error: "Erro ao gerar PDF do aluno", message: error.message });
   }
 });
 
