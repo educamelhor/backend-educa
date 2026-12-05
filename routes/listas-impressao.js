@@ -1232,6 +1232,550 @@ router.get("/notas-faltantes/:turmaId", async (req, res) => {
   }
 });
 
+function normTextoSimples(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+}
+
+function extrairChaveSerie(serieOuNome) {
+  const txt = normTextoSimples(serieOuNome).replace(/[º°ª]/g, " ");
+  const mSerie = txt.match(/\b([1-3])\s*serie\b/);
+  if (mSerie) return `${mSerie[1]}_serie`;
+  const mAno = txt.match(/\b([1-9])\s*ano\b/);
+  if (mAno) return `${mAno[1]}_ano`;
+  return txt.replace(/\s+/g, "_");
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// LISTA DE RANKING (A4 RETRATO — TURNO / SÉRIE / TURMA • BIMESTRE OU ANUAL)
+// GET /api/listas-impressao/ranking
+// ══════════════════════════════════════════════════════════════════════════
+router.get("/ranking", async (req, res) => {
+  try {
+    const escola_id = req.user?.escola_id;
+    const {
+      turno: turnoParam,
+      serie: serieParam,
+      turma_id: turmaIdParam,
+      periodo: periodoParam,
+      bimestre: bimestreLegadoParam,
+      ano: anoParam,
+      data: dataParam,
+      titulo: tituloParam,
+    } = req.query;
+
+    const anoLetivo = Number(anoParam) || anoLetivoPadrao();
+    const periodoRaw = String(periodoParam || bimestreLegadoParam || "").trim();
+    const isAnual = /anual|acumulado/i.test(periodoRaw);
+    const bimestreNum = isAnual
+      ? null
+      : periodoRaw
+      ? extrairNumeroBimestre(periodoRaw)
+      : await obterBimestreAtualEscola(escola_id, anoLetivo);
+    const periodoLabel = isAnual ? "Acumulado Anual" : `${bimestreNum}º Bimestre`;
+
+    const dataAplicacao =
+      dataParam ||
+      new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+    const dataFormatada = fmtDataBr(dataAplicacao);
+
+    // ── 1) Dados da escola ──
+    const [[escola]] = await pool.query(
+      "SELECT id, nome, apelido, endereco, cidade, estado FROM escolas WHERE id = ?",
+      [escola_id]
+    );
+
+    // ── 2) Resolver turmas do escopo (Turma > Série > Turno) ──
+    const [todasTurmasAno] = await pool.query(
+      "SELECT id, nome, turno, serie, etapa, ano FROM turmas WHERE escola_id = ? AND ano = ? ORDER BY serie ASC, nome ASC",
+      [escola_id, anoLetivo]
+    );
+
+    let turmasAlvo = todasTurmasAno;
+    if (turmaIdParam) {
+      turmasAlvo = todasTurmasAno.filter((t) => Number(t.id) === Number(turmaIdParam));
+    } else {
+      if (turnoParam) {
+        const turnoNorm = normTextoSimples(turnoParam);
+        turmasAlvo = turmasAlvo.filter((t) => normTextoSimples(t.turno) === turnoNorm);
+      }
+      if (serieParam) {
+        const chaveAlvo = extrairChaveSerie(serieParam);
+        turmasAlvo = turmasAlvo.filter(
+          (t) => extrairChaveSerie(t.serie || t.nome) === chaveAlvo
+        );
+      }
+    }
+
+    if (!turmasAlvo.length) {
+      return res.status(404).json({ error: "Nenhuma turma encontrada para o filtro selecionado." });
+    }
+
+    const turnoDisplay = turnoParam || turmasAlvo[0]?.turno || "—";
+    const serieDisplay = serieParam || turmasAlvo[0]?.serie || "—";
+    const isEscopoTurma = Boolean(turmaIdParam) && turmasAlvo.length === 1;
+    const isEscopoSerie = !isEscopoTurma && Boolean(serieParam);
+
+    const escopoCurto = isEscopoTurma
+      ? turmasAlvo[0].nome
+      : isEscopoSerie
+      ? `${String(serieDisplay).toUpperCase()} — ${String(turnoDisplay).toUpperCase()}`
+      : `TURNO ${String(turnoDisplay).toUpperCase()}`;
+
+    const escopoDetalhe = isEscopoTurma
+      ? turmasAlvo[0].nome
+      : isEscopoSerie
+      ? `${serieDisplay} (${turmasAlvo.length} turma${turmasAlvo.length !== 1 ? "s" : ""})`
+      : `${turnoDisplay} (${turmasAlvo.length} turma${turmasAlvo.length !== 1 ? "s" : ""})`;
+
+    const titulo =
+      tituloParam && String(tituloParam).trim()
+        ? String(tituloParam).trim().toUpperCase()
+        : `LISTA DE RANKING — ${escopoCurto}`;
+
+    // ── 3) Sincronizar Diário -> Boletim em lote ──
+    if (isEscopoTurma) {
+      await reconciliarNotasComModulacao(pool, escola_id, {
+        turma_id: Number(turmasAlvo[0].id),
+      }).catch(() => {});
+      await sincronizarDiarioParaBoletim(pool, escola_id, {
+        ano: anoLetivo,
+        turma_id: Number(turmasAlvo[0].id),
+        bimestre: isAnual ? null : bimestreNum,
+      }).catch(() => {});
+    } else {
+      await sincronizarDiarioParaBoletim(pool, escola_id, {
+        ano: anoLetivo,
+        bimestre: isAnual ? null : bimestreNum,
+      }).catch(() => {});
+    }
+
+    // ── 4) Buscar alunos ativos das turmas do escopo (consulta única) ──
+    const turmaIds = turmasAlvo.map((t) => Number(t.id));
+    const [alunosRaw] = await pool.query(
+      `SELECT a.id, a.codigo, a.estudante, m.turma_id, t.nome AS turma_nome, t.serie AS turma_serie, t.turno AS turma_turno
+         FROM matriculas m
+         INNER JOIN alunos a ON a.id = m.aluno_id
+         INNER JOIN turmas t ON t.id = m.turma_id
+        WHERE m.escola_id = ?
+          AND m.ano_letivo = ?
+          AND m.turma_id IN (?)
+          AND (m.status IS NULL OR UPPER(m.status) NOT IN ('INATIVO', 'INATIVA', 'EXCLUIDO', 'TRANSFERIDO'))
+        ORDER BY a.estudante ASC`,
+      [escola_id, anoLetivo, turmaIds]
+    );
+
+    const alunosMap = new Map();
+    for (const row of alunosRaw) {
+      const aid = Number(row.id);
+      if (!alunosMap.has(aid)) {
+        alunosMap.set(aid, {
+          id: aid,
+          codigo: row.codigo || "—",
+          estudante: row.estudante || "—",
+          turma_id: row.turma_id,
+          turma_nome: row.turma_nome || "—",
+          turma_serie: row.turma_serie || "",
+          turma_turno: row.turma_turno || "",
+        });
+      }
+    }
+    const alunos = [...alunosMap.values()];
+
+    if (alunos.length === 0) {
+      return res.status(404).json({ error: "Nenhum estudante matriculado encontrado para o filtro selecionado." });
+    }
+
+    // ── 5) Agregar notas deduplicadas por (aluno_id, disciplina_canonica, bimestre) em consulta única ──
+    const alunoIds = alunos.map((a) => a.id);
+    const notasParams = isAnual ? [alunoIds, anoLetivo] : [alunoIds, anoLetivo, bimestreNum];
+    const [notasAgr] = await pool.query(
+      `SELECT n.aluno_id,
+              UPPER(TRIM(d.nome)) AS disc_chave,
+              n.bimestre,
+              MAX(n.nota) AS nota
+         FROM notas n
+         INNER JOIN disciplinas d ON d.id = n.disciplina_id
+        WHERE n.aluno_id IN (?)
+          AND n.ano = ?
+          AND n.nota IS NOT NULL
+          ${isAnual ? "" : "AND n.bimestre = ?"}
+        GROUP BY n.aluno_id, UPPER(TRIM(d.nome)), n.bimestre`,
+      notasParams
+    );
+
+    const statsPorAluno = new Map();
+    for (const aid of alunoIds) {
+      statsPorAluno.set(aid, { soma: 0, qtd: 0 });
+    }
+    for (const r of notasAgr) {
+      const st = statsPorAluno.get(Number(r.aluno_id));
+      if (!st) continue;
+      const val = Number(r.nota);
+      if (!Number.isNaN(val)) {
+        st.soma += val;
+        st.qtd += 1;
+      }
+    }
+
+    // ── 6) Ordenar e calcular posição oficial de Ranking (empate técnico compartilha posição) ──
+    const comNotas = [];
+    const semNotas = [];
+    for (const a of alunos) {
+      const st = statsPorAluno.get(a.id) || { soma: 0, qtd: 0 };
+      if (st.qtd > 0) {
+        const pontos = Math.round(st.soma * 100) / 100;
+        const media = Math.round((st.soma / st.qtd) * 100) / 100;
+        comNotas.push({ ...a, hasNotas: true, pontos, media, qtdNotas: st.qtd });
+      } else {
+        semNotas.push({ ...a, hasNotas: false, pontos: 0, media: 0, qtdNotas: 0, posicao: null });
+      }
+    }
+
+    comNotas.sort((a, b) => {
+      if (Math.abs(b.pontos - a.pontos) >= 0.005) return b.pontos - a.pontos;
+      if (Math.abs(b.media - a.media) >= 0.005) return b.media - a.media;
+      return String(a.estudante).localeCompare(String(b.estudante), "pt-BR");
+    });
+
+    for (let i = 0; i < comNotas.length; i++) {
+      if (i > 0 && Math.abs(comNotas[i].pontos - comNotas[i - 1].pontos) < 0.005) {
+        comNotas[i].posicao = comNotas[i - 1].posicao;
+      } else {
+        comNotas[i].posicao = i + 1;
+      }
+    }
+
+    semNotas.sort((a, b) => String(a.estudante).localeCompare(String(b.estudante), "pt-BR"));
+    const classificados = [...comNotas, ...semNotas];
+
+    // ── 7) Logos institucionais ──
+    const { logoLeft, logoRight, hasLogoLeft, hasLogoRight } = await getEscolaLogos(escola_id);
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 8) GERAÇÃO DO PDF PREMIUM A4 RETRATO
+    // ══════════════════════════════════════════════════════════════════════
+    const L = 36;
+    const R = 36;
+    const PAGE_W = 595.28;
+    const PAGE_H = 841.89;
+    const PW = PAGE_W - L - R; // 523.28 pt
+    const FOOTER_Y = PAGE_H - 24;
+    const MAX_Y = FOOTER_Y - 12;
+
+    const COR_AZUL = "#1e3a5f";
+    const COR_DOURADO = "#b8860b";
+    const COR_CINZA = "#555555";
+    const COR_VERDE = "#166534";
+    const COR_VERDE_BG = "#dcfce7";
+    const COR_VERMELHO = "#991b1b";
+    const COR_VERMELHO_BG = "#fee2e2";
+
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 28, bottom: 0, left: L, right: R },
+      bufferPages: true,
+      info: {
+        Title: `${titulo} — ${periodoLabel} (${anoLetivo})`,
+        Author: "EDUCA.MELHOR — Sistema Educacional",
+        Subject: "Lista Oficial de Ranking",
+      },
+    });
+
+    const pdfChunks = [];
+    const passThrough = new PassThrough();
+    passThrough.on("data", (c) => pdfChunks.push(c));
+    doc.pipe(passThrough);
+
+    const drawHeaderRetrato = () => {
+      const headerTop = 28;
+      const logoSize = 54;
+
+      if (hasLogoLeft && logoLeft) doc.image(logoLeft, L, headerTop, { width: logoSize, height: logoSize });
+      if (hasLogoRight && logoRight) doc.image(logoRight, L + PW - logoSize, headerTop, { width: logoSize, height: logoSize });
+
+      const hx = L + logoSize + 8;
+      const hw = PW - (logoSize + 8) * 2;
+
+      doc.font("Helvetica-Bold").fontSize(9).fillColor(COR_AZUL)
+        .text("SECRETARIA DE ESTADO DE EDUCAÇÃO DO DISTRITO FEDERAL", hx, headerTop + 3, { width: hw, align: "center" });
+      doc.font("Helvetica-Bold").fontSize(8.5).fillColor(COR_AZUL)
+        .text(`COORDENAÇÃO REGIONAL DE ENSINO DE ${(escola?.cidade || "PLANALTINA").toUpperCase()}`, hx, doc.y + 1, { width: hw, align: "center" });
+      const nomeCompleto = escola?.apelido ? `${escola.nome} — ${escola.apelido}` : (escola?.nome || "");
+      doc.font("Helvetica-Bold").fontSize(9).fillColor(COR_AZUL)
+        .text(nomeCompleto.toUpperCase(), hx, doc.y + 1, { width: hw, align: "center" });
+      doc.font("Helvetica").fontSize(7.5).fillColor(COR_CINZA)
+        .text(escola?.endereco || "", hx, doc.y + 1, { width: hw, align: "center" });
+
+      doc.y = Math.max(doc.y + 5, headerTop + logoSize + 4);
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_DOURADO).lineWidth(2).stroke();
+      doc.y += 3;
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_AZUL).lineWidth(0.8).stroke();
+      doc.y += 8;
+    };
+
+    drawHeaderRetrato();
+
+    // Título principal
+    doc.font("Helvetica-Bold").fontSize(13).fillColor(COR_AZUL)
+      .text(titulo, L, doc.y, { width: PW, align: "center" });
+    doc.y += 4;
+    doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor("#cccccc").lineWidth(0.5).stroke();
+    doc.y += 6;
+
+    // Faixa de identificação institucional (#f0f4ff)
+    const infoY = doc.y;
+    const infoH = 20;
+    doc.roundedRect(L, infoY, PW, infoH, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+
+    const infoCols = [
+      { label: isEscopoTurma ? "Turma:" : isEscopoSerie ? "Série:" : "Escopo:", value: escopoDetalhe },
+      { label: "Turno:", value: String(turnoDisplay) },
+      { label: "Período:", value: periodoLabel },
+      { label: "Data:", value: dataFormatada },
+      { label: "Estudantes:", value: String(classificados.length) },
+    ];
+    const infoColW = PW / infoCols.length;
+    infoCols.forEach((col, i) => {
+      const cx = L + infoColW * i + 5;
+      doc.font("Helvetica-Bold").fontSize(6.8).fillColor(COR_AZUL)
+        .text(col.label, cx, infoY + 6, { width: infoColW - 8, lineBreak: false, continued: true });
+      doc.font("Helvetica").fontSize(6.8).fillColor("#334155")
+        .text(` ${col.value}`, { lineBreak: false });
+    });
+    doc.y = infoY + infoH + 7;
+
+    // Cards de estatísticas resumo
+    const maiorPontuacao = comNotas.length > 0 ? comNotas[0].pontos : 0;
+    const mediaPontosEscopo = comNotas.length > 0
+      ? comNotas.reduce((acc, r) => acc + r.pontos, 0) / comNotas.length
+      : 0;
+    const mediaGeralNotas = comNotas.length > 0
+      ? comNotas.reduce((acc, r) => acc + r.media, 0) / comNotas.length
+      : 0;
+    const qtdMediaAprov = comNotas.filter((r) => r.media >= 5.0).length;
+    const pctAprov = comNotas.length > 0 ? Math.round((qtdMediaAprov / comNotas.length) * 100) : 0;
+
+    const statY = doc.y;
+    const statH = 23;
+    const statW = PW / 5;
+    const statsCards = [
+      { label: "Avaliados", value: `${comNotas.length}/${classificados.length}`, cor: COR_AZUL, bg: "#f0f4ff", border: "#c7d2fe" },
+      { label: "1º Lugar (Pontos)", value: comNotas.length ? maiorPontuacao.toFixed(1) : "—", cor: "#92400e", bg: "#fef3c7", border: "#fcd34d" },
+      { label: "Média de Pontos", value: comNotas.length ? mediaPontosEscopo.toFixed(1) : "—", cor: COR_AZUL, bg: "#f0f4ff", border: "#c7d2fe" },
+      { label: "Média Geral", value: comNotas.length ? mediaGeralNotas.toFixed(1) : "—", cor: COR_VERDE, bg: COR_VERDE_BG, border: "#86efac" },
+      { label: "Média >= 5,0", value: comNotas.length ? `${qtdMediaAprov} (${pctAprov}%)` : "—", cor: COR_VERDE, bg: COR_VERDE_BG, border: "#86efac" },
+    ];
+    statsCards.forEach((s, i) => {
+      const sx = L + statW * i + (i > 0 ? 3 : 0);
+      const sw = statW - (i > 0 ? 3 : 0);
+      doc.roundedRect(sx, statY, sw, statH, 3).fillAndStroke(s.bg, s.border);
+      doc.font("Helvetica").fontSize(6).fillColor(s.cor)
+        .text(s.label, sx + 2, statY + 3, { width: sw - 4, align: "center", lineBreak: false });
+      doc.font("Helvetica-Bold").fontSize(8.8).fillColor(s.cor)
+        .text(s.value, sx + 2, statY + 10.5, { width: sw - 4, align: "center", lineBreak: false });
+    });
+    doc.y = statY + statH + 9;
+
+    // ── Configuração das colunas da Tabela de Ranking ──
+    const COL_POS_W = 38;
+    const COL_RE_W = 50;
+    const COL_TURMA_W = 68;
+    const COL_PONTOS_W = 54;
+    const COL_MEDIA_W = 52;
+    const COL_NOME_W = PW - COL_POS_W - COL_RE_W - COL_TURMA_W - COL_PONTOS_W - COL_MEDIA_W;
+    const TH = 17;
+    const TR = 18;
+
+    const drawRankingTableHeader = (y) => {
+      doc.rect(L, y, PW, TH).fill(COR_AZUL);
+      let tx = L;
+      [
+        { text: "POS.", w: COL_POS_W, align: "center" },
+        { text: "RE", w: COL_RE_W, align: "center" },
+        { text: "ESTUDANTE", w: COL_NOME_W, align: "left" },
+        { text: "TURMA", w: COL_TURMA_W, align: "center" },
+        { text: "PONTOS", w: COL_PONTOS_W, align: "center" },
+        { text: "MÉDIA", w: COL_MEDIA_W, align: "center" },
+      ].forEach((col) => {
+        doc.font("Helvetica-Bold").fontSize(7.2).fillColor("#ffffff")
+          .text(col.text, tx + 3, y + 4.8, { width: col.w - 6, align: col.align, lineBreak: false });
+        tx += col.w;
+      });
+      doc.y = y + TH;
+    };
+
+    const abrirNovaPaginaRanking = () => {
+      doc.addPage();
+      drawHeaderRetrato();
+      const cY = doc.y;
+      doc.roundedRect(L, cY, PW, 16, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+      doc.font("Helvetica-Bold").fontSize(7.2).fillColor(COR_AZUL)
+        .text(`${titulo} (Continuação)`, L + 8, cY + 4.2, { lineBreak: false });
+      doc.font("Helvetica").fontSize(6.8).fillColor("#475569")
+        .text(`${periodoLabel}  •  Ano Letivo ${anoLetivo}`, L, cY + 4.5, { width: PW - 8, align: "right", lineBreak: false });
+      doc.y = cY + 20;
+      drawRankingTableHeader(doc.y);
+    };
+
+    drawRankingTableHeader(doc.y);
+
+    classificados.forEach((r, i) => {
+      if (doc.y + TR > MAX_Y) {
+        abrirNovaPaginaRanking();
+      }
+
+      const rowY = doc.y;
+      const isTop1 = r.hasNotas && r.posicao === 1;
+      const isTop2 = r.hasNotas && r.posicao === 2;
+      const isTop3 = r.hasNotas && r.posicao === 3;
+      const isPodium = isTop1 || isTop2 || isTop3;
+
+      // Fundo da linha (destaque sutil dourado no 1º lugar, zebrado nas demais)
+      if (isTop1) {
+        doc.rect(L, rowY, PW, TR).fill("#fffbeb");
+      } else if (i % 2 === 0) {
+        doc.rect(L, rowY, PW, TR).fill("#f8fafc");
+      }
+
+      doc.moveTo(L, rowY + TR).lineTo(L + PW, rowY + TR).strokeColor("#e2e8f0").lineWidth(0.35).stroke();
+
+      // Divisórias verticais sutis
+      let bx = L;
+      [COL_POS_W, COL_RE_W, COL_NOME_W, COL_TURMA_W, COL_PONTOS_W].forEach((w) => {
+        bx += w;
+        doc.moveTo(bx, rowY).lineTo(bx, rowY + TR).strokeColor("#e2e8f0").lineWidth(0.3).stroke();
+      });
+
+      const cy = rowY + 5.2;
+
+      // 1) Posição (badge especial para Top 1, 2, 3)
+      if (!r.hasNotas) {
+        doc.font("Helvetica").fontSize(7.5).fillColor("#94a3b8")
+          .text("—", L, cy, { width: COL_POS_W, align: "center", lineBreak: false });
+      } else if (isPodium) {
+        const podCfg = isTop1
+          ? { bg: "#fef3c7", border: "#f59e0b", cor: "#92400e" }
+          : isTop2
+          ? { bg: "#e2e8f0", border: "#94a3b8", cor: "#1e293b" }
+          : { bg: "#ffedd5", border: "#fb923c", cor: "#9a3412" };
+        doc.roundedRect(L + 5, rowY + 2.5, COL_POS_W - 10, TR - 5, 3).fillAndStroke(podCfg.bg, podCfg.border);
+        doc.font("Helvetica-Bold").fontSize(7.8).fillColor(podCfg.cor)
+          .text(`${r.posicao}º`, L + 5, rowY + 5, { width: COL_POS_W - 10, align: "center", lineBreak: false });
+      } else {
+        doc.font("Helvetica-Bold").fontSize(7.5).fillColor(COR_AZUL)
+          .text(`${r.posicao}º`, L, cy, { width: COL_POS_W, align: "center", lineBreak: false });
+      }
+
+      // 2) RE
+      const xRe = L + COL_POS_W;
+      doc.font("Helvetica-Bold").fontSize(7.3).fillColor(COR_AZUL)
+        .text(String(r.codigo || "—"), xRe + 2, cy, { width: COL_RE_W - 4, align: "center", lineBreak: false });
+
+      // 3) Estudante
+      const xNome = xRe + COL_RE_W;
+      doc.font(isPodium ? "Helvetica-Bold" : "Helvetica").fontSize(8).fillColor(isTop1 ? "#78350f" : "#1e293b")
+        .text(String(r.estudante || "—").toUpperCase(), xNome + 5, cy, {
+          width: COL_NOME_W - 10,
+          lineBreak: false,
+          ellipsis: true,
+        });
+
+      // 4) Turma
+      const xTurma = xNome + COL_NOME_W;
+      doc.font("Helvetica").fontSize(7.1).fillColor("#475569")
+        .text(String(r.turma_nome || "—"), xTurma + 2, cy, {
+          width: COL_TURMA_W - 4,
+          align: "center",
+          lineBreak: false,
+          ellipsis: true,
+        });
+
+      // 5) Pontos
+      const xPontos = xTurma + COL_TURMA_W;
+      const pPillX = xPontos + 4;
+      const pPillW = COL_PONTOS_W - 8;
+      doc.roundedRect(pPillX, rowY + 3, pPillW, TR - 6, 3).fill(r.hasNotas ? "#eff6ff" : "#f1f5f9");
+      doc.font("Helvetica-Bold").fontSize(8).fillColor(r.hasNotas ? "#1d4ed8" : "#94a3b8")
+        .text(r.hasNotas ? r.pontos.toFixed(1) : "—", pPillX, rowY + 5, { width: pPillW, align: "center", lineBreak: false });
+
+      // 6) Média
+      const xMedia = xPontos + COL_PONTOS_W;
+      const mPillX = xMedia + 4;
+      const mPillW = COL_MEDIA_W - 8;
+      const aprov = r.media >= 5.0;
+      const mBg = r.hasNotas ? (aprov ? COR_VERDE_BG : COR_VERMELHO_BG) : "#f1f5f9";
+      const mCor = r.hasNotas ? (aprov ? COR_VERDE : COR_VERMELHO) : "#94a3b8";
+      doc.roundedRect(mPillX, rowY + 3, mPillW, TR - 6, 3).fill(mBg);
+      doc.font("Helvetica-Bold").fontSize(8).fillColor(mCor)
+        .text(r.hasNotas ? r.media.toFixed(1) : "—", mPillX, rowY + 5, { width: mPillW, align: "center", lineBreak: false });
+
+      doc.y = rowY + TR;
+    });
+
+    // Borda inferior da tabela
+    doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_AZUL).lineWidth(1).stroke();
+    doc.y += 14;
+
+    // Assinaturas institucionais
+    if (doc.y + 60 > MAX_Y) {
+      doc.addPage();
+      drawHeaderRetrato();
+      doc.y += 10;
+    }
+    const sigW = 185;
+    const sigLineY = doc.y + 28;
+    const sigNames = ["Direção / Coordenação Pedagógica", "Secretaria Escolar"];
+    [L + 20, L + PW - sigW - 20].forEach((sx, idx) => {
+      doc.moveTo(sx, sigLineY).lineTo(sx + sigW, sigLineY).strokeColor("#334155").lineWidth(0.5).stroke();
+      doc.font("Helvetica").fontSize(8).fillColor("#475569")
+        .text(sigNames[idx], sx, sigLineY + 3, { width: sigW, align: "center", lineBreak: false });
+    });
+
+    // Rodapés numerados "Página X de Y"
+    const range = doc.bufferedPageRange();
+    for (let i = range.start; i < range.start + range.count; i++) {
+      doc.switchToPage(i);
+      doc.moveTo(L, FOOTER_Y - 3).lineTo(L + PW, FOOTER_Y - 3).strokeColor("#cbd5e1").lineWidth(0.4).stroke();
+      doc.font("Helvetica").fontSize(6.5).fillColor("#64748b")
+        .text(
+          `${titulo} • ${periodoLabel} (${anoLetivo}) • Documento gerado pelo EDUCA.MELHOR • Página ${i + 1} de ${range.count}`,
+          L,
+          FOOTER_Y,
+          { width: PW, align: "center", lineBreak: false }
+        );
+    }
+
+    const ended = new Promise((resolve) => passThrough.on("end", resolve));
+    doc.end();
+    await ended;
+
+    const pdfBuffer = Buffer.concat(pdfChunks);
+    const slugEscopo = String(escopoCurto || "ranking")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\s+/g, "_")
+      .replace(/[^a-zA-Z0-9_-]/g, "");
+    const slugPeriodo = isAnual ? "anual" : `${bimestreNum}bim`;
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="lista_ranking_${slugEscopo}_${slugPeriodo}_${anoLetivo}.pdf"`
+    );
+    res.setHeader("Content-Length", pdfBuffer.length);
+    return res.end(pdfBuffer);
+  } catch (err) {
+    console.error("[LISTA-RANKING] Erro ao gerar PDF:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: "Erro ao gerar Lista de Ranking." });
+    }
+  }
+});
+
 // ── Rota principal: GET /api/listas-impressao/:turmaId ──────────────────
 // Query params:
 //   tipo:   assinatura_prova | chamada | assinatura_geral | branco
