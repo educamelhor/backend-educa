@@ -6,11 +6,18 @@
 
 import { Router } from "express";
 import PDFDocument from "pdfkit";
+import { PassThrough } from "stream";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { existsSync } from "fs";
 import pool from "../db.js";
 import { getEscolaLogos } from "../utils/logoHelper.js";
+import {
+  reconciliarNotasComModulacao,
+  sincronizarDiarioParaBoletim,
+  consolidarNotasDaTurma,
+  consolidarRegistrosNotasTurma,
+} from "../utils/disciplinasHelper.js";
 
 const router = Router();
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -20,6 +27,221 @@ function anoLetivoPadrao() {
   const hoje = new Date();
   const mes = hoje.getMonth() + 1;
   return mes <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
+}
+
+function bimestreCalendarioPadrao() {
+  const m = new Date().getMonth() + 1;
+  if (m === 4 || m === 5) return 1;
+  if (m === 6 || m === 7 || m === 8) return 2;
+  if (m === 9 || m === 10) return 3;
+  if (m === 11 || m === 12) return 4;
+  return 1;
+}
+
+function extrairNumeroBimestre(bimRaw, fallbackNum = bimestreCalendarioPadrao()) {
+  const m = String(bimRaw || "").match(/([1-4])/);
+  return m ? Number(m[1]) : fallbackNum;
+}
+
+async function obterBimestreAtualEscola(escola_id, anoLetivo = anoLetivoPadrao()) {
+  const fallback = bimestreCalendarioPadrao();
+  if (!escola_id) return fallback;
+  try {
+    const [rows] = await pool.query(
+      `SELECT numero,
+              DATE_FORMAT(data_inicio, '%Y-%m-%d') AS data_inicio,
+              DATE_FORMAT(data_fim, '%Y-%m-%d') AS data_fim
+         FROM governanca_ano_letivo_periodos
+        WHERE escola_id = ? AND ano_letivo = ? AND tipo = 'bimestre'
+        ORDER BY numero ASC`,
+      [escola_id, anoLetivo]
+    );
+    if (!rows || rows.length === 0) return fallback;
+
+    const hojeIso = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+    }).format(new Date());
+
+    const vigente = rows.find(
+      (r) => r.data_inicio && r.data_fim && hojeIso >= r.data_inicio && hojeIso <= r.data_fim
+    );
+    if (vigente && Number(vigente.numero) >= 1 && Number(vigente.numero) <= 4) {
+      return Number(vigente.numero);
+    }
+
+    const iniciados = rows.filter((r) => r.data_inicio && hojeIso >= r.data_inicio);
+    if (iniciados.length > 0) {
+      const ultimo = Number(iniciados[iniciados.length - 1].numero);
+      if (ultimo >= 1 && ultimo <= 4) return ultimo;
+    }
+  } catch {
+    // Fallback silencioso para calendário padrão se a tabela não existir ou oscilar
+  }
+  return fallback;
+}
+
+function calcularPontosFaltantesPdf(media, soma) {
+  if (media === null || media === undefined || Number.isNaN(Number(media))) return null;
+  if (Number(media) >= 5.0) return 0;
+  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : Number(media) * 4;
+  const faltam = Math.max(0, 20.0 - somaAtual);
+  return Number(faltam.toFixed(1));
+}
+
+function drawCheckmarkPdf(doc, x, y, size = 7.5, color = "#15803d") {
+  doc.save();
+  doc.lineWidth(1.5).strokeColor(color).lineCap("round").lineJoin("round");
+  doc
+    .moveTo(x, y + size * 0.52)
+    .lineTo(x + size * 0.36, y + size * 0.88)
+    .lineTo(x + size, y + size * 0.16)
+    .stroke();
+  doc.restore();
+}
+
+function drawGoldMedalPdf(doc, cx, cy, r = 3.2) {
+  doc.save();
+  doc.circle(cx, cy, r).fillAndStroke("#facc15", "#ca8a04");
+  doc.circle(cx, cy, r * 0.45).fill("#fef08a");
+  doc.restore();
+}
+
+async function consolidarNotasAteBimestre(poolDb, { escola_id, turma_id, alunoIds, ano, bimestreAte }) {
+  if (!alunoIds || alunoIds.length === 0) {
+    return { disciplinas: [], mediasMap: {}, somasMap: {} };
+  }
+
+  if (!bimestreAte || Number(bimestreAte) >= 4) {
+    let res = await consolidarNotasDaTurma(poolDb, {
+      escola_id,
+      turma_id,
+      alunoIds,
+      ano,
+      incluirModulacaoSemNota: false,
+    });
+    if (!res.disciplinas || res.disciplinas.length === 0) {
+      res = await consolidarNotasDaTurma(poolDb, {
+        escola_id,
+        turma_id,
+        alunoIds,
+        ano,
+        incluirModulacaoSemNota: true,
+      });
+    }
+    return res;
+  }
+
+  const placeholders = alunoIds.map(() => "?").join(",");
+  const paramsNotas = [...alunoIds, ano, Number(bimestreAte)];
+
+  const queryCatalogo = async () => {
+    try {
+      const [rows] = await poolDb.query(
+        `SELECT id, nome, nome_oficial, abreviatura, mesclada_em, escola_id FROM disciplinas WHERE escola_id = ?`,
+        [escola_id]
+      );
+      return rows;
+    } catch {
+      const [rows] = await poolDb.query(
+        `SELECT id, nome, nome_oficial, abreviatura, NULL AS mesclada_em, escola_id FROM disciplinas WHERE escola_id = ?`,
+        [escola_id]
+      );
+      return rows;
+    }
+  };
+
+  const queryModulacao = async () => {
+    try {
+      const [rows] = await poolDb.query(
+        `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.mesclada_em, d.escola_id
+           FROM modulacao mo
+           JOIN disciplinas d ON d.id = mo.disciplina_id
+          WHERE mo.turma_id = ? AND mo.escola_id = ?`,
+        [turma_id, escola_id]
+      );
+      return rows;
+    } catch {
+      return [];
+    }
+  };
+
+  const queryCargas = async () => {
+    try {
+      const [rows] = await poolDb.query(
+        `SELECT DISTINCT d.id, d.nome, d.nome_oficial, d.abreviatura, d.mesclada_em, d.escola_id
+           FROM turma_cargas tc
+           JOIN disciplinas d ON d.id = tc.disciplina_id
+          WHERE tc.turma_id = ? AND d.escola_id = ?`,
+        [turma_id, escola_id]
+      );
+      return rows;
+    } catch {
+      return [];
+    }
+  };
+
+  const queryNotasAte = async () => {
+    try {
+      const [rows] = await poolDb.query(
+        `SELECT n.id, n.escola_id AS nota_escola_id, n.aluno_id, n.bimestre, n.disciplina_id,
+                n.nota, n.faltas, n.data_lancamento,
+                d.nome AS disc_nome, d.nome_oficial AS disc_nome_oficial,
+                d.abreviatura AS disc_abreviatura, d.mesclada_em AS disc_mesclada_em,
+                d.escola_id AS disc_escola_id
+           FROM notas n
+           JOIN disciplinas d ON d.id = n.disciplina_id
+          WHERE n.aluno_id IN (${placeholders})
+            AND n.ano = ?
+            AND n.nota IS NOT NULL
+            AND n.bimestre <= ?`,
+        paramsNotas
+      );
+      return rows;
+    } catch {
+      const [rows] = await poolDb.query(
+        `SELECT n.id, n.escola_id AS nota_escola_id, n.aluno_id, n.bimestre, n.disciplina_id,
+                n.nota, n.faltas, n.data_lancamento,
+                d.nome AS disc_nome, d.nome_oficial AS disc_nome_oficial,
+                d.abreviatura AS disc_abreviatura, NULL AS disc_mesclada_em,
+                d.escola_id AS disc_escola_id
+           FROM notas n
+           JOIN disciplinas d ON d.id = n.disciplina_id
+          WHERE n.aluno_id IN (${placeholders})
+            AND n.ano = ?
+            AND n.nota IS NOT NULL
+            AND n.bimestre <= ?`,
+        paramsNotas
+      );
+      return rows;
+    }
+  };
+
+  const [catalogoEscola, modDiscs, cargasDiscs, rawNotas] = await Promise.all([
+    queryCatalogo(),
+    queryModulacao(),
+    queryCargas(),
+    queryNotasAte(),
+  ]);
+
+  let res = consolidarRegistrosNotasTurma({
+    escola_id,
+    catalogoEscola,
+    modDiscs,
+    cargasDiscs,
+    rawNotas,
+    incluirModulacaoSemNota: false,
+  });
+  if (!res.disciplinas || res.disciplinas.length === 0) {
+    res = consolidarRegistrosNotasTurma({
+      escola_id,
+      catalogoEscola,
+      modDiscs,
+      cargasDiscs,
+      rawNotas,
+      incluirModulacaoSemNota: true,
+    });
+  }
+  return res;
 }
 
 function fmtDataBr(iso) {
@@ -88,7 +310,9 @@ router.get("/por-turno/:turno", async (req, res) => {
       ? tituloParam.toUpperCase()
       : TITULOS_PADRAO[tipo] || "LISTA PARA IMPRESSÃO";
 
-    const dataAplicacao = dataParam || new Date().toISOString().slice(0, 10);
+    const dataAplicacao =
+      dataParam ||
+      new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
     const dataFormatada = fmtDataBr(dataAplicacao);
     const qtdLinhas = Number(linhasParam) || 30;
 
@@ -547,6 +771,465 @@ router.get("/por-turno/:turno", async (req, res) => {
   }
 });
 
+// ══════════════════════════════════════════════════════════════════════════
+// GET /api/listas-impressao/bimestre-atual
+// Retorna o bimestre atual da escola (via Governança ou fallback calendário)
+// ══════════════════════════════════════════════════════════════════════════
+router.get("/bimestre-atual", async (req, res) => {
+  try {
+    const escola_id = req.user?.escola_id;
+    const ano = Number(req.query.ano) || anoLetivoPadrao();
+    const numero = await obterBimestreAtualEscola(escola_id, ano);
+    return res.json({
+      ok: true,
+      numero,
+      label: `${numero}º Bimestre`,
+      ano,
+    });
+  } catch (err) {
+    const fallback = bimestreCalendarioPadrao();
+    return res.json({
+      ok: true,
+      numero: fallback,
+      label: `${fallback}º Bimestre`,
+      ano: anoLetivoPadrao(),
+    });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// LISTA DE NOTAS FALTANTES (A4 PAISAGEM — CABEÇALHO PREMIUM + TABELA CONSELHO)
+// GET /api/listas-impressao/notas-faltantes/:turmaId
+// ══════════════════════════════════════════════════════════════════════════
+router.get("/notas-faltantes/:turmaId", async (req, res) => {
+  try {
+    const escola_id = req.user?.escola_id;
+    const { turmaId } = req.params;
+    const {
+      bimestre: bimestreParam,
+      ano: anoParam,
+      data: dataParam,
+      titulo: tituloParam,
+    } = req.query;
+
+    const anoLetivo = Number(anoParam) || anoLetivoPadrao();
+    const bimestreNum = bimestreParam
+      ? extrairNumeroBimestre(bimestreParam)
+      : await obterBimestreAtualEscola(escola_id, anoLetivo);
+    const bimestreLabel = `${bimestreNum}º Bimestre`;
+
+    const titulo = tituloParam && String(tituloParam).trim()
+      ? String(tituloParam).trim().toUpperCase()
+      : "LISTA DE NOTAS FALTANTES";
+
+    const dataAplicacao =
+      dataParam ||
+      new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+    const dataFormatada = fmtDataBr(dataAplicacao);
+
+    // ── 1) Dados da escola e da turma ──
+    const [[escola]] = await pool.query(
+      "SELECT id, nome, apelido, endereco, cidade, estado FROM escolas WHERE id = ?",
+      [escola_id]
+    );
+
+    const [[turma]] = await pool.query(
+      "SELECT id, nome, turno, ano, serie FROM turmas WHERE id = ? AND escola_id = ?",
+      [turmaId, escola_id]
+    );
+    if (!turma) {
+      return res.status(404).json({ error: "Turma não encontrada." });
+    }
+
+    // ── 2) Sincroniza notas do Diário e reconcilia modulação (mesmo motor do Conselho de Classe) ──
+    await reconciliarNotasComModulacao(pool, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
+    await sincronizarDiarioParaBoletim(pool, escola_id, { turma_id: Number(turmaId), ano: anoLetivo }).catch(() => {});
+
+    // ── 3) Alunos matriculados na turma (mesma consulta de Pedagógico -> Conselho -> Média Anual) ──
+    const [alunos] = await pool.query(
+      `SELECT DISTINCT a.id, a.estudante AS nome, a.codigo
+         FROM matriculas m
+         JOIN alunos a ON a.id = m.aluno_id
+        WHERE m.turma_id = ? AND m.escola_id = ? AND m.ano_letivo = ?
+        ORDER BY a.estudante ASC`,
+      [turmaId, escola_id, anoLetivo]
+    );
+
+    const alunoIds = alunos.map((a) => a.id);
+
+    // ── 4) Consolidação canônica de disciplinas, médias e somas até o bimestre selecionado ──
+    const { disciplinas, mediasMap, somasMap } = await consolidarNotasAteBimestre(pool, {
+      escola_id,
+      turma_id: Number(turmaId),
+      alunoIds,
+      ano: anoLetivo,
+      bimestreAte: bimestreNum,
+    });
+
+    // ── 5) Logos institucionais da escola ──
+    const { logoLeft, logoRight, hasLogoLeft, hasLogoRight } = await getEscolaLogos(escola_id);
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 6) GERAÇÃO DO PDF PREMIUM EM FORMATO PAISAGEM (A4 LANDSCAPE)
+    // ══════════════════════════════════════════════════════════════════════
+    const L = 28;
+    const R = 28;
+    const PAGE_W = 841.89;
+    const PAGE_H = 595.28;
+    const PW = PAGE_W - L - R; // 785.89 pt
+    const FOOTER_Y = PAGE_H - 19;
+    const CONTENT_MAX_Y = FOOTER_Y - 8;
+
+    const COR_AZUL = "#1e3a5f";
+    const COR_TABELA = "#1e3a8a";
+    const COR_DOURADO = "#b8860b";
+    const COR_CINZA = "#555555";
+
+    const doc = new PDFDocument({
+      size: "A4",
+      layout: "landscape",
+      margins: { top: 18, bottom: 0, left: L, right: R },
+      bufferPages: true,
+      info: {
+        Title: `${titulo} — ${turma.nome} — ${bimestreLabel} (${anoLetivo})`,
+        Author: "EDUCA.MELHOR — Sistema Educacional",
+        Subject: "Lista de Notas Faltantes (Meta 5,0)",
+      },
+    });
+
+    const chunks = [];
+    const passThrough = new PassThrough();
+    passThrough.on("data", (c) => chunks.push(c));
+    doc.pipe(passThrough);
+
+    const drawHeaderInstitucional = () => {
+      const headerTop = 18;
+      const logoSize = 48;
+
+      if (hasLogoLeft && logoLeft) {
+        doc.image(logoLeft, L, headerTop, { width: logoSize, height: logoSize });
+      }
+      if (hasLogoRight && logoRight) {
+        doc.image(logoRight, L + PW - logoSize, headerTop, { width: logoSize, height: logoSize });
+      }
+
+      const hx = L + logoSize + 10;
+      const hw = PW - (logoSize + 10) * 2;
+
+      doc.font("Helvetica-Bold").fontSize(9).fillColor(COR_AZUL)
+        .text("SECRETARIA DE ESTADO DE EDUCAÇÃO DO DISTRITO FEDERAL", hx, headerTop + 2, { width: hw, align: "center" });
+      doc.font("Helvetica-Bold").fontSize(8.5).fillColor(COR_AZUL)
+        .text(`COORDENAÇÃO REGIONAL DE ENSINO DE ${(escola?.cidade || "PLANALTINA").toUpperCase()}`, hx, doc.y + 1, { width: hw, align: "center" });
+      const nomeCompleto = escola?.apelido ? `${escola.nome} — ${escola.apelido}` : (escola?.nome || "");
+      doc.font("Helvetica-Bold").fontSize(9).fillColor(COR_AZUL)
+        .text(nomeCompleto.toUpperCase(), hx, doc.y + 1, { width: hw, align: "center" });
+      doc.font("Helvetica").fontSize(7.5).fillColor(COR_CINZA)
+        .text(escola?.endereco || "", hx, doc.y + 1, { width: hw, align: "center" });
+
+      doc.y = Math.max(doc.y + 5, headerTop + logoSize + 4);
+
+      // Linhas decorativas duplas (padrão oficial das Listas de Impressão)
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_DOURADO).lineWidth(2).stroke();
+      doc.y += 2.5;
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_AZUL).lineWidth(0.8).stroke();
+      doc.y += 6;
+    };
+
+    const drawIdentificacaoELegenda = () => {
+      // Título centralizado (padrão Print 2)
+      doc.font("Helvetica-Bold").fontSize(13).fillColor(COR_AZUL)
+        .text(titulo, L, doc.y, { width: PW, align: "center" });
+      doc.y += 3;
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor("#cccccc").lineWidth(0.5).stroke();
+      doc.y += 5;
+
+      // Faixa de identificação azul-clara arredondada (padrão Print 2)
+      const infoY = doc.y;
+      const infoH = 18;
+      doc.roundedRect(L, infoY, PW, infoH, 3).fill("#f0f4ff");
+      doc.roundedRect(L, infoY, PW, infoH, 3).strokeColor("#c7d2fe").lineWidth(0.5).stroke();
+
+      const infoCols = [
+        { label: "Turma:", value: turma.nome || "—" },
+        { label: "Turno:", value: turma.turno || "—" },
+        { label: "Bimestre:", value: bimestreLabel },
+        { label: "Ano Letivo:", value: String(anoLetivo) },
+        { label: "Data:", value: dataFormatada },
+        { label: "Total:", value: `${alunos.length} aluno(s)` },
+      ];
+      const colW = PW / infoCols.length;
+      const infoTextY = infoY + 5.5;
+      infoCols.forEach((col, i) => {
+        const cx = L + colW * i + 6;
+        doc.font("Helvetica-Bold").fontSize(7).fillColor(COR_AZUL)
+          .text(col.label, cx, infoTextY, { width: colW - 10, lineBreak: false, continued: true });
+        doc.font("Helvetica").fontSize(7).fillColor("#334155")
+          .text(` ${col.value}`, { lineBreak: false });
+      });
+      doc.y = infoY + infoH + 5;
+
+      // Legenda da tabela de Pontos Faltantes (padrão Print 3)
+      const legY = doc.y;
+      const legItems = [
+        { bg: "#dcfce7", border: "#86efac", text: "#15803d", label: "Meta atingida (Média >= 5,0)", isCheck: true },
+        { bg: "#fee2e2", border: "#fca5a5", text: "#b91c1c", label: "Pontos faltantes para média 5,0", isCheck: false },
+      ];
+      let curX = L;
+      for (const it of legItems) {
+        doc.roundedRect(curX, legY + 1, 10, 10, 2).fillAndStroke(it.bg, it.border);
+        if (it.isCheck) {
+          drawCheckmarkPdf(doc, curX + 1.8, legY + 2.2, 6.2, "#15803d");
+        }
+        doc.font("Helvetica-Bold").fontSize(6.8).fillColor("#475569")
+          .text(it.label, curX + 13, legY + 2.5, { lineBreak: false });
+        curX += doc.font("Helvetica-Bold").fontSize(6.8).widthOfString(it.label) + 26;
+      }
+
+      const notaMeta = bimestreNum < 4
+        ? `Acumulado até o ${bimestreLabel}  •  Meta anual: 20 pontos acumulados (5,0 × 4 bimestres)`
+        : "Meta anual: 20 pontos acumulados (5,0 × 4 bimestres)";
+      doc.font("Helvetica-Oblique").fontSize(6.8).fillColor("#64748b")
+        .text(notaMeta, L, legY + 2.5, { width: PW, align: "right", lineBreak: false });
+
+      doc.y = legY + 14;
+    };
+
+    drawHeaderInstitucional();
+    drawIdentificacaoELegenda();
+
+    // ── Cálculo das larguras de coluna ──
+    const colNumW = 22;
+    const numDisc = disciplinas.length;
+    let discColW = 46;
+    let colNomeW = PW - colNumW;
+
+    if (numDisc > 0) {
+      const maxDiscW = 54;
+      const minDiscW = 32;
+      discColW = Math.floor((PW - colNumW - 195) / numDisc);
+      if (discColW > maxDiscW) discColW = maxDiscW;
+      if (discColW < minDiscW) discColW = minDiscW;
+      colNomeW = PW - colNumW - discColW * numDisc;
+    }
+
+    const fitSigla = (raw) => {
+      const base = String(raw || "").trim().toUpperCase();
+      if (!base) return "—";
+      doc.font("Helvetica-Bold").fontSize(6.8);
+      if (doc.widthOfString(base) <= discColW - 4) return base;
+      let s = base;
+      while (s.length > 3 && doc.widthOfString(s) > discColW - 4) {
+        s = s.slice(0, -1);
+      }
+      return s;
+    };
+
+    const drawTableHeader = (y) => {
+      const thH = 16;
+      doc.rect(L, y, colNumW, thH).fillAndStroke(COR_TABELA, COR_TABELA);
+      doc.font("Helvetica-Bold").fontSize(7).fillColor("#ffffff")
+        .text("Nº", L, y + 4.5, { width: colNumW, align: "center", lineBreak: false });
+
+      doc.rect(L + colNumW, y, colNomeW, thH).fillAndStroke(COR_TABELA, COR_TABELA);
+      doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#ffffff")
+        .text("ESTUDANTE", L + colNumW + 6, y + 4.2, { width: colNomeW - 12, align: "left", lineBreak: false });
+
+      let x = L + colNumW + colNomeW;
+      for (const d of disciplinas) {
+        doc.rect(x, y, discColW, thH).fillAndStroke(COR_TABELA, COR_TABELA);
+        const sigla = fitSigla(d.abreviatura || d.nome);
+        doc.font("Helvetica-Bold").fontSize(6.8).fillColor("#ffffff")
+          .text(sigla, x + 1, y + 4.5, { width: discColW - 2, align: "center", lineBreak: false });
+        x += discColW;
+      }
+      return thH;
+    };
+
+    let currentY = doc.y;
+    currentY += drawTableHeader(currentY);
+
+    // Altura adaptativa para caber turmas de até ~33 alunos em página única sem espremer
+    const rowH =
+      alunos.length <= 24 ? 14.2 :
+      alunos.length <= 29 ? 13.0 :
+      alunos.length <= 34 ? 11.6 : 13.0;
+    const textOffsetY = Math.max(2.2, (rowH - 7.2) / 2);
+
+    const abrirNovaPaginaContinuacao = () => {
+      doc.addPage();
+      drawHeaderInstitucional();
+      const cY = doc.y;
+      doc.roundedRect(L, cY, PW, 16, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+      doc.font("Helvetica-Bold").fontSize(7.5).fillColor(COR_AZUL)
+        .text(`${titulo} — ${turma.nome} (Continuação)`, L + 8, cY + 4.2, { lineBreak: false });
+      doc.font("Helvetica").fontSize(7).fillColor("#475569")
+        .text(`Turno: ${turma.turno || "—"}   •   Bimestre: ${bimestreLabel}   •   Ano Letivo: ${anoLetivo}`, L, cY + 4.5, {
+          width: PW - 8,
+          align: "right",
+          lineBreak: false,
+        });
+      doc.y = cY + 20;
+      currentY = doc.y;
+      currentY += drawTableHeader(currentY);
+    };
+
+    if (alunos.length === 0) {
+      doc.rect(L, currentY, PW, 30).fillAndStroke("#f8fafc", "#cbd5e1");
+      doc.font("Helvetica").fontSize(9).fillColor("#64748b")
+        .text("Nenhum estudante matriculado encontrado nesta turma.", L, currentY + 10, { width: PW, align: "center" });
+      currentY += 30;
+    } else if (disciplinas.length === 0) {
+      doc.rect(L, currentY, PW, 30).fillAndStroke("#f8fafc", "#cbd5e1");
+      doc.font("Helvetica").fontSize(9).fillColor("#64748b")
+        .text(`Nenhuma nota ou disciplina modulada encontrada para a turma ${turma.nome} em ${anoLetivo}.`, L, currentY + 10, {
+          width: PW,
+          align: "center",
+        });
+      currentY += 30;
+    } else {
+      for (let i = 0; i < alunos.length; i++) {
+        const aluno = alunos[i];
+        const nSeq = String(i + 1).padStart(2, "0");
+
+        if (currentY + rowH > CONTENT_MAX_Y) {
+          abrirNovaPaginaContinuacao();
+        }
+
+        const rowBg = i % 2 === 0 ? "#ffffff" : "#f8fafc";
+
+        // Mesma regra de destaque do ModalMediaAnual.jsx (Print 3): todas as médias lançadas >= 7,0
+        const mediasDoAluno = disciplinas
+          .map((d) => mediasMap[`${aluno.id}_${d.id}`])
+          .filter((m) => m !== undefined && m !== null);
+        const isDestaque = mediasDoAluno.length > 0 && mediasDoAluno.every((m) => Number(m) >= 7.0);
+
+        // Nº
+        doc.rect(L, currentY, colNumW, rowH).fillAndStroke("#f1f5f9", "#e2e8f0");
+        doc.font("Helvetica-Bold").fontSize(6.6).fillColor("#475569")
+          .text(nSeq, L, currentY + textOffsetY, { width: colNumW, align: "center", lineBreak: false });
+
+        // Estudante
+        const studentBg = isDestaque ? "#f0fdf4" : rowBg;
+        const studentText = isDestaque ? "#15803d" : "#1e293b";
+        doc.rect(L + colNumW, currentY, colNomeW, rowH).fillAndStroke(studentBg, "#e2e8f0");
+
+        let nomeOffsetX = L + colNumW + 5;
+        let nomeMaxW = colNomeW - 10;
+        if (isDestaque) {
+          drawGoldMedalPdf(doc, L + colNumW + 8, currentY + rowH / 2, 3.1);
+          nomeOffsetX = L + colNumW + 15;
+          nomeMaxW = colNomeW - 20;
+        }
+        doc.font(isDestaque ? "Helvetica-Bold" : "Helvetica").fontSize(7.1).fillColor(studentText)
+          .text(String(aluno.nome || "—").toUpperCase(), nomeOffsetX, currentY + textOffsetY, {
+            width: nomeMaxW,
+            lineBreak: false,
+            ellipsis: true,
+          });
+
+        // Células de Pontos Faltantes por disciplina
+        let cellX = L + colNumW + colNomeW;
+        for (const d of disciplinas) {
+          const key = `${aluno.id}_${d.id}`;
+          const media = mediasMap[key];
+          const soma = somasMap[key];
+          const pontos = calcularPontosFaltantesPdf(media, soma);
+
+          if (media === undefined || media === null) {
+            doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#f8fafc", "#e2e8f0");
+            doc.font("Helvetica-Bold").fontSize(6.8).fillColor("#94a3b8")
+              .text("—", cellX, currentY + textOffsetY, { width: discColW, align: "center", lineBreak: false });
+          } else if (pontos === 0) {
+            doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#dcfce7", "#e2e8f0");
+            const ckSize = Math.min(7.4, rowH - 4.2);
+            drawCheckmarkPdf(doc, cellX + discColW / 2 - ckSize / 2, currentY + (rowH - ckSize) / 2, ckSize, "#15803d");
+          } else {
+            doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#fee2e2", "#e2e8f0");
+            doc.font("Helvetica-Bold").fontSize(7.1).fillColor("#b91c1c")
+              .text(pontos.toFixed(1), cellX, currentY + textOffsetY, {
+                width: discColW,
+                align: "center",
+                lineBreak: false,
+              });
+          }
+          cellX += discColW;
+        }
+
+        currentY += rowH;
+      }
+
+      // Linha institucional de resumo por disciplina
+      const resumoH = 14.5;
+      if (currentY + resumoH > CONTENT_MAX_Y) {
+        abrirNovaPaginaContinuacao();
+      }
+
+      doc.rect(L, currentY, colNumW + colNomeW, resumoH).fillAndStroke("#fee2e2", "#fca5a5");
+      doc.font("Helvetica-Bold").fontSize(6.8).fillColor("#b91c1c")
+        .text("TOTAL COM PONTOS FALTANTES (< 5,0):", L + 6, currentY + 3.8, {
+          width: colNumW + colNomeW - 12,
+          align: "right",
+          lineBreak: false,
+        });
+
+      let rx = L + colNumW + colNomeW;
+      for (const d of disciplinas) {
+        let qtdFaltantes = 0;
+        for (const a of alunos) {
+          const k = `${a.id}_${d.id}`;
+          const m = mediasMap[k];
+          const s = somasMap[k];
+          const p = calcularPontosFaltantesPdf(m, s);
+          if (p !== null && p > 0) qtdFaltantes++;
+        }
+        doc.rect(rx, currentY, discColW, resumoH).fillAndStroke("#fee2e2", "#fca5a5");
+        doc.font("Helvetica-Bold").fontSize(7).fillColor("#b91c1c")
+          .text(String(qtdFaltantes), rx, currentY + 3.8, { width: discColW, align: "center", lineBreak: false });
+        rx += discColW;
+      }
+      currentY += resumoH;
+    }
+
+    // ── Rodapés com paginação "Página X de Y" ──
+    const range = doc.bufferedPageRange();
+    for (let i = range.start; i < range.start + range.count; i++) {
+      doc.switchToPage(i);
+      doc.moveTo(L, FOOTER_Y - 3).lineTo(L + PW, FOOTER_Y - 3).strokeColor("#cbd5e1").lineWidth(0.4).stroke();
+      doc.font("Helvetica").fontSize(6.5).fillColor("#64748b")
+        .text(
+          `${titulo} • Turma: ${turma.nome} • ${bimestreLabel} • ${alunos.length} estudante(s) · ${disciplinas.length} disciplina(s) • Documento gerado pelo EDUCA.MELHOR • Página ${i + 1} de ${range.count}`,
+          L,
+          FOOTER_Y,
+          { width: PW, align: "center", lineBreak: false }
+        );
+    }
+
+    const pdfEnded = new Promise((resolve) => passThrough.on("end", resolve));
+    doc.end();
+    await pdfEnded;
+
+    const pdfBuffer = Buffer.concat(chunks);
+    const nomeTurmaArq = String(turma.nome || "turma")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/\s+/g, "_")
+      .replace(/[^a-zA-Z0-9_-]/g, "");
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="lista_notas_faltantes_${nomeTurmaArq}_${bimestreNum}bim_${anoLetivo}.pdf"`
+    );
+    res.setHeader("Content-Length", pdfBuffer.length);
+    return res.end(pdfBuffer);
+  } catch (err) {
+    console.error("[LISTA-NOTAS-FALTANTES] Erro ao gerar PDF:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: "Erro ao gerar Lista de Notas Faltantes." });
+    }
+  }
+});
+
 // ── Rota principal: GET /api/listas-impressao/:turmaId ──────────────────
 // Query params:
 //   tipo:   assinatura_prova | chamada | assinatura_geral | branco
@@ -601,7 +1284,9 @@ router.get("/:turmaId", async (req, res) => {
       ? tituloParam.toUpperCase()
       : TITULOS_PADRAO[tipo] || "LISTA PARA IMPRESSÃO";
 
-    const dataAplicacao = dataParam || new Date().toISOString().slice(0, 10);
+    const dataAplicacao =
+      dataParam ||
+      new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
     const dataFormatada = fmtDataBr(dataAplicacao);
     const qtdLinhas = Number(linhasParam) || 30;
 
