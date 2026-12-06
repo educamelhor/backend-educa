@@ -2102,24 +2102,42 @@ router.post(
       const dadosEscola = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
       const triData = dadosEscola?.trimestres?.[trimestre] || {};
 
-      const portariasVigentes = [
-        ...(triData?.ordinario?.linhas || []).map((l) => ({
+      const portariasMap = new Map();
+      for (const l of triData?.ordinario?.linhas || []) {
+        portariasMap.set(Number(l.portaria_id), {
           id: l.portaria_id,
           numero_portaria: l.numero_portaria,
           titulo_portaria: l.titulo_portaria,
           tipo: "ORDINARIO",
           saldo_custeio: l.saldo_custeio,
           saldo_capital: l.saldo_capital,
-        })),
-        ...(triData?.emendas?.linhas || []).map((l) => ({
+        });
+      }
+      for (const l of triData?.emendas?.linhas || []) {
+        portariasMap.set(Number(l.portaria_id), {
           id: l.portaria_id,
           numero_portaria: l.numero_portaria,
           titulo_portaria: l.titulo_portaria,
           tipo: "EMENDA",
           saldo_custeio: l.saldo_custeio,
           saldo_capital: l.saldo_capital,
-        })),
-      ];
+        });
+      }
+      // Inclui também portarias de outros trimestres do exercício para caso o comprovante
+      // pertença a outro trimestre e o usuário confirme a migração no mini-modal
+      for (const p of dadosEscola?.portarias || []) {
+        if (!portariasMap.has(Number(p.id))) {
+          portariasMap.set(Number(p.id), {
+            id: p.id,
+            numero_portaria: p.numero_portaria,
+            titulo_portaria: p.titulo_portaria,
+            tipo: p.tipo || "ORDINARIO",
+            saldo_custeio: p.credito_custeio,
+            saldo_capital: p.credito_capital,
+          });
+        }
+      }
+      const portariasVigentes = Array.from(portariasMap.values());
 
       // Calcula próximo número sequencial de compra no trimestre
       const comprasUnicas = new Set(
