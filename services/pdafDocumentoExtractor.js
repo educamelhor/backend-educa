@@ -9,6 +9,7 @@
 //   Natureza (Custeio vs Capital - Lei 4.320/64) e vínculo automático de Portaria
 // ============================================================================
 
+import crypto from "crypto";
 import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { resolverMimeEExtensaoPdaf } from "./pdafStorageService.js";
@@ -1283,5 +1284,179 @@ export async function analisarDossieDespesaPdaf({
       status_geral: statusGeral,
       itens: itensConciliacao,
     },
+  };
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// MOTOR ANTI-DUPLICIDADE (SHA-256 BINÁRIO + IDENTIDADE FISCAL / BANCÁRIA / OS)
+// Garante que nenhuma OS, Nota Fiscal ou Comprovante seja lançado em duplicidade
+// ══════════════════════════════════════════════════════════════════════════════
+
+export function calcularSha256Buffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return null;
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+export function normalizarNumeroOsUnico(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  // "3 Orçamentos" ou pesquisa de preços não é número único de OS do EDUCADF
+  if (/or[çc]amento|cota[çc][ãa]o|pesquisa|dispensa/i.test(s)) {
+    return null;
+  }
+  const m =
+    s.match(/(?:OS|OrdemServico(?:Nro)?)[\s#:_-]*(\d{2,12})\b/i) ||
+    s.match(/^#?(\d{3,12})$/);
+  if (!m) return null;
+  const numLimpo = String(Number(m[1]));
+  if (!numLimpo || numLimpo === "0") return null;
+  return `OS:${numLimpo}`;
+}
+
+export function normalizarChaveNotaFiscalUnica(cnpjCpfRaw, docFiscalRaw) {
+  const docDigits = apenasDigitos(cnpjCpfRaw);
+  if (docDigits.length !== 11 && docDigits.length !== 14) return null;
+
+  let nfStr = String(docFiscalRaw || "")
+    .trim()
+    .replace(/s[ée]rie\s*\d+/gi, "")
+    .replace(/\b(?:nf-?e|nfs-?e|nfc-?e|nota\s*fiscal|danfe|n[º°o.]?)\b/gi, " ")
+    .trim();
+  if (!nfStr) return null;
+
+  // Caso de intervalo consolidado (ex.: "219 a 224")
+  const mRange = nfStr.match(/(\d[\d.]*)\s*(?:a|ate|até|-)\s*(\d[\d.]*)/i);
+  if (mRange) {
+    const n1 = Number(apenasDigitos(mRange[1]));
+    const n2 = Number(apenasDigitos(mRange[2]));
+    if (n1 > 0 && n2 > 0) {
+      return `NF:${docDigits}:${n1}-${n2}`;
+    }
+  }
+
+  // Número único (ex.: "333.747" -> "333747" ou "000.000.171" -> "171")
+  const mSingle = nfStr.match(/(\d[\d.]*)/);
+  if (!mSingle) return null;
+  const d = apenasDigitos(mSingle[1]);
+  if (!d) return null;
+  const numSemZeros = String(Number(d));
+  if (!numSemZeros || numSemZeros === "0") return null;
+  return `NF:${docDigits}:${numSemZeros}`;
+}
+
+export function extrairChavesComprovanteUnicas(textoRaw, nomeOriginal = "") {
+  const txt = String(textoRaw || "");
+  const nome = String(nomeOriginal || "");
+  const chaves = [];
+  let label = null;
+
+  const mRecibo =
+    txt.match(/(?:Recibo|Pedido)\s*#(\d{3,15})/i) ||
+    nome.match(/Recibo\s*#?(\d{3,15})/i);
+  if (mRecibo) {
+    chaves.push(`CP_BRB:${Number(mRecibo[1])}`);
+    label = `Recibo #${mRecibo[1]}`;
+  }
+
+  const mTid = txt.match(/\bTID\s*\n?\s*(\d{16,52})\b/i);
+  if (mTid) {
+    chaves.push(`CP_TID:${mTid[1]}`);
+    if (!label) label = `TID ${mTid[1].slice(0, 12)}...`;
+  }
+
+  const mAut = txt.match(
+    /(?:Autentica[çc][ãa]o(?:\s+Banc[áa]ria|\s+Eletr[ôo]nica)?|ID\s+da\s+Transa[çc][ãa]o|EndToEndId)[:\s]+([A-Z0-9]{14,44})\b/i
+  );
+  if (mAut) {
+    chaves.push(`CP_AUT:${mAut[1].toUpperCase()}`);
+    if (!label) label = `Autenticação ${mAut[1].slice(0, 12)}`;
+  }
+
+  return { chaves: [...new Set(chaves)], label };
+}
+
+/**
+ * Extrai assinatura rápida (<100ms, custo zero de IA) de um arquivo individual
+ * para bloqueio imediato de duplicidade no upload e na gravação.
+ */
+export async function extrairAssinaturaAntiDuplicidadeArquivo({
+  buffer,
+  originalname,
+  mimetype,
+  tipoDoc,
+  cnpjEscola = "",
+}) {
+  const sha256 = calcularSha256Buffer(buffer);
+  const info = resolverMimeEExtensaoPdaf({ originalname, mimetype });
+  const cnpjEscolaDigits = apenasDigitos(cnpjEscola);
+  const chaves = [];
+  let resumoLegivel = info.nomeOriginal;
+
+  if (tipoDoc === "OS_ORCAMENTOS") {
+    let texto = "";
+    if (info.ext === "pdf") {
+      try {
+        const parsed = await pdfParse(buffer);
+        texto = parsed.text || "";
+      } catch {}
+    }
+    const dOs = extrairDadosTextoPdfOs(texto, info.nomeOriginal);
+    const chaveOs =
+      normalizarNumeroOsUnico(dOs?.numero_os) ||
+      normalizarNumeroOsUnico(info.nomeOriginal);
+    if (chaveOs) {
+      chaves.push(chaveOs);
+      resumoLegivel = `OS ${chaveOs.replace("OS:", "")}`;
+    }
+  } else if (tipoDoc === "NOTA_FISCAL") {
+    if (info.ext === "xml") {
+      const dXml = extrairDadosXmlNotaFiscal(
+        buffer.toString("utf8"),
+        cnpjEscolaDigits
+      );
+      const chNf = normalizarChaveNotaFiscalUnica(
+        dXml?.cnpj_cpf,
+        dXml?.documento_fiscal
+      );
+      if (chNf) chaves.push(chNf);
+      if (dXml?.documento_fiscal) resumoLegivel = dXml.documento_fiscal;
+    } else if (info.ext === "pdf") {
+      try {
+        const parsed = await pdfParse(buffer);
+        const dPdf = extrairDadosTextoPdfNotaFiscal(
+          parsed.text || "",
+          cnpjEscolaDigits
+        );
+        if (dPdf?.chave_acesso) {
+          chaves.push(`NFEKEY:${dPdf.chave_acesso}`);
+        }
+        const chNf = normalizarChaveNotaFiscalUnica(
+          dPdf?.cnpj_cpf,
+          dPdf?.documento_fiscal
+        );
+        if (chNf) chaves.push(chNf);
+        if (dPdf?.documento_fiscal) resumoLegivel = dPdf.documento_fiscal;
+      } catch {}
+    }
+  } else if (tipoDoc === "COMPROVANTE") {
+    let texto = "";
+    if (info.ext === "pdf") {
+      try {
+        const parsed = await pdfParse(buffer);
+        texto = parsed.text || "";
+      } catch {}
+    }
+    const cpUnic = extrairChavesComprovanteUnicas(texto, info.nomeOriginal);
+    for (const c of cpUnic.chaves) chaves.push(c);
+    if (cpUnic.label) resumoLegivel = cpUnic.label;
+  }
+
+  const chavesUnicas = [...new Set(chaves.filter(Boolean))];
+  return {
+    sha256,
+    identificador_doc: chavesUnicas[0] || null,
+    chaves_busca: chavesUnicas,
+    resumo_legivel: resumoLegivel,
+    nome_original: info.nomeOriginal,
   };
 }

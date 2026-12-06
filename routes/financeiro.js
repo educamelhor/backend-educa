@@ -21,7 +21,12 @@ import {
   removerArquivoPdafStorage,
   resolverMimeEExtensaoPdaf,
 } from "../services/pdafStorageService.js";
-import { analisarDossieDespesaPdaf } from "../services/pdafDocumentoExtractor.js";
+import {
+  analisarDossieDespesaPdaf,
+  extrairAssinaturaAntiDuplicidadeArquivo,
+  normalizarNumeroOsUnico,
+  normalizarChaveNotaFiscalUnica,
+} from "../services/pdafDocumentoExtractor.js";
 
 const router = express.Router();
 
@@ -272,6 +277,8 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         nome_original           VARCHAR(255) NOT NULL,
         mime_type               VARCHAR(120) NOT NULL,
         tamanho_bytes           INT UNSIGNED NOT NULL DEFAULT 0,
+        sha256_hash             VARCHAR(64) DEFAULT NULL,
+        identificador_doc       VARCHAR(160) DEFAULT NULL,
         storage_provider        ENUM('S3', 'LOCAL') NOT NULL DEFAULT 'S3',
         storage_key             VARCHAR(500) NOT NULL,
         metadados_extracao_json LONGTEXT DEFAULT NULL,
@@ -280,9 +287,23 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         PRIMARY KEY (id),
         INDEX idx_fin_pdaf_doc_escola_ano (escola_id, exercicio, trimestre),
         INDEX idx_fin_pdaf_doc_despesa (despesa_id),
-        INDEX idx_fin_pdaf_doc_rateio (grupo_rateio_uid)
+        INDEX idx_fin_pdaf_doc_rateio (grupo_rateio_uid),
+        INDEX idx_fin_pdaf_doc_hash (escola_id, sha256_hash)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_documentos",
+      "sha256_hash",
+      "VARCHAR(64) DEFAULT NULL AFTER tamanho_bytes"
+    );
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_documentos",
+      "identificador_doc",
+      "VARCHAR(160) DEFAULT NULL AFTER sha256_hash"
+    );
 
     tablesEnsured = true;
   } catch (err) {
@@ -2149,10 +2170,330 @@ router.put("/pdaf/rendimentos", async (req, res) => {
   }
 });
 
+const LABEL_TIPO_DOC = Object.freeze({
+  OS_ORCAMENTOS: "Ordem de Serviço / Orçamentos",
+  NOTA_FISCAL: "Nota Fiscal",
+  COMPROVANTE: "Comprovante de Pagamento",
+});
+
+/**
+ * Hidrata preguiçosamente sha256_hash e identificador_doc para documentos gravados antes da migração
+ */
+async function hidratarHashesDocumentosLegados(db, escolaId, cnpjEscola = "") {
+  try {
+    const [pendentes] = await db.query(
+      `SELECT id, tipo_doc, nome_original, mime_type, storage_provider, storage_key
+         FROM financeiro_pdaf_documentos
+        WHERE escola_id = ? AND sha256_hash IS NULL
+        ORDER BY id DESC
+        LIMIT 30`,
+      [escolaId]
+    );
+    for (const doc of pendentes || []) {
+      try {
+        const buf = await lerBufferDocumentoPdaf(doc);
+        const sig = await extrairAssinaturaAntiDuplicidadeArquivo({
+          buffer: buf,
+          originalname: doc.nome_original,
+          mimetype: doc.mime_type,
+          tipoDoc: doc.tipo_doc,
+          cnpjEscola,
+        });
+        if (sig.sha256) {
+          await db.query(
+            `UPDATE financeiro_pdaf_documentos
+                SET sha256_hash = ?, identificador_doc = COALESCE(identificador_doc, ?)
+              WHERE id = ? AND escola_id = ?`,
+            [sig.sha256, sig.identificador_doc, doc.id, escolaId]
+          );
+        }
+      } catch {
+        // Ignora falha pontual de leitura em arquivo legado
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Verifica duplicidade binária (SHA-256) e semântica (Nº OS, CNPJ+NF, Recibo/TID)
+ * contra todos os lançamentos da escola, impedindo duplicar qualquer um dos 3 arquivos.
+ */
+async function verificarDuplicidadesDossieEscola({
+  db,
+  escolaId,
+  filesObj = null,
+  camposExtraidos = null,
+  ignorarDespesaId = null,
+  ignorarGrupoRateioUid = null,
+}) {
+  const [[uexRow]] = await db.query(
+    "SELECT cnpj FROM financeiro_uex_config WHERE escola_id = ? LIMIT 1",
+    [escolaId]
+  );
+  const cnpjEscola = uexRow?.cnpj || "";
+
+  await hidratarHashesDocumentosLegados(db, escolaId, cnpjEscola);
+
+  const [
+    [despesasExistentes],
+    [docsExistentes],
+    [prestRows],
+  ] = await Promise.all([
+    db.query(
+      `SELECT id, exercicio, trimestre, compra,
+              DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento,
+              documento_fiscal, ordem_servico_orcamentos, fornecedor, cnpj_cpf,
+              descricao_geral, valor_custeio, valor_capital, grupo_rateio_uid
+         FROM financeiro_pdaf_despesas
+        WHERE escola_id = ?
+        ORDER BY exercicio DESC, trimestre DESC, id ASC`,
+      [escolaId]
+    ),
+    db.query(
+      `SELECT id, exercicio, trimestre, despesa_id, grupo_rateio_uid,
+              tipo_doc, nome_original, sha256_hash, identificador_doc
+         FROM financeiro_pdaf_documentos
+        WHERE escola_id = ?`,
+      [escolaId]
+    ),
+    db.query(
+      `SELECT exercicio, trimestre, status
+         FROM financeiro_pdaf_prestacoes
+        WHERE escola_id = ?`,
+      [escolaId]
+    ),
+  ]);
+
+  const statusPrestMap = new Map();
+  for (const pr of prestRows || []) {
+    statusPrestMap.set(`${pr.exercicio}_${pr.trimestre}`, String(pr.status || ""));
+  }
+
+  const despesaPorId = new Map();
+  const despesaPorGrupoUid = new Map();
+  const somaValorPorGrupoUid = new Map();
+
+  for (const d of despesasExistentes || []) {
+    const valLinha = Number(d.valor_custeio || 0) + Number(d.valor_capital || 0);
+    despesaPorId.set(Number(d.id), d);
+    if (d.grupo_rateio_uid) {
+      if (!despesaPorGrupoUid.has(d.grupo_rateio_uid)) {
+        despesaPorGrupoUid.set(d.grupo_rateio_uid, d);
+      }
+      somaValorPorGrupoUid.set(
+        d.grupo_rateio_uid,
+        (somaValorPorGrupoUid.get(d.grupo_rateio_uid) || 0) + valLinha
+      );
+    }
+  }
+
+  let grupoIgnoradoEfetivo = ignorarGrupoRateioUid || null;
+  if (!grupoIgnoradoEfetivo && ignorarDespesaId) {
+    const despAtual = despesaPorId.get(Number(ignorarDespesaId));
+    if (despAtual?.grupo_rateio_uid) {
+      grupoIgnoradoEfetivo = despAtual.grupo_rateio_uid;
+    }
+  }
+
+  const ehMesmoLancamento = (despAlvo) => {
+    if (!despAlvo) return false;
+    if (ignorarDespesaId && Number(despAlvo.id) === Number(ignorarDespesaId)) {
+      return true;
+    }
+    if (
+      grupoIgnoradoEfetivo &&
+      despAlvo.grupo_rateio_uid &&
+      despAlvo.grupo_rateio_uid === grupoIgnoradoEfetivo
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const montarVinculo = (desp) => {
+    if (!desp) return null;
+    const tri = parseTrimestre(desp.trimestre, desp.data_pagamento);
+    const st = statusPrestMap.get(`${desp.exercicio}_${tri}`) || "EM_ELABORACAO";
+    const valorTotal = desp.grupo_rateio_uid
+      ? Number((somaValorPorGrupoUid.get(desp.grupo_rateio_uid) || 0).toFixed(2))
+      : Number(
+          (Number(desp.valor_custeio || 0) + Number(desp.valor_capital || 0)).toFixed(2)
+        );
+    return {
+      despesa_id: Number(desp.id),
+      exercicio: Number(desp.exercicio),
+      trimestre: tri,
+      compra: desp.compra || "",
+      data_pagamento: desp.data_pagamento || null,
+      fornecedor: desp.fornecedor || "",
+      cnpj_cpf: desp.cnpj_cpf || "",
+      documento_fiscal: desp.documento_fiscal || "",
+      ordem_servico_orcamentos: desp.ordem_servico_orcamentos || "",
+      descricao_geral: desp.descricao_geral || "",
+      valor_total: valorTotal,
+      status_trimestre: st,
+      bloqueado_edicao: STATUS_BLOQUEADOS_ESCOLA.has(st),
+    };
+  };
+
+  const duplicidades = [];
+  const chavesConflitoRegistradas = new Set();
+
+  const registrarConflito = (item) => {
+    const k = `${item.tipo_doc}|${item.vinculo?.despesa_id || 0}|${item.nome_arquivo || ""}`;
+    if (chavesConflitoRegistradas.has(k)) return;
+    chavesConflitoRegistradas.add(k);
+    duplicidades.push(item);
+  };
+
+  // 1) Verificação arquivo a arquivo (SHA-256 exato + Identificadores Fiscais/Bancários)
+  const lotes = [
+    { tipo: "OS_ORCAMENTOS", lista: filesObj?.os_files || [] },
+    { tipo: "NOTA_FISCAL", lista: filesObj?.nf_files || [] },
+    { tipo: "COMPROVANTE", lista: filesObj?.cp_files || [] },
+  ];
+
+  const assinaturasCalculadas = new Map(); // fileRef -> sig
+
+  for (const lote of lotes) {
+    for (const f of lote.lista) {
+      const sig = await extrairAssinaturaAntiDuplicidadeArquivo({
+        buffer: f.buffer,
+        originalname: f.originalname,
+        mimetype: f.mimetype,
+        tipoDoc: lote.tipo,
+        cnpjEscola,
+      });
+      assinaturasCalculadas.set(f, sig);
+
+      // 1A) Compara contra documentos já arquivados na tabela financeiro_pdaf_documentos
+      for (const docEx of docsExistentes || []) {
+        const despDona =
+          (docEx.despesa_id && despesaPorId.get(Number(docEx.despesa_id))) ||
+          (docEx.grupo_rateio_uid && despesaPorGrupoUid.get(docEx.grupo_rateio_uid)) ||
+          null;
+        if (!despDona) continue;
+
+        const mesmoLanc = ehMesmoLancamento(despDona);
+        const mesmoHash =
+          Boolean(sig.sha256) &&
+          Boolean(docEx.sha256_hash) &&
+          sig.sha256 === docEx.sha256_hash;
+        const mesmoIdSemantico =
+          !mesmoLanc &&
+          Boolean(docEx.identificador_doc) &&
+          sig.chaves_busca.includes(docEx.identificador_doc);
+
+        if (mesmoHash || mesmoIdSemantico) {
+          registrarConflito({
+            tipo_doc: lote.tipo,
+            tipo_label: LABEL_TIPO_DOC[lote.tipo] || "Documento",
+            nome_arquivo: sig.nome_original,
+            resumo_documento: sig.resumo_legivel,
+            mesmo_lancamento: mesmoLanc,
+            motivo: mesmoLanc
+              ? `Este exato arquivo ("${sig.nome_original}") já está anexado neste mesmo lançamento.`
+              : `${LABEL_TIPO_DOC[lote.tipo]} (${sig.resumo_legivel}) já consta vinculado a outro lançamento.`,
+            vinculo: montarVinculo(despDona),
+          });
+          break;
+        }
+      }
+
+      // 1B) Compara chaves extraídas do arquivo (ex.: Nº OS ou CNPJ+NF) contra todas as despesas da escola
+      if (sig.chaves_busca.length > 0) {
+        for (const despEx of despesasExistentes || []) {
+          if (ehMesmoLancamento(despEx)) continue;
+          const osEx = normalizarNumeroOsUnico(despEx.ordem_servico_orcamentos);
+          const nfEx = normalizarChaveNotaFiscalUnica(
+            despEx.cnpj_cpf,
+            despEx.documento_fiscal
+          );
+          if (
+            (osEx && sig.chaves_busca.includes(osEx)) ||
+            (nfEx && sig.chaves_busca.includes(nfEx))
+          ) {
+            registrarConflito({
+              tipo_doc: lote.tipo,
+              tipo_label: LABEL_TIPO_DOC[lote.tipo] || "Documento",
+              nome_arquivo: sig.nome_original,
+              resumo_documento: sig.resumo_legivel,
+              mesmo_lancamento: false,
+              motivo: `${LABEL_TIPO_DOC[lote.tipo]} (${sig.resumo_legivel}) já consta registrado em outro lançamento desta unidade escolar.`,
+              vinculo: montarVinculo(despEx),
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // 2) Verificação semântica pós-OCR / formulário (captura scans sem texto lidos pelo Gemini!)
+  if (camposExtraidos) {
+    const chaveOsForm = normalizarNumeroOsUnico(
+      camposExtraidos.ordem_servico_orcamentos
+    );
+    const chaveNfForm = normalizarChaveNotaFiscalUnica(
+      camposExtraidos.cnpj_cpf,
+      camposExtraidos.documento_fiscal
+    );
+
+    if (chaveOsForm || chaveNfForm) {
+      for (const despEx of despesasExistentes || []) {
+        if (ehMesmoLancamento(despEx)) continue;
+
+        const osEx = normalizarNumeroOsUnico(despEx.ordem_servico_orcamentos);
+        const nfEx = normalizarChaveNotaFiscalUnica(
+          despEx.cnpj_cpf,
+          despEx.documento_fiscal
+        );
+
+        if (chaveNfForm && nfEx && chaveNfForm === nfEx) {
+          registrarConflito({
+            tipo_doc: "NOTA_FISCAL",
+            tipo_label: "Nota Fiscal",
+            nome_arquivo:
+              filesObj?.nf_files?.[0]?.originalname ||
+              camposExtraidos.documento_fiscal ||
+              "Nota Fiscal",
+            resumo_documento: camposExtraidos.documento_fiscal || "Nota Fiscal",
+            mesmo_lancamento: false,
+            motivo: `A Nota Fiscal "${camposExtraidos.documento_fiscal}" (CNPJ/CPF ${camposExtraidos.cnpj_cpf}) já está vinculada a outro lançamento.`,
+            vinculo: montarVinculo(despEx),
+          });
+        }
+
+        if (chaveOsForm && osEx && chaveOsForm === osEx) {
+          registrarConflito({
+            tipo_doc: "OS_ORCAMENTOS",
+            tipo_label: "Ordem de Serviço",
+            nome_arquivo:
+              filesObj?.os_files?.[0]?.originalname ||
+              camposExtraidos.ordem_servico_orcamentos ||
+              "Ordem de Serviço",
+            resumo_documento:
+              camposExtraidos.ordem_servico_orcamentos || "Ordem de Serviço",
+            mesmo_lancamento: false,
+            motivo: `A Ordem de Serviço "${camposExtraidos.ordem_servico_orcamentos}" já está vinculada a outro lançamento.`,
+            vinculo: montarVinculo(despEx),
+          });
+        }
+      }
+    }
+  }
+
+  return { duplicidades, assinaturasCalculadas, cnpjEscola };
+}
+
 // Helper interno para gravar os arquivos dos 3 cards (OS, NF, CP) vinculados à despesa/rateio
 async function salvarArquivosDoRequestNoBanco({
   db,
   filesObj,
+  assinaturasMap = null,
+  cnpjEscola = "",
   escolaId,
   exercicio,
   trimestre,
@@ -2175,6 +2516,15 @@ async function salvarArquivosDoRequestNoBanco({
   try {
     for (const lote of lotes) {
       for (const f of lote.lista) {
+        const sig =
+          assinaturasMap?.get(f) ||
+          (await extrairAssinaturaAntiDuplicidadeArquivo({
+            buffer: f.buffer,
+            originalname: f.originalname,
+            mimetype: f.mimetype,
+            tipoDoc: lote.tipo,
+            cnpjEscola,
+          }));
         const up = await salvarArquivoPdafStorage({
           buffer: f.buffer,
           mimeType: f.mimetype,
@@ -2184,7 +2534,12 @@ async function salvarArquivosDoRequestNoBanco({
           trimestre,
           tipoDoc: lote.tipo,
         });
-        objetosSalvosNoStorage.push({ ...up, tipoDoc: lote.tipo });
+        objetosSalvosNoStorage.push({
+          ...up,
+          tipoDoc: lote.tipo,
+          sha256: sig?.sha256 || null,
+          identificadorDoc: sig?.identificador_doc || null,
+        });
       }
     }
 
@@ -2201,8 +2556,9 @@ async function salvarArquivosDoRequestNoBanco({
         `INSERT INTO financeiro_pdaf_documentos (
            escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid,
            tipo_doc, nome_original, mime_type, tamanho_bytes,
+           sha256_hash, identificador_doc,
            storage_provider, storage_key, metadados_extracao_json, criado_por
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           escolaId,
           exercicio,
@@ -2213,6 +2569,8 @@ async function salvarArquivosDoRequestNoBanco({
           obj.nomeOriginal,
           obj.mimeType,
           obj.tamanhoBytes,
+          obj.sha256,
+          obj.identificadorDoc,
           obj.storageProvider,
           obj.storageKey,
           metaStr,
@@ -2233,6 +2591,55 @@ async function salvarArquivosDoRequestNoBanco({
     throw err;
   }
 }
+
+// 6.4) POST /api/financeiro/pdaf/documentos/verificar-duplicidade — Checagem Instantânea ao Importar no Card
+router.post(
+  "/pdaf/documentos/verificar-duplicidade",
+  (req, res, next) => {
+    pdafDocsUpload.fields(CAMPOS_UPLOAD_DOSSIE)(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          ok: false,
+          message: err.message || "Falha ao verificar arquivos.",
+        });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    const db = req.db || pool;
+    const escolaId = getEscolaId(req);
+    if (!escolaId) {
+      return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
+    }
+
+    try {
+      await ensureFinanceiroTables(db);
+      const ignorarDespesaId = req.body?.ignorar_despesa_id
+        ? Number(req.body.ignorar_despesa_id)
+        : null;
+
+      const { duplicidades } = await verificarDuplicidadesDossieEscola({
+        db,
+        escolaId,
+        filesObj: req.files,
+        ignorarDespesaId,
+      });
+
+      return res.json({
+        ok: true,
+        tem_duplicidade: duplicidades.length > 0,
+        duplicidades,
+      });
+    } catch (err) {
+      console.error("[FINANCEIRO][POST /pdaf/documentos/verificar-duplicidade]", err);
+      return res.status(500).json({
+        ok: false,
+        message: "Erro ao verificar duplicidade documental.",
+      });
+    }
+  }
+);
 
 // 6.5) POST /api/financeiro/pdaf/despesas/analisar-arquivos — Extração Automática + Leitura de Carimbo
 router.post(
@@ -2269,6 +2676,27 @@ router.post(
     try {
       const exercicio = parseExercicio(req.body?.exercicio);
       const trimestre = parseTrimestre(req.body?.trimestre);
+      const ignorarDespesaId = req.body?.ignorar_despesa_id
+        ? Number(req.body.ignorar_despesa_id)
+        : null;
+
+      // 1) Pré-verificação instantânea anti-duplicidade (SHA-256 e chaves determinísticas)
+      const preCheck = await verificarDuplicidadesDossieEscola({
+        db,
+        escolaId,
+        filesObj: req.files,
+        ignorarDespesaId,
+      });
+      if (preCheck.duplicidades.length > 0) {
+        return res.json({
+          ok: true,
+          tem_duplicidade: true,
+          duplicidades_detectadas: preCheck.duplicidades,
+          campos_sugeridos: null,
+          conciliacao: { status_geral: "DUPLICIDADE_BLOQUEADA", itens: [] },
+        });
+      }
+
       const dadosEscola = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
       const triData = dadosEscola?.trimestres?.[trimestre] || {};
 
@@ -2328,7 +2756,20 @@ router.post(
         proximoNumeroCompra,
       });
 
-      return res.json(resultado);
+      // 2) Pós-verificação semântica (captura scans puros lidos opticamente pelo Gemini!)
+      const posCheck = await verificarDuplicidadesDossieEscola({
+        db,
+        escolaId,
+        filesObj: req.files,
+        camposExtraidos: resultado?.campos_sugeridos || null,
+        ignorarDespesaId,
+      });
+
+      return res.json({
+        ...resultado,
+        tem_duplicidade: posCheck.duplicidades.length > 0,
+        duplicidades_detectadas: posCheck.duplicidades,
+      });
     } catch (err) {
       console.error("[FINANCEIRO][POST /pdaf/despesas/analisar-arquivos]", err);
       return res.status(500).json({
@@ -2430,6 +2871,27 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
       });
     }
 
+    // Trava Zero-Trust contra duplicação de OS, Nota Fiscal ou Comprovante
+    const checkDupPost = await verificarDuplicidadesDossieEscola({
+      db,
+      escolaId,
+      filesObj: req.files,
+      camposExtraidos: {
+        documento_fiscal: body.documento_fiscal,
+        ordem_servico_orcamentos: body.ordem_servico_orcamentos,
+        cnpj_cpf: body.cnpj_cpf,
+      },
+    });
+    if (checkDupPost.duplicidades.length > 0) {
+      const primeiro = checkDupPost.duplicidades[0];
+      return res.status(409).json({
+        ok: false,
+        code: "DOCUMENTO_DUPLICADO",
+        duplicidades: checkDupPost.duplicidades,
+        message: primeiro.motivo,
+      });
+    }
+
     const grupoRateioUid = parcelasValidadas.length > 1 ? crypto.randomUUID() : null;
     const criadoPor = getUsuarioLabel(req);
 
@@ -2471,6 +2933,8 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
       filesObj: req.files,
+      assinaturasMap: checkDupPost.assinaturasCalculadas,
+      cnpjEscola: checkDupPost.cnpjEscola,
       escolaId,
       exercicio: ano,
       trimestre,
@@ -2569,6 +3033,29 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       fonte = portRow.tipo;
     }
 
+    // Trava Zero-Trust contra duplicação em outros lançamentos (ou reanexar mesmo binário nesta compra)
+    const checkDupPut = await verificarDuplicidadesDossieEscola({
+      db,
+      escolaId,
+      filesObj: req.files,
+      camposExtraidos: {
+        documento_fiscal: body.documento_fiscal,
+        ordem_servico_orcamentos: body.ordem_servico_orcamentos,
+        cnpj_cpf: body.cnpj_cpf,
+      },
+      ignorarDespesaId: id,
+      ignorarGrupoRateioUid: atual.grupo_rateio_uid || null,
+    });
+    if (checkDupPut.duplicidades.length > 0) {
+      const primeiro = checkDupPut.duplicidades[0];
+      return res.status(409).json({
+        ok: false,
+        code: "DOCUMENTO_DUPLICADO",
+        duplicidades: checkDupPut.duplicidades,
+        message: primeiro.motivo,
+      });
+    }
+
     await db.query("START TRANSACTION");
 
     await db.query(
@@ -2626,6 +3113,8 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
       filesObj: req.files,
+      assinaturasMap: checkDupPut.assinaturasCalculadas,
+      cnpjEscola: checkDupPut.cnpjEscola,
       escolaId,
       exercicio: ano,
       trimestre: novoTrimestre,
