@@ -155,6 +155,7 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         exercicio      INT NOT NULL,
         mes            TINYINT NOT NULL COMMENT '0 = Saldo Reprogramado Ano Anterior; 1..12 = Jan..Dez',
         valor          DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        natureza       ENUM('CUSTEIO', 'CAPITAL') NOT NULL DEFAULT 'CUSTEIO',
         observacoes    VARCHAR(255) DEFAULT NULL,
         atualizado_por VARCHAR(200) DEFAULT NULL,
         atualizado_em  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -163,6 +164,13 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         INDEX idx_fin_pdaf_rend_escola_ano (escola_id, exercicio)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_rendimentos",
+      "natureza",
+      "ENUM('CUSTEIO', 'CAPITAL') NOT NULL DEFAULT 'CUSTEIO' AFTER valor"
+    );
 
     // 4) Tabela legada de entradas (mantida para integridade retrocompatível)
     await dbConn.query(`
@@ -387,6 +395,39 @@ async function verificarTrimestreBloqueado(db, escolaId, exercicio, trimestreAlv
 // MOTOR CONTÁBIL TRIMESTRAL COM TRANSPORTE DE SALDO (CARRY-OVER 1º -> 4º TRI)
 // Exportado para uso idêntico tanto na Escola quanto na Auditoria CRE / UNIAG
 // ══════════════════════════════════════════════════════════════════════════════
+function extrairItemRendimentoNorm(raw) {
+  if (raw && typeof raw === "object") {
+    const nat =
+      String(raw.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+        ? "CAPITAL"
+        : "CUSTEIO";
+    if (raw.custeio !== undefined || raw.capital !== undefined) {
+      const custCents = toCents(raw.custeio || 0);
+      const capCents = toCents(raw.capital || 0);
+      return {
+        valorCents: custCents + capCents,
+        custeioCents: custCents,
+        capitalCents: capCents,
+        natureza: nat,
+      };
+    }
+    const vCents = toCents(raw.valor || 0);
+    return {
+      valorCents: vCents,
+      custeioCents: nat === "CAPITAL" ? 0 : vCents,
+      capitalCents: nat === "CAPITAL" ? vCents : 0,
+      natureza: nat,
+    };
+  }
+  const vCents = toCents(raw || 0);
+  return {
+    valorCents: vCents,
+    custeioCents: vCents,
+    capitalCents: 0,
+    natureza: "CUSTEIO",
+  };
+}
+
 export function calcularExercicioCompletoPdaf({
   exercicio,
   uex,
@@ -395,10 +436,10 @@ export function calcularExercicioCompletoPdaf({
   despesas = [],
   prestacoesMap = {},
 }) {
-  // Normaliza mapa de rendimentos (0 = reprogramado ano anterior; 1..12 = meses)
-  const rendCents = {};
+  // Normaliza mapa de rendimentos (0 = reprogramado ano anterior; 1..12 = meses com natureza CUSTEIO | CAPITAL)
+  const rendNorm = {};
   for (let m = 0; m <= 12; m++) {
-    rendCents[m] = toCents(rendimentosMap[m] || 0);
+    rendNorm[m] = extrairItemRendimentoNorm(rendimentosMap[m]);
   }
 
   // Ordena portarias de forma determinística (reprogramadas primeiro, depois data/id)
@@ -414,7 +455,8 @@ export function calcularExercicioCompletoPdaf({
 
   // Estado acumulado de carry-over entre trimestres
   const saldoAnteriorPortaria = new Map(); // portaria_id -> { custeio_cents, capital_cents }
-  let saldoRendimentoAnteriorCents = rendCents[0];
+  let saldoRendAnteriorCustCents = rendNorm[0].custeioCents;
+  let saldoRendAnteriorCapCents = rendNorm[0].capitalCents;
 
   const trimestres = {};
 
@@ -556,17 +598,39 @@ export function calcularExercicioCompletoPdaf({
       }
     }
 
-    // Rendimentos do Trimestre (3 meses + saldo anterior)
+    // Rendimentos do Trimestre (3 meses c/ natureza Custeio/Capital + saldo anterior segregado)
     const m1 = (tri - 1) * 3 + 1;
     const m2 = m1 + 1;
     const m3 = m1 + 2;
-    const somaMesesTriCents = rendCents[m1] + rendCents[m2] + rendCents[m3];
-    const baseAnteriorRendCents = tri === 1 ? rendCents[0] : saldoRendimentoAnteriorCents;
-    const creditoRendTriCents = baseAnteriorRendCents + somaMesesTriCents;
-    const saldoRendFinalCents =
-      creditoRendTriCents - gastosRendCusteioCents - gastosRendCapitalCents;
 
-    saldoRendimentoAnteriorCents = saldoRendFinalCents;
+    const somaMesesCustCents =
+      rendNorm[m1].custeioCents +
+      rendNorm[m2].custeioCents +
+      rendNorm[m3].custeioCents;
+    const somaMesesCapCents =
+      rendNorm[m1].capitalCents +
+      rendNorm[m2].capitalCents +
+      rendNorm[m3].capitalCents;
+    const somaMesesTriCents = somaMesesCustCents + somaMesesCapCents;
+
+    const baseAnteriorCustCents =
+      tri === 1 ? rendNorm[0].custeioCents : saldoRendAnteriorCustCents;
+    const baseAnteriorCapCents =
+      tri === 1 ? rendNorm[0].capitalCents : saldoRendAnteriorCapCents;
+    const baseAnteriorRendCents = baseAnteriorCustCents + baseAnteriorCapCents;
+
+    const creditoRendCustTriCents = baseAnteriorCustCents + somaMesesCustCents;
+    const creditoRendCapTriCents = baseAnteriorCapCents + somaMesesCapCents;
+    const creditoRendTriCents = creditoRendCustTriCents + creditoRendCapTriCents;
+
+    const saldoRendCustFinalCents =
+      creditoRendCustTriCents - gastosRendCusteioCents;
+    const saldoRendCapFinalCents =
+      creditoRendCapTriCents - gastosRendCapitalCents;
+    const saldoRendFinalCents = saldoRendCustFinalCents + saldoRendCapFinalCents;
+
+    saldoRendAnteriorCustCents = saldoRendCustFinalCents;
+    saldoRendAnteriorCapCents = saldoRendCapFinalCents;
 
     const saldoTotalRecursosCents =
       totOrd.saldo_total + totEme.saldo_total + saldoRendFinalCents;
@@ -603,8 +667,23 @@ export function calcularExercicioCompletoPdaf({
       pendencias.push({
         nivel: "ERRO",
         codigo: "SALDO_RENDIMENTO_NEGATIVO",
-        mensagem: "O saldo de Rendimentos está negativo neste trimestre. Confira os rendimentos mensais lançados.",
+        mensagem: "O saldo total de Rendimentos está negativo neste trimestre. Confira os rendimentos mensais lançados.",
       });
+    } else {
+      if (centsToDecimal(saldoRendCustFinalCents) < -0.005) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "SALDO_RENDIMENTO_CUSTEIO_NEGATIVO",
+          mensagem: `O saldo de Rendimentos destinado a Custeio ficou negativo (${centsToDecimal(saldoRendCustFinalCents).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}). Revise a marcação Custeio/Capital nos rendimentos mensais.`,
+        });
+      }
+      if (centsToDecimal(saldoRendCapFinalCents) < -0.005) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "SALDO_RENDIMENTO_CAPITAL_NEGATIVO",
+          mensagem: `O saldo de Rendimentos destinado a Capital ficou negativo (${centsToDecimal(saldoRendCapFinalCents).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}). Revise a marcação Custeio/Capital nos rendimentos mensais.`,
+        });
+      }
     }
 
     for (const d of despesasTri) {
@@ -713,16 +792,39 @@ export function calcularExercicioCompletoPdaf({
       },
       rendimentos: {
         saldo_anterior: centsToDecimal(baseAnteriorRendCents),
+        saldo_anterior_custeio: centsToDecimal(baseAnteriorCustCents),
+        saldo_anterior_capital: centsToDecimal(baseAnteriorCapCents),
         eh_reprogramado_base: tri === 1,
         meses: [
-          { mes: m1, label: `${String(m1).padStart(2, "0")}/${exercicio}`, valor: centsToDecimal(rendCents[m1]) },
-          { mes: m2, label: `${String(m2).padStart(2, "0")}/${exercicio}`, valor: centsToDecimal(rendCents[m2]) },
-          { mes: m3, label: `${String(m3).padStart(2, "0")}/${exercicio}`, valor: centsToDecimal(rendCents[m3]) },
+          {
+            mes: m1,
+            label: `${String(m1).padStart(2, "0")}/${exercicio}`,
+            valor: centsToDecimal(rendNorm[m1].valorCents),
+            natureza: rendNorm[m1].natureza,
+          },
+          {
+            mes: m2,
+            label: `${String(m2).padStart(2, "0")}/${exercicio}`,
+            valor: centsToDecimal(rendNorm[m2].valorCents),
+            natureza: rendNorm[m2].natureza,
+          },
+          {
+            mes: m3,
+            label: `${String(m3).padStart(2, "0")}/${exercicio}`,
+            valor: centsToDecimal(rendNorm[m3].valorCents),
+            natureza: rendNorm[m3].natureza,
+          },
         ],
+        total_trimestre_custeio: centsToDecimal(somaMesesCustCents),
+        total_trimestre_capital: centsToDecimal(somaMesesCapCents),
         total_trimestre: centsToDecimal(somaMesesTriCents),
+        credito_custeio: centsToDecimal(creditoRendCustTriCents),
+        credito_capital: centsToDecimal(creditoRendCapTriCents),
         credito_disponivel: centsToDecimal(creditoRendTriCents),
         despesa_custeio: centsToDecimal(gastosRendCusteioCents),
         despesa_capital: centsToDecimal(gastosRendCapitalCents),
+        saldo_custeio: centsToDecimal(saldoRendCustFinalCents),
+        saldo_capital: centsToDecimal(saldoRendCapFinalCents),
         saldo_final: centsToDecimal(saldoRendFinalCents),
       },
       despesas: despesasTri,
@@ -745,8 +847,13 @@ export function calcularExercicioCompletoPdaf({
     .filter((p) => p.tipo === "EMENDA")
     .reduce((acc, p) => acc + toCents(p.credito_capital), 0);
 
-  let rendEntTotal = 0;
-  for (let m = 0; m <= 12; m++) rendEntTotal += rendCents[m];
+  let rendEntCust = 0;
+  let rendEntCap = 0;
+  for (let m = 0; m <= 12; m++) {
+    rendEntCust += rendNorm[m].custeioCents;
+    rendEntCap += rendNorm[m].capitalCents;
+  }
+  const rendEntTotal = rendEntCust + rendEntCap;
 
   let ordSaiCust = 0, ordSaiCap = 0;
   let emeSaiCust = 0, emeSaiCap = 0;
@@ -764,11 +871,11 @@ export function calcularExercicioCompletoPdaf({
     }
   }
 
-  const buildBucket = (ec, ek, sc, sk, isRendimento = false) => {
+  const buildBucket = (ec, ek, sc, sk) => {
     const entTot = ec + ek;
     const saiTot = sc + sk;
-    const sCust = isRendimento ? entTot - saiTot : ec - sc;
-    const sCap = isRendimento ? 0 : ek - sk;
+    const sCust = ec - sc;
+    const sCap = ek - sk;
     return {
       entradas_custeio: centsToDecimal(ec),
       entradas_capital: centsToDecimal(ek),
@@ -785,16 +892,16 @@ export function calcularExercicioCompletoPdaf({
   const resumo = {
     ordinario: buildBucket(ordEntCust, ordEntCap, ordSaiCust, ordSaiCap),
     emenda: buildBucket(emeEntCust, emeEntCap, emeSaiCust, emeSaiCap),
-    rendimento: buildBucket(rendEntTotal, 0, renSaiCust, renSaiCap, true),
+    rendimento: buildBucket(rendEntCust, rendEntCap, renSaiCust, renSaiCap),
     total: {
-      entradas_custeio: centsToDecimal(ordEntCust + emeEntCust + rendEntTotal),
-      entradas_capital: centsToDecimal(ordEntCap + emeEntCap),
+      entradas_custeio: centsToDecimal(ordEntCust + emeEntCust + rendEntCust),
+      entradas_capital: centsToDecimal(ordEntCap + emeEntCap + rendEntCap),
       entradas_total: centsToDecimal(ordEntCust + ordEntCap + emeEntCust + emeEntCap + rendEntTotal),
       saidas_custeio: centsToDecimal(ordSaiCust + emeSaiCust + renSaiCust),
       saidas_capital: centsToDecimal(ordSaiCap + emeSaiCap + renSaiCap),
       saidas_total: centsToDecimal(ordSaiCust + ordSaiCap + emeSaiCust + emeSaiCap + renSaiCust + renSaiCap),
-      saldo_custeio: centsToDecimal((ordEntCust - ordSaiCust) + (emeEntCust - emeSaiCust) + (rendEntTotal - renSaiCust - renSaiCap)),
-      saldo_capital: centsToDecimal((ordEntCap - ordSaiCap) + (emeEntCap - emeSaiCap)),
+      saldo_custeio: centsToDecimal((ordEntCust - ordSaiCust) + (emeEntCust - emeSaiCust) + (rendEntCust - renSaiCust)),
+      saldo_capital: centsToDecimal((ordEntCap - ordSaiCap) + (emeEntCap - emeSaiCap) + (rendEntCap - renSaiCap)),
       saldo_total: centsToDecimal(
         (ordEntCust + ordEntCap + emeEntCust + emeEntCap + rendEntTotal) -
         (ordSaiCust + ordSaiCap + emeSaiCust + emeSaiCap + renSaiCust + renSaiCap)
@@ -859,7 +966,12 @@ export function resolverCadeiaMultiAnualPdaf({
   const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, anoAlvo);
 
   let portariasTransportadas = [];
-  let saldoRendTransportado = 0;
+  let saldoRendTransportadoObj = {
+    valor: 0,
+    custeio: 0,
+    capital: 0,
+    natureza: "CUSTEIO",
+  };
 
   for (let ano = anoInicial; ano <= anoAlvo; ano++) {
     const portariasNativas = portariasHistoricas
@@ -880,12 +992,21 @@ export function resolverCadeiaMultiAnualPdaf({
     const rendBrutoAno = rendimentosPorAno[ano] || {};
     const rendMapEfetivo = {};
     for (let m = 1; m <= 12; m++) {
-      rendMapEfetivo[m] = Number(rendBrutoAno[m] || 0);
+      const itemNorm = extrairItemRendimentoNorm(rendBrutoAno[m]);
+      rendMapEfetivo[m] = {
+        valor: centsToDecimal(itemNorm.valorCents),
+        natureza: itemNorm.natureza,
+      };
     }
-    rendMapEfetivo[0] =
-      ano === ANO_MARCO_ZERO_PDAF
-        ? Number(rendBrutoAno[0] || 0)
-        : saldoRendTransportado;
+    if (ano === ANO_MARCO_ZERO_PDAF) {
+      const item0 = extrairItemRendimentoNorm(rendBrutoAno[0]);
+      rendMapEfetivo[0] = {
+        valor: centsToDecimal(item0.valorCents),
+        natureza: item0.natureza,
+      };
+    } else {
+      rendMapEfetivo[0] = { ...saldoRendTransportadoObj };
+    }
 
     const despesasAno = despesasHistoricas.filter((d) => Number(d.exercicio) === ano);
 
@@ -899,6 +1020,14 @@ export function resolverCadeiaMultiAnualPdaf({
     });
 
     if (ano === anoAlvo) {
+      const rendValoresSimples = {};
+      const rendNaturezasMap = {};
+      for (let m = 0; m <= 12; m++) {
+        const it = extrairItemRendimentoNorm(rendMapEfetivo[m]);
+        rendValoresSimples[m] = centsToDecimal(it.valorCents);
+        rendNaturezasMap[m] = it.natureza;
+      }
+
       let reprogramado2024 = null;
       if (anoAlvo === ANO_MARCO_ZERO_PDAF) {
         const portarias2024 = portariasNativas.filter((p) => Boolean(p.eh_reprogramado));
@@ -910,11 +1039,13 @@ export function resolverCadeiaMultiAnualPdaf({
           (acc, p) => acc + toCents(p.credito_capital),
           0
         );
-        const rend2024Cents = toCents(rendMapEfetivo[0] || 0);
+        const r0Norm = extrairItemRendimentoNorm(rendMapEfetivo[0]);
+        const rend2024Cents = r0Norm.valorCents;
         reprogramado2024 = {
           custeio: centsToDecimal(cust2024Cents),
           capital: centsToDecimal(cap2024Cents),
           rendimento: centsToDecimal(rend2024Cents),
+          rendimento_natureza: r0Norm.natureza,
           total: centsToDecimal(cust2024Cents + cap2024Cents + rend2024Cents),
           portarias: portarias2024,
         };
@@ -924,7 +1055,8 @@ export function resolverCadeiaMultiAnualPdaf({
         calculado: calcAno,
         portariasEfetivas,
         portariasNativas,
-        rendimentosMapEfetivo: rendMapEfetivo,
+        rendimentosMapEfetivo: rendValoresSimples,
+        rendimentosNaturezaEfetiva: rendNaturezasMap,
         despesasAno,
         reprogramado_2024: reprogramado2024,
       };
@@ -932,7 +1064,16 @@ export function resolverCadeiaMultiAnualPdaf({
 
     // Prepara transporte automático do 4º Trimestre de `ano` para o 1º Trimestre de `ano + 1`
     const tri4 = calcAno.trimestres?.[4];
-    saldoRendTransportado = Number(tri4?.rendimentos?.saldo_final || 0);
+    saldoRendTransportadoObj = {
+      valor: Number(tri4?.rendimentos?.saldo_final || 0),
+      custeio: Number(tri4?.rendimentos?.saldo_custeio || 0),
+      capital: Number(tri4?.rendimentos?.saldo_capital || 0),
+      natureza:
+        Number(tri4?.rendimentos?.saldo_capital || 0) > 0 &&
+        Number(tri4?.rendimentos?.saldo_custeio || 0) <= 0
+          ? "CAPITAL"
+          : "CUSTEIO",
+    };
 
     const linhasFinais = [
       ...(tri4?.ordinario?.linhas || []),
@@ -1007,7 +1148,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       [escolaId, anoInicial, exercicio]
     ),
     db.query(
-      `SELECT exercicio, mes, valor, observacoes, atualizado_por, atualizado_em
+      `SELECT exercicio, mes, valor, natureza, observacoes, atualizado_por, atualizado_em
          FROM financeiro_pdaf_rendimentos
         WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
         ORDER BY exercicio ASC, mes ASC`,
@@ -1081,10 +1222,18 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     const mesNum = Number(r.mes);
     if (!rendimentosPorAno[anoR]) {
       rendimentosPorAno[anoR] = {};
-      for (let m = 0; m <= 12; m++) rendimentosPorAno[anoR][m] = 0;
+      for (let m = 0; m <= 12; m++) {
+        rendimentosPorAno[anoR][m] = { valor: 0, natureza: "CUSTEIO" };
+      }
     }
     if (mesNum >= 0 && mesNum <= 12) {
-      rendimentosPorAno[anoR][mesNum] = Number(r.valor || 0);
+      rendimentosPorAno[anoR][mesNum] = {
+        valor: Number(r.valor || 0),
+        natureza:
+          String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+            ? "CAPITAL"
+            : "CUSTEIO",
+      };
     }
   }
 
@@ -1189,6 +1338,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     portarias_nativas: resolvido.portariasNativas,
     reprogramado_2024: resolvido.reprogramado_2024,
     rendimentos_mensais: resolvido.rendimentosMapEfetivo,
+    rendimentos_natureza: resolvido.rendimentosNaturezaEfetiva,
     despesas: resolvido.despesasAno,
     trimestres: resolvido.calculado.trimestres,
     fichas_emendas: resolvido.calculado.fichas_emendas,
@@ -1270,9 +1420,24 @@ export function gerarBufferPlanilhaPdaf(dadosPdaf) {
         Number(tData?.rendimentos?.saldo_anterior || 0),
       ],
       ["MÊS", "VALOR"],
-      [mesesRend[0]?.label || "", Number(mesesRend[0]?.valor || 0)],
-      [mesesRend[1]?.label || "", Number(mesesRend[1]?.valor || 0)],
-      [mesesRend[2]?.label || "", Number(mesesRend[2]?.valor || 0)],
+      [
+        mesesRend[0]
+          ? `${mesesRend[0].label} (${mesesRend[0].natureza === "CAPITAL" ? "Cap." : "Cust."})`
+          : "",
+        Number(mesesRend[0]?.valor || 0),
+      ],
+      [
+        mesesRend[1]
+          ? `${mesesRend[1].label} (${mesesRend[1].natureza === "CAPITAL" ? "Cap." : "Cust."})`
+          : "",
+        Number(mesesRend[1]?.valor || 0),
+      ],
+      [
+        mesesRend[2]
+          ? `${mesesRend[2].label} (${mesesRend[2].natureza === "CAPITAL" ? "Cap." : "Cust."})`
+          : "",
+        Number(mesesRend[2]?.valor || 0),
+      ],
       ["SUBTOTAL TRIMESTRE", Number(tData?.rendimentos?.total_trimestre || 0)],
       ["TOTAL RENDIMENTOS", Number(tData?.rendimentos?.credito_disponivel || 0)],
     ];
@@ -1962,13 +2127,18 @@ router.put("/pdaf/rendimentos", async (req, res) => {
       const mes = Number(item?.mes);
       if (!Number.isInteger(mes) || mes < 0 || mes > 12) continue;
       const valCents = Math.max(0, toCents(item?.valor));
+      const natLimpa =
+        String(item?.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+          ? "CAPITAL"
+          : "CUSTEIO";
       await db.query(
-        `INSERT INTO financeiro_pdaf_rendimentos (escola_id, exercicio, mes, valor, atualizado_por)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO financeiro_pdaf_rendimentos (escola_id, exercicio, mes, valor, natureza, atualizado_por)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            valor = VALUES(valor),
+           natureza = VALUES(natureza),
            atualizado_por = VALUES(atualizado_por)`,
-        [escolaId, exercicio, mes, centsToDecimal(valCents), usuario]
+        [escolaId, exercicio, mes, centsToDecimal(valCents), natLimpa, usuario]
       );
     }
 

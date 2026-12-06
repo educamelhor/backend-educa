@@ -101,7 +101,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(
-        `SELECT escola_id, exercicio, mes, valor, atualizado_em
+        `SELECT escola_id, exercicio, mes, valor, natureza, atualizado_em
            FROM financeiro_pdaf_rendimentos
           WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})`,
         [anoInicial, exercicio, ...escolaIds]
@@ -177,11 +177,19 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       const porAno = rendMapPorEscola.get(eid);
       if (!porAno[anoR]) {
         porAno[anoR] = {};
-        for (let m = 0; m <= 12; m++) porAno[anoR][m] = 0;
+        for (let m = 0; m <= 12; m++) {
+          porAno[anoR][m] = { valor: 0, natureza: "CUSTEIO" };
+        }
       }
       const m = Number(r.mes);
       if (m >= 0 && m <= 12) {
-        porAno[anoR][m] = Number(r.valor || 0);
+        porAno[anoR][m] = {
+          valor: Number(r.valor || 0),
+          natureza:
+            String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+              ? "CAPITAL"
+              : "CUSTEIO",
+        };
       }
     }
 
