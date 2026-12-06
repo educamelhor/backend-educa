@@ -2430,6 +2430,29 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       ]
     );
 
+    // Se a despesa mudou de trimestre/exercício, mantém dossiê e eventuais parcelas irmãs sincronizados
+    if (atual.grupo_rateio_uid) {
+      await db.query(
+        `UPDATE financeiro_pdaf_despesas
+            SET exercicio = ?, trimestre = ?, data_pagamento = ?
+          WHERE escola_id = ? AND grupo_rateio_uid = ? AND id <> ?`,
+        [ano, novoTrimestre, dataIso, escolaId, atual.grupo_rateio_uid, id]
+      );
+      await db.query(
+        `UPDATE financeiro_pdaf_documentos
+            SET exercicio = ?, trimestre = ?
+          WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)`,
+        [ano, novoTrimestre, escolaId, id, atual.grupo_rateio_uid]
+      );
+    } else {
+      await db.query(
+        `UPDATE financeiro_pdaf_documentos
+            SET exercicio = ?, trimestre = ?
+          WHERE escola_id = ? AND despesa_id = ?`,
+        [ano, novoTrimestre, escolaId, id]
+      );
+    }
+
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
       filesObj: req.files,
@@ -2453,6 +2476,146 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     try { await db.query("ROLLBACK"); } catch {}
     console.error("[FINANCEIRO][PUT /pdaf/despesas/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao atualizar compra/despesa." });
+  }
+});
+
+// 8.1) POST /api/financeiro/pdaf/despesas/:id/rever-trimestre — Reexecuta identificação automática de trimestre
+router.post("/pdaf/despesas/:id/rever-trimestre", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const id = Number(req.params.id);
+  if (!escolaId || !id) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureFinanceiroTables(db);
+    const [[atual]] = await db.query(
+      `SELECT id, exercicio, trimestre,
+              DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento,
+              grupo_rateio_uid
+         FROM financeiro_pdaf_despesas
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
+      [id, escolaId]
+    );
+    if (!atual) {
+      return res.status(404).json({ ok: false, message: "Despesa não localizada." });
+    }
+
+    const anoAtual = Number(req.body?.exercicio_atual || atual.exercicio);
+    const triAtual = Number(req.body?.trimestre_atual || atual.trimestre);
+
+    const [docs] = await db.query(
+      atual.grupo_rateio_uid
+        ? `SELECT id, tipo_doc, nome_original, mime_type, storage_provider, storage_key
+             FROM financeiro_pdaf_documentos
+            WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)
+            ORDER BY id ASC`
+        : `SELECT id, tipo_doc, nome_original, mime_type, storage_provider, storage_key
+             FROM financeiro_pdaf_documentos
+            WHERE escola_id = ? AND despesa_id = ?
+            ORDER BY id ASC`,
+      atual.grupo_rateio_uid ? [escolaId, id, atual.grupo_rateio_uid] : [escolaId, id]
+    );
+
+    let dataIdentificadaIso = null;
+    let origemIdentificacao = "DATA_PAGAMENTO";
+
+    if (Array.isArray(docs) && docs.length > 0) {
+      const arquivosOs = [];
+      const arquivosNf = [];
+      const arquivosCp = [];
+
+      for (const doc of docs) {
+        try {
+          const buffer = await lerBufferDocumentoPdaf(doc);
+          const itemArq = {
+            buffer,
+            mimetype: doc.mime_type || "application/pdf",
+            originalname: doc.nome_original || "documento.pdf",
+          };
+          if (doc.tipo_doc === "OS_ORCAMENTOS") arquivosOs.push(itemArq);
+          else if (doc.tipo_doc === "NOTA_FISCAL") arquivosNf.push(itemArq);
+          else if (doc.tipo_doc === "COMPROVANTE") arquivosCp.push(itemArq);
+        } catch (readErr) {
+          console.warn(
+            `[FINANCEIRO][REVER_TRIMESTRE] Aviso ao ler doc ${doc.id}:`,
+            readErr?.message
+          );
+        }
+      }
+
+      if (arquivosOs.length + arquivosNf.length + arquivosCp.length > 0) {
+        const [[uexRow]] = await db.query(
+          "SELECT nome_uex, cnpj FROM financeiro_uex_config WHERE escola_id = ? LIMIT 1",
+          [escolaId]
+        );
+        const analise = await analisarDossieDespesaPdaf({
+          arquivosOs,
+          arquivosNf,
+          arquivosCp,
+          exercicio: anoAtual,
+          trimestre: triAtual,
+          uex: uexRow || {},
+          portariasVigentes: [],
+          proximoNumeroCompra: 1,
+        });
+        if (analise?.campos_sugeridos?.data_pagamento) {
+          dataIdentificadaIso = normalizarDataIso(
+            analise.campos_sugeridos.data_pagamento,
+            true
+          );
+          origemIdentificacao = "DOSSIE_DOCUMENTAL";
+        }
+      }
+    }
+
+    if (!dataIdentificadaIso) {
+      dataIdentificadaIso = normalizarDataIso(
+        req.body?.data_pagamento_atual || atual.data_pagamento,
+        true
+      );
+    }
+
+    if (!dataIdentificadaIso) {
+      return res.status(422).json({
+        ok: false,
+        message: "Não foi possível identificar uma data válida de pagamento.",
+      });
+    }
+
+    const anoIdentificado = Number(dataIdentificadaIso.slice(0, 4));
+    const mesIdentificado = Number(dataIdentificadaIso.slice(5, 7));
+    const triIdentificado = Math.ceil(mesIdentificado / 3);
+    const jaCorreto =
+      anoIdentificado === anoAtual && triIdentificado === triAtual;
+
+    const statusBloqDestino = !jaCorreto
+      ? await verificarTrimestreBloqueado(
+          db,
+          escolaId,
+          anoIdentificado,
+          triIdentificado
+        )
+      : null;
+
+    return res.json({
+      ok: true,
+      ja_correto: jaCorreto,
+      origem_identificacao: origemIdentificacao,
+      data_pagamento_identificada: dataIdentificadaIso,
+      atual: { exercicio: anoAtual, trimestre: triAtual },
+      identificado: { exercicio: anoIdentificado, trimestre: triIdentificado },
+      bloqueado_destino: Boolean(statusBloqDestino),
+      status_destino: statusBloqDestino || null,
+    });
+  } catch (err) {
+    console.error("[FINANCEIRO][POST /pdaf/despesas/:id/rever-trimestre]", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao verificar automaticamente o trimestre da despesa.",
+    });
   }
 });
 
