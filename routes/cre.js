@@ -32,6 +32,10 @@ import {
   CARGOS_CRE_LABELS,
   exigirCargoRegional,
 } from "../middleware/verificarRegional.js";
+import {
+  gerarAcessoDocumentoPdaf,
+  lerBufferDocumentoPdaf,
+} from "../services/pdafStorageService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = _dirname(__filename);
@@ -759,11 +763,114 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
         diretor: escola.diretor || null,
       },
     });
-  } catch (err) {
-    console.error("[CRE][GET /uniag/escolas/:escolaId/pdaf] Erro:", err);
-    return res.status(500).json({ ok: false, message: "Erro ao inspecionar execução financeira da escola." });
+    } catch (err) {
+      console.error("[CRE][GET /uniag/escolas/:escolaId/pdaf] Erro:", err);
+      return res.status(500).json({ ok: false, message: "Erro ao inspecionar execução financeira da escola." });
+    }
   }
-});
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 3.1) UNIAG — Abrir / Baixar Documento do Dossiê Comprobatório da Escola (OS, NF, CP)
+// Valida estritamente se a escola pertence à jurisdição da Regional logada (Zero-Trust)
+// ══════════════════════════════════════════════════════════════════════════════
+router.get(
+  "/uniag/escolas/:escolaId/documentos/:docId/abrir",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const escolaId = Number(req.params.escolaId);
+    const docId = Number(req.params.docId);
+
+    if (!escolaId || !docId) {
+      return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+    }
+
+    try {
+      await ensureFinanceiroTables(db);
+      const [[escola]] = await db.query(
+        "SELECT id FROM escolas WHERE id = ? AND regional_id = ? LIMIT 1",
+        [escolaId, regionalId]
+      );
+      if (!escola) {
+        return res.status(404).json({
+          ok: false,
+          message: "Unidade escolar fora da jurisdição desta Coordenação Regional.",
+        });
+      }
+
+      const [[docRow]] = await db.query(
+        `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+           FROM financeiro_pdaf_documentos
+          WHERE id = ? AND escola_id = ?
+          LIMIT 1`,
+        [docId, escolaId]
+      );
+      if (!docRow) {
+        return res.status(404).json({ ok: false, message: "Documento não localizado." });
+      }
+
+      const acesso = await gerarAcessoDocumentoPdaf(docRow, 900);
+      return res.json(acesso);
+    } catch (err) {
+      console.error("[CRE][GET /uniag/escolas/:escolaId/documentos/:docId/abrir]", err);
+      return res.status(500).json({
+        ok: false,
+        message: err?.message || "Erro ao gerar acesso ao documento comprobatório.",
+      });
+    }
+  }
+);
+
+router.get(
+  "/uniag/escolas/:escolaId/documentos/:docId/conteudo",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const escolaId = Number(req.params.escolaId);
+    const docId = Number(req.params.docId);
+
+    if (!escolaId || !docId) {
+      return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+    }
+
+    try {
+      await ensureFinanceiroTables(db);
+      const [[escola]] = await db.query(
+        "SELECT id FROM escolas WHERE id = ? AND regional_id = ? LIMIT 1",
+        [escolaId, regionalId]
+      );
+      if (!escola) {
+        return res.status(404).json({
+          ok: false,
+          message: "Unidade escolar fora da jurisdição desta Coordenação Regional.",
+        });
+      }
+
+      const [[docRow]] = await db.query(
+        `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+           FROM financeiro_pdaf_documentos
+          WHERE id = ? AND escola_id = ?
+          LIMIT 1`,
+        [docId, escolaId]
+      );
+      if (!docRow) {
+        return res.status(404).json({ ok: false, message: "Documento não localizado." });
+      }
+
+      const buffer = await lerBufferDocumentoPdaf(docRow);
+      const safeName = String(docRow.nome_original || "documento.pdf").replace(/[^\x20-\x7E]/g, "_");
+      res.setHeader("Content-Type", docRow.mime_type || "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+      return res.send(buffer);
+    } catch (err) {
+      console.error("[CRE][GET /uniag/escolas/:escolaId/documentos/:docId/conteudo]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao abrir documento comprobatório." });
+    }
+  }
+);
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 4) UNIAG — Decisão de Pré-Auditoria SEI sobre o Trimestre da Escola

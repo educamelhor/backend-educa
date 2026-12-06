@@ -11,10 +11,67 @@
 
 import express from "express";
 import crypto from "crypto";
+import multer from "multer";
 import XLSX from "xlsx";
 import pool from "../db.js";
+import {
+  salvarArquivoPdafStorage,
+  gerarAcessoDocumentoPdaf,
+  lerBufferDocumentoPdaf,
+  removerArquivoPdafStorage,
+  resolverMimeEExtensaoPdaf,
+} from "../services/pdafStorageService.js";
+import { analisarDossieDespesaPdaf } from "../services/pdafDocumentoExtractor.js";
 
 const router = express.Router();
+
+const pdafDocsUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024, files: 18 },
+  fileFilter: (_req, file, cb) => {
+    const info = resolverMimeEExtensaoPdaf(file);
+    if (!info.ok) {
+      return cb(
+        new Error(
+          `Formato não suportado (${file.originalname}). Envie PDF, Imagem (JPG/PNG/WEBP) ou XML.`
+        )
+      );
+    }
+    cb(null, true);
+  },
+});
+
+const CAMPOS_UPLOAD_DOSSIE = [
+  { name: "os_files", maxCount: 6 },
+  { name: "nf_files", maxCount: 6 },
+  { name: "cp_files", maxCount: 6 },
+];
+
+function maybeMultipartDossie(req, res, next) {
+  if (req.is("multipart/form-data")) {
+    return pdafDocsUpload.fields(CAMPOS_UPLOAD_DOSSIE)(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          ok: false,
+          message: err.message || "Falha ao processar arquivos anexados.",
+        });
+      }
+      if (typeof req.body?.payload_json === "string") {
+        try {
+          const parsed = JSON.parse(req.body.payload_json);
+          req.body = { ...req.body, ...parsed };
+        } catch {
+          return res.status(400).json({
+            ok: false,
+            message: "Dados do formulário inválidos (payload_json).",
+          });
+        }
+      }
+      next();
+    });
+  }
+  return next();
+}
 
 const FONTES_VALIDAS = new Set(["ORDINARIO", "EMENDA", "RENDIMENTO"]);
 const TIPOS_PORTARIA_VALIDOS = new Set(["ORDINARIO", "EMENDA"]);
@@ -191,6 +248,31 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         PRIMARY KEY (id),
         UNIQUE KEY uk_fin_pdaf_prest_tri (escola_id, exercicio, trimestre),
         INDEX idx_fin_pdaf_prest_status (exercicio, trimestre, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 7) Dossiê Comprobatório das Despesas PDAF (OS / 3 Orçamentos, NF c/ Carimbo, Comprovantes)
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS financeiro_pdaf_documentos (
+        id                      INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        escola_id               INT NOT NULL,
+        exercicio               INT NOT NULL,
+        trimestre               TINYINT NOT NULL DEFAULT 1,
+        despesa_id              INT UNSIGNED DEFAULT NULL,
+        grupo_rateio_uid        VARCHAR(64) DEFAULT NULL,
+        tipo_doc                ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE') NOT NULL,
+        nome_original           VARCHAR(255) NOT NULL,
+        mime_type               VARCHAR(120) NOT NULL,
+        tamanho_bytes           INT UNSIGNED NOT NULL DEFAULT 0,
+        storage_provider        ENUM('S3', 'LOCAL') NOT NULL DEFAULT 'S3',
+        storage_key             VARCHAR(500) NOT NULL,
+        metadados_extracao_json LONGTEXT DEFAULT NULL,
+        criado_por              VARCHAR(200) DEFAULT NULL,
+        criado_em               DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (id),
+        INDEX idx_fin_pdaf_doc_escola_ano (escola_id, exercicio, trimestre),
+        INDEX idx_fin_pdaf_doc_despesa (despesa_id),
+        INDEX idx_fin_pdaf_doc_rateio (grupo_rateio_uid)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
@@ -556,6 +638,28 @@ export function calcularExercicioCompletoPdaf({
       }
     }
 
+    // Checklist documental Pré-UNIAG (evita duplicidade em despesas rateadas)
+    const gruposVerificadosDossie = new Set();
+    for (const d of despesasTri) {
+      const chaveGrupo = d.grupo_rateio_uid ? `G_${d.grupo_rateio_uid}` : `D_${d.id}`;
+      if (gruposVerificadosDossie.has(chaveGrupo)) continue;
+      gruposVerificadosDossie.add(chaveGrupo);
+
+      const docs = Array.isArray(d.documentos) ? d.documentos : [];
+      const faltantes = [];
+      if (!docs.some((doc) => doc.tipo_doc === "OS_ORCAMENTOS")) faltantes.push("OS/Orçamentos");
+      if (!docs.some((doc) => doc.tipo_doc === "NOTA_FISCAL")) faltantes.push("Nota Fiscal");
+      if (!docs.some((doc) => doc.tipo_doc === "COMPROVANTE")) faltantes.push("Comprovante");
+
+      if (faltantes.length > 0) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "DOSSIE_DOCUMENTAL_INCOMPLETO",
+          mensagem: `A Compra ${d.compra} (${d.fornecedor}) está sem anexo digital de: ${faltantes.join(", ")}.`,
+        });
+      }
+    }
+
     const prestInfo = prestacoesMap[tri] || null;
     const statusTri = prestInfo?.status || "EM_ELABORACAO";
 
@@ -878,6 +982,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     [prestRows],
     [anosPort],
     [anosDesp],
+    [docsRows],
   ] = await Promise.all([
     db.query(
       "SELECT id, nome, apelido, cnpj, endereco, cidade, estado FROM escolas WHERE id = ? LIMIT 1",
@@ -936,6 +1041,16 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     ),
     db.query("SELECT DISTINCT exercicio FROM financeiro_pdaf_portarias WHERE escola_id = ?", [escolaId]),
     db.query("SELECT DISTINCT exercicio FROM financeiro_pdaf_despesas WHERE escola_id = ?", [escolaId]),
+    db.query(
+      `SELECT
+         id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid,
+         tipo_doc, nome_original, mime_type, tamanho_bytes,
+         DATE_FORMAT(criado_em, '%Y-%m-%d %H:%i:%s') AS criado_em
+       FROM financeiro_pdaf_documentos
+       WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
+       ORDER BY id ASC`,
+      [escolaId, anoInicial, exercicio]
+    ),
   ]);
 
   const esc = escolaRows?.[0] || {};
@@ -973,18 +1088,64 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     }
   }
 
-  const despesasHistoricas = (despesasRows || []).map((d) => ({
-    ...d,
-    exercicio: Number(d.exercicio),
-    trimestre: parseTrimestre(d.trimestre, d.data_pagamento),
-    portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
-    fonte_codigo:
-      d.fonte_recurso === "RENDIMENTO"
-        ? "Rendimentos"
-        : d.numero_portaria || d.fonte_recurso,
-    valor_custeio: Number(d.valor_custeio || 0),
-    valor_capital: Number(d.valor_capital || 0),
-  }));
+  const docsPorDespesaId = new Map();
+  const docsPorRateioUid = new Map();
+  for (const doc of docsRows || []) {
+    const itemLimpo = {
+      id: Number(doc.id),
+      tipo_doc: doc.tipo_doc,
+      nome_original: doc.nome_original,
+      mime_type: doc.mime_type,
+      tamanho_bytes: Number(doc.tamanho_bytes || 0),
+      criado_em: doc.criado_em || null,
+    };
+    if (doc.grupo_rateio_uid) {
+      const listaG = docsPorRateioUid.get(doc.grupo_rateio_uid) || [];
+      listaG.push(itemLimpo);
+      docsPorRateioUid.set(doc.grupo_rateio_uid, listaG);
+    } else if (doc.despesa_id) {
+      const did = Number(doc.despesa_id);
+      const listaD = docsPorDespesaId.get(did) || [];
+      listaD.push(itemLimpo);
+      docsPorDespesaId.set(did, listaD);
+    }
+  }
+
+  const despesasHistoricas = (despesasRows || []).map((d) => {
+    const docsDiretos = docsPorDespesaId.get(Number(d.id)) || [];
+    const docsRateio = d.grupo_rateio_uid
+      ? docsPorRateioUid.get(d.grupo_rateio_uid) || []
+      : [];
+    const mapUnicos = new Map();
+    for (const item of [...docsRateio, ...docsDiretos]) {
+      mapUnicos.set(item.id, item);
+    }
+    const documentos = Array.from(mapUnicos.values());
+    const temOs = documentos.some((x) => x.tipo_doc === "OS_ORCAMENTOS");
+    const temNf = documentos.some((x) => x.tipo_doc === "NOTA_FISCAL");
+    const temCp = documentos.some((x) => x.tipo_doc === "COMPROVANTE");
+
+    return {
+      ...d,
+      exercicio: Number(d.exercicio),
+      trimestre: parseTrimestre(d.trimestre, d.data_pagamento),
+      portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
+      fonte_codigo:
+        d.fonte_recurso === "RENDIMENTO"
+          ? "Rendimentos"
+          : d.numero_portaria || d.fonte_recurso,
+      valor_custeio: Number(d.valor_custeio || 0),
+      valor_capital: Number(d.valor_capital || 0),
+      documentos,
+      dossie_status: {
+        tem_os: temOs,
+        tem_nf: temNf,
+        tem_cp: temCp,
+        completo: temOs && temNf && temCp,
+        total_arquivos: documentos.length,
+      },
+    };
+  });
 
   const prestacoesMap = {};
   for (const pr of prestRows || []) {
@@ -1818,8 +1979,180 @@ router.put("/pdaf/rendimentos", async (req, res) => {
   }
 });
 
-// 7) POST /api/financeiro/pdaf/despesas — Registrar Compra Simples ou Rateada (Split em 2+ Portarias)
-router.post("/pdaf/despesas", async (req, res) => {
+// Helper interno para gravar os arquivos dos 3 cards (OS, NF, CP) vinculados à despesa/rateio
+async function salvarArquivosDoRequestNoBanco({
+  db,
+  filesObj,
+  escolaId,
+  exercicio,
+  trimestre,
+  despesaId,
+  grupoRateioUid,
+  metadadosExtracaoJson,
+  criadoPor,
+}) {
+  if (!filesObj) return [];
+  const lotes = [
+    { tipo: "OS_ORCAMENTOS", lista: filesObj.os_files || [] },
+    { tipo: "NOTA_FISCAL", lista: filesObj.nf_files || [] },
+    { tipo: "COMPROVANTE", lista: filesObj.cp_files || [] },
+  ];
+
+  const totalArquivos = lotes.reduce((acc, l) => acc + l.lista.length, 0);
+  if (totalArquivos === 0) return [];
+
+  const objetosSalvosNoStorage = [];
+  try {
+    for (const lote of lotes) {
+      for (const f of lote.lista) {
+        const up = await salvarArquivoPdafStorage({
+          buffer: f.buffer,
+          mimeType: f.mimetype,
+          originalName: f.originalname,
+          escolaId,
+          exercicio,
+          trimestre,
+          tipoDoc: lote.tipo,
+        });
+        objetosSalvosNoStorage.push({ ...up, tipoDoc: lote.tipo });
+      }
+    }
+
+    const metaStr =
+      metadadosExtracaoJson && typeof metadadosExtracaoJson === "object"
+        ? JSON.stringify(metadadosExtracaoJson)
+        : typeof metadadosExtracaoJson === "string" && metadadosExtracaoJson.trim()
+        ? metadadosExtracaoJson.trim()
+        : null;
+
+    const docIds = [];
+    for (const obj of objetosSalvosNoStorage) {
+      const [insDoc] = await db.query(
+        `INSERT INTO financeiro_pdaf_documentos (
+           escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid,
+           tipo_doc, nome_original, mime_type, tamanho_bytes,
+           storage_provider, storage_key, metadados_extracao_json, criado_por
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          escolaId,
+          exercicio,
+          trimestre,
+          despesaId || null,
+          grupoRateioUid || null,
+          obj.tipoDoc,
+          obj.nomeOriginal,
+          obj.mimeType,
+          obj.tamanhoBytes,
+          obj.storageProvider,
+          obj.storageKey,
+          metaStr,
+          criadoPor || null,
+        ]
+      );
+      docIds.push(insDoc.insertId);
+    }
+    return docIds;
+  } catch (err) {
+    // Rollback compensatório no S3/disco caso o banco falhe
+    for (const obj of objetosSalvosNoStorage) {
+      await removerArquivoPdafStorage({
+        storage_provider: obj.storageProvider,
+        storage_key: obj.storageKey,
+      });
+    }
+    throw err;
+  }
+}
+
+// 6.5) POST /api/financeiro/pdaf/despesas/analisar-arquivos — Extração Automática + Leitura de Carimbo
+router.post(
+  "/pdaf/despesas/analisar-arquivos",
+  (req, res, next) => {
+    pdafDocsUpload.fields(CAMPOS_UPLOAD_DOSSIE)(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          ok: false,
+          message: err.message || "Falha no upload dos documentos para análise.",
+        });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    const db = req.db || pool;
+    const escolaId = getEscolaId(req);
+    if (!escolaId) {
+      return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
+    }
+
+    const arquivosOs = req.files?.os_files || [];
+    const arquivosNf = req.files?.nf_files || [];
+    const arquivosCp = req.files?.cp_files || [];
+
+    if (arquivosOs.length + arquivosNf.length + arquivosCp.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        message: "Anexe ao menos um arquivo (OS, Nota Fiscal ou Comprovante) para extrair os dados.",
+      });
+    }
+
+    try {
+      const exercicio = parseExercicio(req.body?.exercicio);
+      const trimestre = parseTrimestre(req.body?.trimestre);
+      const dadosEscola = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
+      const triData = dadosEscola?.trimestres?.[trimestre] || {};
+
+      const portariasVigentes = [
+        ...(triData?.ordinario?.linhas || []).map((l) => ({
+          id: l.portaria_id,
+          numero_portaria: l.numero_portaria,
+          titulo_portaria: l.titulo_portaria,
+          tipo: "ORDINARIO",
+          saldo_custeio: l.saldo_custeio,
+          saldo_capital: l.saldo_capital,
+        })),
+        ...(triData?.emendas?.linhas || []).map((l) => ({
+          id: l.portaria_id,
+          numero_portaria: l.numero_portaria,
+          titulo_portaria: l.titulo_portaria,
+          tipo: "EMENDA",
+          saldo_custeio: l.saldo_custeio,
+          saldo_capital: l.saldo_capital,
+        })),
+      ];
+
+      // Calcula próximo número sequencial de compra no trimestre
+      const comprasUnicas = new Set(
+        (triData?.despesas || []).map((d) =>
+          d.grupo_rateio_uid ? `G_${d.grupo_rateio_uid}` : `C_${d.compra || d.id}`
+        )
+      );
+      const proximoNumeroCompra = comprasUnicas.size + 1;
+
+      const resultado = await analisarDossieDespesaPdaf({
+        arquivosOs,
+        arquivosNf,
+        arquivosCp,
+        exercicio,
+        trimestre,
+        uex: dadosEscola?.uex || {},
+        portariasVigentes,
+        proximoNumeroCompra,
+      });
+
+      return res.json(resultado);
+    } catch (err) {
+      console.error("[FINANCEIRO][POST /pdaf/despesas/analisar-arquivos]", err);
+      return res.status(500).json({
+        ok: false,
+        message: "Erro ao analisar os documentos enviados.",
+      });
+    }
+  }
+);
+
+// 7) POST /api/financeiro/pdaf/despesas — Registrar Compra Simples ou Rateada (com ou sem Dossiê Anexado)
+router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
   if (!escolaId) {
@@ -1947,11 +2280,24 @@ router.post("/pdaf/despesas", async (req, res) => {
       insertedIds.push(ins.insertId);
     }
 
+    const documentosIds = await salvarArquivosDoRequestNoBanco({
+      db,
+      filesObj: req.files,
+      escolaId,
+      exercicio: ano,
+      trimestre,
+      despesaId: insertedIds[0],
+      grupoRateioUid,
+      metadadosExtracaoJson: body.metadados_extracao || null,
+      criadoPor,
+    });
+
     await db.query("COMMIT");
 
     return res.status(201).json({
       ok: true,
       ids: insertedIds,
+      documentos_ids: documentosIds,
       message:
         parcelasValidadas.length > 1
           ? `Compra rateada em ${parcelasValidadas.length} fontes registrada com sucesso.`
@@ -1964,8 +2310,8 @@ router.post("/pdaf/despesas", async (req, res) => {
   }
 });
 
-// 8) PUT /api/financeiro/pdaf/despesas/:id — Editar Despesa
-router.put("/pdaf/despesas/:id", async (req, res) => {
+// 8) PUT /api/financeiro/pdaf/despesas/:id — Editar Despesa (e anexar novos documentos opcionais)
+router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
   const id = Number(req.params.id);
@@ -1997,7 +2343,7 @@ router.put("/pdaf/despesas/:id", async (req, res) => {
   try {
     await ensureFinanceiroTables(db);
     const [[atual]] = await db.query(
-      "SELECT id, exercicio, trimestre FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
+      "SELECT id, exercicio, trimestre, grupo_rateio_uid FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
       [id, escolaId]
     );
     if (!atual) {
@@ -2035,6 +2381,8 @@ router.put("/pdaf/despesas/:id", async (req, res) => {
       fonte = portRow.tipo;
     }
 
+    await db.query("START TRANSACTION");
+
     await db.query(
       `UPDATE financeiro_pdaf_despesas
           SET exercicio = ?, trimestre = ?, portaria_id = ?,
@@ -2064,14 +2412,33 @@ router.put("/pdaf/despesas/:id", async (req, res) => {
       ]
     );
 
-    return res.json({ ok: true, message: "Compra/despesa atualizada com sucesso." });
+    const documentosIds = await salvarArquivosDoRequestNoBanco({
+      db,
+      filesObj: req.files,
+      escolaId,
+      exercicio: ano,
+      trimestre: novoTrimestre,
+      despesaId: id,
+      grupoRateioUid: atual.grupo_rateio_uid || null,
+      metadadosExtracaoJson: body.metadados_extracao || null,
+      criadoPor: getUsuarioLabel(req),
+    });
+
+    await db.query("COMMIT");
+
+    return res.json({
+      ok: true,
+      documentos_ids: documentosIds,
+      message: "Compra/despesa atualizada com sucesso.",
+    });
   } catch (err) {
+    try { await db.query("ROLLBACK"); } catch {}
     console.error("[FINANCEIRO][PUT /pdaf/despesas/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao atualizar compra/despesa." });
   }
 });
 
-// 9) DELETE /api/financeiro/pdaf/despesas/:id — Excluir Despesa
+// 9) DELETE /api/financeiro/pdaf/despesas/:id — Excluir Despesa (preservando dossiê se houver irmãs de rateio)
 router.delete("/pdaf/despesas/:id", async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
@@ -2083,7 +2450,7 @@ router.delete("/pdaf/despesas/:id", async (req, res) => {
   try {
     await ensureFinanceiroTables(db);
     const [[atual]] = await db.query(
-      "SELECT id, exercicio, trimestre FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
+      "SELECT id, exercicio, trimestre, grupo_rateio_uid FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
       [id, escolaId]
     );
     if (!atual) {
@@ -2098,11 +2465,154 @@ router.delete("/pdaf/despesas/:id", async (req, res) => {
       });
     }
 
+    let irmaSobreviventeId = null;
+    if (atual.grupo_rateio_uid) {
+      const [[irma]] = await db.query(
+        "SELECT id FROM financeiro_pdaf_despesas WHERE escola_id = ? AND grupo_rateio_uid = ? AND id <> ? LIMIT 1",
+        [escolaId, atual.grupo_rateio_uid, id]
+      );
+      if (irma) irmaSobreviventeId = Number(irma.id);
+    }
+
+    let docsParaApagarStorage = [];
+    if (irmaSobreviventeId) {
+      await db.query(
+        "UPDATE financeiro_pdaf_documentos SET despesa_id = ? WHERE escola_id = ? AND despesa_id = ?",
+        [irmaSobreviventeId, escolaId, id]
+      );
+    } else {
+      const [docs] = await db.query(
+        atual.grupo_rateio_uid
+          ? "SELECT id, storage_provider, storage_key FROM financeiro_pdaf_documentos WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)"
+          : "SELECT id, storage_provider, storage_key FROM financeiro_pdaf_documentos WHERE escola_id = ? AND despesa_id = ?",
+        atual.grupo_rateio_uid ? [escolaId, id, atual.grupo_rateio_uid] : [escolaId, id]
+      );
+      docsParaApagarStorage = docs || [];
+      if (docsParaApagarStorage.length > 0) {
+        const idsDocs = docsParaApagarStorage.map((d) => d.id);
+        await db.query(
+          `DELETE FROM financeiro_pdaf_documentos WHERE escola_id = ? AND id IN (${idsDocs.map(() => "?").join(",")})`,
+          [escolaId, ...idsDocs]
+        );
+      }
+    }
+
     await db.query("DELETE FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ?", [id, escolaId]);
+
+    for (const doc of docsParaApagarStorage) {
+      await removerArquivoPdafStorage(doc);
+    }
+
     return res.json({ ok: true, message: "Compra/despesa removida com sucesso." });
   } catch (err) {
     console.error("[FINANCEIRO][DELETE /pdaf/despesas/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao remover compra/despesa." });
+  }
+});
+
+// 9.1) GET /api/financeiro/pdaf/documentos/:docId/abrir — Gerar acesso seguro (Presigned URL S3 15min ou modo Blob)
+router.get("/pdaf/documentos/:docId/abrir", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const docId = Number(req.params.docId);
+  if (!escolaId || !docId) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureFinanceiroTables(db);
+    const [[docRow]] = await db.query(
+      `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+         FROM financeiro_pdaf_documentos
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
+      [docId, escolaId]
+    );
+    if (!docRow) {
+      return res.status(404).json({ ok: false, message: "Documento não encontrado nesta unidade escolar." });
+    }
+
+    const acesso = await gerarAcessoDocumentoPdaf(docRow, 900);
+    return res.json(acesso);
+  } catch (err) {
+    console.error("[FINANCEIRO][GET /pdaf/documentos/:docId/abrir]", err);
+    return res.status(500).json({
+      ok: false,
+      message: err?.message || "Erro ao gerar link seguro do documento.",
+    });
+  }
+});
+
+// 9.2) GET /api/financeiro/pdaf/documentos/:docId/conteudo — Stream binário autenticado (fallback local / download)
+router.get("/pdaf/documentos/:docId/conteudo", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const docId = Number(req.params.docId);
+  if (!escolaId || !docId) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureFinanceiroTables(db);
+    const [[docRow]] = await db.query(
+      `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+         FROM financeiro_pdaf_documentos
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
+      [docId, escolaId]
+    );
+    if (!docRow) {
+      return res.status(404).json({ ok: false, message: "Documento não encontrado." });
+    }
+
+    const buffer = await lerBufferDocumentoPdaf(docRow);
+    const safeName = String(docRow.nome_original || "documento.pdf").replace(/[^\x20-\x7E]/g, "_");
+    res.setHeader("Content-Type", docRow.mime_type || "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${safeName}"`);
+    return res.send(buffer);
+  } catch (err) {
+    console.error("[FINANCEIRO][GET /pdaf/documentos/:docId/conteudo]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao ler conteúdo do documento." });
+  }
+});
+
+// 9.3) DELETE /api/financeiro/pdaf/documentos/:docId — Remover um documento específico do dossiê
+router.delete("/pdaf/documentos/:docId", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const docId = Number(req.params.docId);
+  if (!escolaId || !docId) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  try {
+    await ensureFinanceiroTables(db);
+    const [[docRow]] = await db.query(
+      `SELECT id, escola_id, exercicio, trimestre, storage_provider, storage_key
+         FROM financeiro_pdaf_documentos
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
+      [docId, escolaId]
+    );
+    if (!docRow) {
+      return res.status(404).json({ ok: false, message: "Documento não encontrado." });
+    }
+
+    const statusBloq = await verificarTrimestreBloqueado(db, escolaId, docRow.exercicio, docRow.trimestre);
+    if (statusBloq) {
+      return res.status(409).json({
+        ok: false,
+        message: "Não é possível remover comprovantes de trimestre já enviado ou validado pela UNIAG.",
+      });
+    }
+
+    await db.query("DELETE FROM financeiro_pdaf_documentos WHERE id = ? AND escola_id = ?", [docId, escolaId]);
+    await removerArquivoPdafStorage(docRow);
+
+    return res.json({ ok: true, message: "Documento removido com sucesso." });
+  } catch (err) {
+    console.error("[FINANCEIRO][DELETE /pdaf/documentos/:docId]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao remover documento." });
   }
 });
 
