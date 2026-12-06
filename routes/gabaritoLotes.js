@@ -170,9 +170,28 @@ async function verificarSaudeOMR(omrUrl, timeoutMs = 6000) {
   throw lastErr || new Error("OMR health check falhou");
 }
 
+function pareceNomeArquivoServidor(nome) {
+  if (!nome) return true;
+  const s = String(nome).trim();
+  if (!s) return true;
+  return /\.(pdf|jpg|jpeg|png)$/i.test(s)
+    || /^\d{8}[_\-]/.test(s)
+    || /^ARQ_\d+$/i.test(s)
+    || /^SCAN_\d+$/i.test(s)
+    || /^Arquivo \d+$/i.test(s)
+    || /^Scan Mobile/i.test(s);
+}
+
+function temAlunoIdentificadoValido(codigoAluno, nomeAluno) {
+  const cod = String(codigoAluno || "").trim();
+  if (!cod || /^ARQ_\d+$/i.test(cod) || /^SCAN_\d+$/i.test(cod)) return false;
+  if (pareceNomeArquivoServidor(nomeAluno)) return false;
+  return true;
+}
+
 /**
- * Passe Único OMR v4.2 (/analisar-gabarito) com retry automático p/ falhas transitórias de rede/worker
- * e fallback para (/crop-gabarito + /corrigir-bolhas) durante rolling deploy.
+ * Passe Único OMR v4.3 (/analisar-gabarito) com retry apenas em falhas rápidas de rede/gateway
+ * (nunca duplica timeout de AbortError) e suporte a skipQr=true para alunos já vinculados manualmente.
  */
 async function executarAnaliseOMRUnificada({
   fileBuffer,
@@ -181,7 +200,8 @@ async function executarAnaliseOMRUnificada({
   omrUrl,
   returnAligned = false,
   includeDebug = false,
-  timeoutMs = 50000,
+  skipQr = false,
+  timeoutMs = 25000,
 }) {
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -193,6 +213,7 @@ async function executarAnaliseOMRUnificada({
       aplicarHintsNoForm(form, hints);
       if (returnAligned) form.append("return_aligned", "1");
       if (includeDebug) form.append("include_debug", "1");
+      if (skipQr) form.append("skip_qr", "1");
 
       const resp = await fetch(`${omrUrl}/analisar-gabarito`, {
         method: "POST",
@@ -213,7 +234,7 @@ async function executarAnaliseOMRUnificada({
           method: "POST",
           body: formCrop,
           headers: formCrop.getHeaders(),
-          signal: AbortSignal.timeout(30000),
+          signal: AbortSignal.timeout(20000),
         });
         if (!respCrop.ok) {
           const errTxt = await respCrop.text().catch(() => "");
@@ -227,7 +248,7 @@ async function executarAnaliseOMRUnificada({
           method: "POST",
           body: formBolhas,
           headers: formBolhas.getHeaders(),
-          signal: AbortSignal.timeout(30000),
+          signal: AbortSignal.timeout(20000),
         });
         if (!respBolhas.ok) {
           throw new Error(`Falha na leitura de bolhas legada (${respBolhas.status})`);
@@ -242,7 +263,7 @@ async function executarAnaliseOMRUnificada({
       // Se for erro transitório de gateway/worker (502/503/504) na 1ª tentativa, tenta mais 1 vez
       if ([502, 503, 504].includes(resp.status) && attempt === 1) {
         lastErr = new Error(`OMR HTTP ${resp.status}`);
-        await new Promise((r) => setTimeout(r, 850));
+        await new Promise((r) => setTimeout(r, 750));
         continue;
       }
 
@@ -251,14 +272,15 @@ async function executarAnaliseOMRUnificada({
     } catch (err) {
       lastErr = err;
       const msg = String(err?.message || "");
-      const transitorio =
-        err?.name === "AbortError" ||
-        err?.code === "ECONNRESET" ||
-        err?.code === "ECONNREFUSED" ||
-        msg.includes("socket hang up") ||
-        msg.includes("OMR HTTP 50");
-      if (attempt === 1 && transitorio) {
-        await new Promise((r) => setTimeout(r, 850));
+      // NUNCA repetir em AbortError (evita travar workers com folhas pesadas em dobro)
+      const transitorioRapido =
+        err?.name !== "AbortError" &&
+        (err?.code === "ECONNRESET" ||
+          err?.code === "ECONNREFUSED" ||
+          msg.includes("socket hang up") ||
+          msg.includes("OMR HTTP 50"));
+      if (attempt === 1 && transitorioRapido) {
+        await new Promise((r) => setTimeout(r, 750));
         continue;
       }
       throw err;
@@ -877,23 +899,37 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
         return { id: arq.id, status: "erro", error: `Erro ao obter arquivo: ${dlErr.message}` };
       }
 
-      // Passe Único OMR v4.0 (QR-First + auto-rotação + alinhamento + bolhas)
-      const bolhasData = await executarAnaliseOMRUnificada({
-        fileBuffer,
-        filename: arq.arquivo_nome,
-        hints,
-        omrUrl,
-        returnAligned: temAzureOcr,
-        includeDebug: false,
-      });
+      const jaVinculadoManualmente = temAlunoIdentificadoValido(arq.codigo_aluno, arq.nome_aluno);
+      let bolhasData = null;
+      let omrFalhou = null;
 
-      const qrData = bolhasData.qrData || null;
-      let codigoAluno = qrData?.c ? String(qrData.c).trim() : (arq.codigo_aluno || null);
-      let nomeAluno = arq.nome_aluno || null;
+      try {
+        // Passe Único OMR v4.3 (pula QR se o aluno já foi vinculado manualmente -> lê bolhas em ~0.5s!)
+        bolhasData = await executarAnaliseOMRUnificada({
+          fileBuffer,
+          filename: arq.arquivo_nome,
+          hints,
+          omrUrl,
+          returnAligned: temAzureOcr && !jaVinculadoManualmente,
+          includeDebug: false,
+          skipQr: jaVinculadoManualmente,
+        });
+      } catch (omrErr) {
+        omrFalhou = omrErr;
+        console.warn(`[processar-qr] Aviso OMR arq ${arq.id}:`, omrErr.message);
+      }
+
+      const qrData = bolhasData?.qrData || null;
+      let codigoAluno = jaVinculadoManualmente
+        ? String(arq.codigo_aluno).trim()
+        : (qrData?.c ? String(qrData.c).trim() : (arq.codigo_aluno || null));
+      let nomeAluno = jaVinculadoManualmente ? arq.nome_aluno : (arq.nome_aluno || null);
       let turmaId = qrData?.t || arq.turma_id || null;
-      let metodoIdent = qrData?.c ? `qr_${bolhasData.qrSource || "omr_v4"}`.slice(0, 40) : null;
+      let metodoIdent = jaVinculadoManualmente
+        ? "vinculo_manual"
+        : (qrData?.c ? `qr_${bolhasData?.qrSource || "omr_v4"}`.slice(0, 40) : null);
 
-      if (codigoAluno && !nomeAluno) {
+      if (codigoAluno && (!nomeAluno || pareceNomeArquivoServidor(nomeAluno))) {
         const hitMem = alunosTurma.find((a) => String(a.codigo) === codigoAluno);
         if (hitMem) {
           nomeAluno = hitMem.estudante;
@@ -910,11 +946,11 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
         }
       }
 
-      // Contingência Tier 2: QR rasgado/grampeado -> OCR do cabeçalho contra alunos da turma
-      if (!codigoAluno && temAzureOcr) {
+      // Contingência Tier 2: QR rasgado/riscado pela impressora -> OCR do cabeçalho (roda mesmo se OMR falhou!)
+      if (!temAlunoIdentificadoValido(codigoAluno, nomeAluno) && temAzureOcr) {
         const ocrHit = await identificarAlunoViaOCRFallback({
           rawBuffer: fileBuffer,
-          alignedJpgBase64: bolhasData.alignedJpgBase64,
+          alignedJpgBase64: bolhasData?.alignedJpgBase64 || null,
           alunosTurma,
           escolaId,
         });
@@ -927,16 +963,25 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
         }
       }
 
+      const alunoValidoFinal = temAlunoIdentificadoValido(codigoAluno, nomeAluno);
+
+      // Se OMR falhou completamente E nem vínculo manual nem OCR identificaram o aluno, aí sim registra erro
+      if (omrFalhou && !alunoValidoFinal) {
+        await pool.query(`UPDATE gabarito_arquivos SET status = 'erro' WHERE id = ?`, [arq.id]);
+        return { id: arq.id, status: "erro", error: omrFalhou.message };
+      }
+
       if (!metodoIdent) {
         metodoIdent = "sem_qr_v4";
       }
 
-      const avisosJson = Array.isArray(bolhasData.avisos) ? JSON.stringify(bolhasData.avisos) : null;
-      const confiancaVal = bolhasData.confianca != null ? Number(bolhasData.confianca) : null;
+      const avisosJson = Array.isArray(bolhasData?.avisos) ? JSON.stringify(bolhasData.avisos) : null;
+      const confiancaVal = bolhasData?.confianca != null ? Number(bolhasData.confianca) : null;
+      const respostasJson = Array.isArray(bolhasData?.respostas) ? JSON.stringify(bolhasData.respostas) : null;
       const novoStatus = arq.status === "corrigido" ? "corrigido" : "identificado";
 
       // Se havia placeholder nominal pendente (gerado pelo EDUCA-SCAN) para o mesmo aluno neste lote, remove-o para evitar duplicidade
-      if (codigoAluno) {
+      if (alunoValidoFinal) {
         await pool.query(
           `DELETE FROM gabarito_arquivos
            WHERE lote_id = ? AND codigo_aluno = ? AND id != ?
@@ -953,9 +998,9 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
             nome_aluno = ?,
             turma_id = ?,
             qr_data = COALESCE(?, qr_data),
-            respostas_aluno = ?,
-            avisos_omr = ?,
-            confianca_omr = ?,
+            respostas_aluno = COALESCE(?, respostas_aluno),
+            avisos_omr = COALESCE(?, avisos_omr),
+            confianca_omr = COALESCE(?, confianca_omr),
             metodo_identificacao = ?
           WHERE id = ?`,
           [
@@ -964,7 +1009,7 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
             nomeAluno,
             turmaId,
             qrData ? JSON.stringify(qrData) : null,
-            bolhasData.respostas ? JSON.stringify(bolhasData.respostas) : null,
+            respostasJson,
             avisosJson,
             confiancaVal,
             metodoIdent,
@@ -976,7 +1021,7 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
           await pool.query(
             `UPDATE gabarito_arquivos SET
               status = ?, codigo_aluno = ?, nome_aluno = ?, turma_id = ?,
-              qr_data = COALESCE(?, qr_data), respostas_aluno = ?
+              qr_data = COALESCE(?, qr_data), respostas_aluno = COALESCE(?, respostas_aluno)
             WHERE id = ?`,
             [
               novoStatus,
@@ -984,7 +1029,7 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
               nomeAluno,
               turmaId,
               qrData ? JSON.stringify(qrData) : null,
-              bolhasData.respostas ? JSON.stringify(bolhasData.respostas) : null,
+              respostasJson,
               arq.id,
             ]
           );
@@ -996,13 +1041,13 @@ async function processarArquivosLoteOMR({ loteId, escolaId, arquivos, omrUrl }) 
       return {
         id: arq.id,
         status: novoStatus,
-        identificado_com_aluno: Boolean(codigoAluno),
+        identificado_com_aluno: alunoValidoFinal,
         metodo_identificacao: metodoIdent,
         codigo_aluno: codigoAluno,
         nome_aluno: nomeAluno,
         confianca_omr: confiancaVal,
-        avisos_omr: bolhasData.avisos || [],
-        respostas: bolhasData.respostas,
+        avisos_omr: bolhasData?.avisos || [],
+        respostas: bolhasData?.respostas || null,
       };
     } catch (innerErr) {
       console.error(`Erro processando arquivo ${arq.id}:`, innerErr.message);
@@ -1174,6 +1219,24 @@ router.put("/:id/vincular-professor", verificarEscola, async (req, res) => {
       });
     }
 
+    // Governança Zero-Trust: bloquear vinculação de corretor se houver qualquer gabarito sem aluno identificado
+    const [arqsLote] = await pool.query(
+      `SELECT id, status, codigo_aluno, nome_aluno
+       FROM gabarito_arquivos
+       WHERE lote_id = ? AND escola_id = ? AND status NOT IN ('ausente', 'anulado')`,
+      [loteId, escola_id]
+    );
+    const pendentesVinculo = arqsLote.filter(
+      (a) => a.status === "pendente" || a.status === "erro" || !temAlunoIdentificadoValido(a.codigo_aluno, a.nome_aluno)
+    );
+    if (pendentesVinculo.length > 0) {
+      return res.status(409).json({
+        error: `Existem ${pendentesVinculo.length} gabarito(s) sem estudante identificado nesta turma. Identifique todos os alunos antes de vincular o professor.`,
+        codigo: "ALUNOS_NAO_IDENTIFICADOS",
+        pendentes: pendentesVinculo.length,
+      });
+    }
+
     const [result] = await pool.query(
       "UPDATE gabarito_lotes SET professor_id = ? WHERE id = ? AND escola_id = ?",
       [professor_id, loteId, escola_id]
@@ -1326,8 +1389,19 @@ router.get("/", verificarEscola, async (req, res) => {
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'corrigido') as total_corrigidos_real,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'anulado') as total_anulados,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'ausente') as total_ausentes,
-        (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'identificado') as total_identificados,
-        (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status NOT IN ('ausente') AND (a.codigo_aluno IS NULL OR a.codigo_aluno = '')) as total_sem_aluno,
+        (SELECT COUNT(*) FROM gabarito_arquivos a
+          WHERE a.lote_id = l.id AND a.status = 'identificado'
+            AND a.codigo_aluno IS NOT NULL AND a.codigo_aluno != ''
+            AND a.codigo_aluno NOT LIKE 'ARQ_%' AND a.codigo_aluno NOT LIKE 'SCAN_%') as total_identificados,
+        (SELECT COUNT(*) FROM gabarito_arquivos a
+          WHERE a.lote_id = l.id AND a.status NOT IN ('ausente', 'anulado')
+            AND (a.codigo_aluno IS NULL OR a.codigo_aluno = ''
+                 OR a.codigo_aluno LIKE 'ARQ_%' OR a.codigo_aluno LIKE 'SCAN_%')) as total_sem_aluno,
+        (SELECT COUNT(*) FROM gabarito_arquivos a
+          WHERE a.lote_id = l.id AND a.status NOT IN ('ausente', 'anulado')
+            AND (a.status IN ('pendente', 'erro')
+                 OR a.codigo_aluno IS NULL OR a.codigo_aluno = ''
+                 OR a.codigo_aluno LIKE 'ARQ_%' OR a.codigo_aluno LIKE 'SCAN_%')) as total_nao_identificados_reais,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'erro') as total_erros,
         (SELECT COUNT(*) FROM gabarito_ajustes_manuais m
          JOIN gabarito_arquivos a2 ON a2.id = m.arquivo_id
@@ -1466,6 +1540,8 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
 
       if (fileBuffer) {
         const OMR_URL = process.env.OMR_URL || "http://localhost:8500";
+        const jaTemAluno = temAlunoIdentificadoValido(arq.codigo_aluno, arq.nome_aluno);
+        const temAzureOcr = Boolean(process.env.AZURE_CV_ENDPOINT && process.env.AZURE_CV_KEY);
         try {
           const hints = await carregarHintsAvaliacaoOMR(arq.avaliacao_id, escola_id);
           const bolhasData = await executarAnaliseOMRUnificada({
@@ -1473,8 +1549,9 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
             filename: arq.arquivo_nome,
             hints,
             omrUrl: OMR_URL,
-            returnAligned: false,
+            returnAligned: !jaTemAluno && temAzureOcr,
             includeDebug: false,
+            skipQr: jaTemAluno,
           });
 
           if (Array.isArray(bolhasData.respostas) && bolhasData.respostas.length > 0) {
@@ -1484,19 +1561,42 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
           confiancaOmr = bolhasData.confianca != null ? Number(bolhasData.confianca) : null;
 
           const qrData = bolhasData.qrData || null;
-          const codigoAlunoQR = qrData?.c ? String(qrData.c).trim() : null;
+          let codigoAlunoQR = !jaTemAluno && qrData?.c ? String(qrData.c).trim() : null;
           let nomeAlunoQR = null;
+          let metodoUsado = arq.metodo_identificacao || "omr_v4_auto";
+
           if (codigoAlunoQR) {
             const [alunoRows] = await pool.query(
-              "SELECT estudante FROM alunos WHERE codigo = ? AND escola_id = ?",
+              "SELECT estudante, turma_id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1",
               [codigoAlunoQR, escola_id]
             );
-            if (alunoRows.length > 0) nomeAlunoQR = alunoRows[0].estudante;
+            if (alunoRows.length > 0) {
+              nomeAlunoQR = alunoRows[0].estudante;
+              if (!arq.turma_id && alunoRows[0].turma_id) arq.turma_id = alunoRows[0].turma_id;
+            }
+            metodoUsado = `qr_${bolhasData.qrSource || "omr_v4"}`.slice(0, 40);
+          } else if (!jaTemAluno && temAzureOcr) {
+            const [[lMeta]] = await pool.query(
+              "SELECT turma_id, turma_nome FROM gabarito_lotes WHERE id = ? LIMIT 1",
+              [arq.lote_id]
+            );
+            const alunosTurmaCorr = await carregarAlunosTurmaDoLote(lMeta?.turma_nome, escola_id, {
+              turmaIdLote: lMeta?.turma_id,
+              avaliacaoId: arq.avaliacao_id,
+            });
+            const ocrHit = await identificarAlunoViaOCRFallback({
+              rawBuffer: fileBuffer,
+              alignedJpgBase64: bolhasData.alignedJpgBase64 || null,
+              alunosTurma: alunosTurmaCorr,
+              escolaId: escola_id,
+            });
+            if (ocrHit) {
+              codigoAlunoQR = ocrHit.codigo_aluno;
+              nomeAlunoQR = ocrHit.nome_aluno;
+              if (!arq.turma_id && ocrHit.turma_id) arq.turma_id = ocrHit.turma_id;
+              metodoUsado = ocrHit.metodo;
+            }
           }
-
-          const metodoUsado = codigoAlunoQR
-            ? `qr_${bolhasData.qrSource || "omr_v4"}`.slice(0, 40)
-            : (arq.metodo_identificacao || "omr_v4_auto");
 
           try {
             await pool.query(
@@ -1505,9 +1605,10 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
                 avisos_omr = ?,
                 confianca_omr = ?,
                 metodo_identificacao = ?,
-                status = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END,
+                status = CASE WHEN status IN ('pendente', 'erro') THEN 'identificado' ELSE status END,
                 codigo_aluno = COALESCE(?, codigo_aluno),
                 nome_aluno = COALESCE(?, nome_aluno),
+                turma_id = COALESCE(?, turma_id),
                 qr_data = COALESCE(?, qr_data)
               WHERE id = ?`,
               [
@@ -1517,6 +1618,7 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
                 metodoUsado,
                 codigoAlunoQR,
                 nomeAlunoQR,
+                arq.turma_id || null,
                 qrData ? JSON.stringify(qrData) : null,
                 arquivoId,
               ]
@@ -1525,7 +1627,8 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
             if (uErr.code === "ER_BAD_FIELD_ERROR") {
               await pool.query(
                 `UPDATE gabarito_arquivos SET
-                  respostas_aluno = ?, status = 'identificado',
+                  respostas_aluno = ?,
+                  status = CASE WHEN status IN ('pendente', 'erro') THEN 'identificado' ELSE status END,
                   codigo_aluno = COALESCE(?, codigo_aluno),
                   nome_aluno = COALESCE(?, nome_aluno),
                   qr_data = COALESCE(?, qr_data)
@@ -1556,6 +1659,16 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
           console.warn(`[corrigir] Refresh OMR v4 falhou, mantendo respostas já salvas:`, omrFetchErr.message);
         }
       }
+    }
+
+    // Governança Zero-Trust: NUNCA permitir corrigir um gabarito sem aluno identificado!
+    // (Preserva apenas leitura somente-exibição caso um registro legado já estivesse 'corrigido' antes desta trava)
+    const alunoIdentificadoValido = temAlunoIdentificadoValido(arq.codigo_aluno, arq.nome_aluno);
+    if (!alunoIdentificadoValido && (arq.status !== "corrigido" || forcarReleitura)) {
+      return res.status(422).json({
+        error: "Este gabarito ainda não possui estudante identificado. Solicite à coordenação o vínculo manual do aluno antes de corrigir.",
+        codigo: "ALUNO_NAO_IDENTIFICADO",
+      });
     }
 
     // Buscar gabarito oficial da avaliação (inclui questoes_canceladas e formato mista/CE)
@@ -1636,53 +1749,67 @@ router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
     const nota                 = calcDisplay.nota;
     const acertosPorDisciplina = calcDisplay.acertosPorDisciplina;
 
-    // Persistir nota OFICIAL (apenas ajustes aprovados) no banco
-    await pool.query(
-      `UPDATE gabarito_arquivos SET
-        status = 'corrigido', acertos = ?, nota = ?,
-        corrigido_em = CURRENT_TIMESTAMP, corrigido_por = ?
-      WHERE id = ?`,
-      [acertosOficial, notaOficial, userId, arquivoId]
-    );
+    // Se for apenas consulta somente-leitura de gabarito legado já corrigido sem aluno, não regrava ARQ_* no banco
+    if (alunoIdentificadoValido) {
+      // Persistir nota OFICIAL (apenas ajustes aprovados) no banco
+      await pool.query(
+        `UPDATE gabarito_arquivos SET
+          status = 'corrigido', acertos = ?, nota = ?,
+          corrigido_em = CURRENT_TIMESTAMP, corrigido_por = ?
+        WHERE id = ?`,
+        [acertosOficial, notaOficial, userId, arquivoId]
+      );
 
-    // Salvar em gabarito_respostas (nota oficial)
-    const codigoAluno = arq.codigo_aluno || `ARQ_${arquivoId}`;
-    const nomeAluno   = arq.nome_aluno || arq.arquivo_nome || `Arquivo ${arquivoId}`;
+      const codigoAluno = String(arq.codigo_aluno).trim();
+      const nomeAluno   = arq.nome_aluno;
 
-    // Buscar turma_nome e turma_id do lote (garantindo FK canônica mesmo em vínculo manual)
-    const [loteRows] = await pool.query("SELECT turma_nome, turma_id FROM gabarito_lotes WHERE id = ?", [arq.lote_id]);
-    const turmaNome = loteRows[0]?.turma_nome || null;
-    const turmaIdResposta = arq.turma_id || loteRows[0]?.turma_id || null;
+      // Buscar turma real do aluno (prioridade em lotes agrupados como "7º ANO") ou turma do lote
+      const [loteRows] = await pool.query("SELECT turma_nome, turma_id FROM gabarito_lotes WHERE id = ?", [arq.lote_id]);
+      let turmaIdResposta = arq.turma_id || loteRows[0]?.turma_id || null;
+      let turmaNome = loteRows[0]?.turma_nome || null;
+      const [alRows] = await pool.query(
+        `SELECT al.turma_id, t.nome AS turma_nome
+         FROM alunos al
+         LEFT JOIN turmas t ON t.id = al.turma_id
+         WHERE al.codigo = ? AND al.escola_id = ?
+         LIMIT 1`,
+        [codigoAluno, escola_id]
+      );
+      if (alRows[0]?.turma_id) {
+        turmaIdResposta = alRows[0].turma_id;
+        if (alRows[0].turma_nome) turmaNome = alRows[0].turma_nome;
+      }
 
-    await pool.query(
-      `INSERT INTO gabarito_respostas
-        (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
-         respostas_aluno, acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'omr')
-       ON DUPLICATE KEY UPDATE
-         nome_aluno = VALUES(nome_aluno),
-         turma_id = COALESCE(VALUES(turma_id), turma_id),
-         turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
-         respostas_aluno = VALUES(respostas_aluno),
-         acertos = VALUES(acertos),
-         total_questoes = VALUES(total_questoes),
-         nota = VALUES(nota),
-         acertos_por_disciplina = VALUES(acertos_por_disciplina),
-         detalhes = VALUES(detalhes),
-         corrigido_em = CURRENT_TIMESTAMP`,
-      [
-        arq.avaliacao_id, escola_id,
-        codigoAluno, nomeAluno,
-        turmaIdResposta, turmaNome,
-        JSON.stringify(respostasAluno),
-        acertosOficial, numQuestoesEfetivas, notaOficial,
-        acertosPorDisciplina ? JSON.stringify(acertosPorDisciplina) : null,
-        JSON.stringify(detalhesOficial),
-      ]
-    );
+      await pool.query(
+        `INSERT INTO gabarito_respostas
+          (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
+           respostas_aluno, acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'omr')
+         ON DUPLICATE KEY UPDATE
+           nome_aluno = VALUES(nome_aluno),
+           turma_id = COALESCE(VALUES(turma_id), turma_id),
+           turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
+           respostas_aluno = VALUES(respostas_aluno),
+           acertos = VALUES(acertos),
+           total_questoes = VALUES(total_questoes),
+           nota = VALUES(nota),
+           acertos_por_disciplina = VALUES(acertos_por_disciplina),
+           detalhes = VALUES(detalhes),
+           corrigido_em = CURRENT_TIMESTAMP`,
+        [
+          arq.avaliacao_id, escola_id,
+          codigoAluno, nomeAluno,
+          turmaIdResposta, turmaNome,
+          JSON.stringify(respostasAluno),
+          acertosOficial, numQuestoesEfetivas, notaOficial,
+          acertosPorDisciplina ? JSON.stringify(acertosPorDisciplina) : null,
+          JSON.stringify(detalhesOficial),
+        ]
+      );
 
-    // Atualizar contadores e status do lote (considera corrigido, anulado e ausente como resolvidos)
-    await sincronizarStatusLote(pool, arq.lote_id);
+      // Atualizar contadores e status do lote (considera corrigido, anulado e ausente como resolvidos)
+      await sincronizarStatusLote(pool, arq.lote_id);
+    }
 
     res.json({
       success: true,
@@ -1831,48 +1958,95 @@ router.put("/arquivos/:id/vincular-aluno", verificarEscola, async (req, res) => 
 
     const arq = arqRows[0];
 
-    // Resolver turma_id real do aluno (priorizando matrícula ativa no ano atual ou turma do lote)
+    // Resolver turma_id e turma_nome reais do aluno (prioridade essencial em pastas agrupadas como "7º ANO")
     const hoje = new Date();
     const anoLetivo = hoje.getMonth() + 1 <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
     const [matRows] = await pool.query(
-      `SELECT m.turma_id
+      `SELECT COALESCE(m.turma_id, al.turma_id) AS turma_id, t.nome AS turma_nome
        FROM alunos al
-       JOIN matriculas m ON m.aluno_id = al.id AND m.ano_letivo = ? AND m.status = 'ativo'
+       LEFT JOIN matriculas m ON m.aluno_id = al.id AND m.ano_letivo = ? AND m.status = 'ativo'
+       LEFT JOIN turmas t ON t.id = COALESCE(m.turma_id, al.turma_id)
        WHERE al.codigo = ? AND al.escola_id = ?
        LIMIT 1`,
       [anoLetivo, codigo_aluno, escola_id]
     );
-    const turmaIdResolvido = arq.lote_turma_id || matRows[0]?.turma_id || arq.turma_id || null;
+    const turmaIdResolvido = matRows[0]?.turma_id || arq.lote_turma_id || arq.turma_id || null;
+    const turmaNomeResolvido = matRows[0]?.turma_nome || arq.lote_turma_nome || null;
+    const novoStatus = ["pendente", "erro"].includes(arq.status) ? "identificado" : arq.status;
 
-    // Atualizar gabarito_arquivos (incluindo turma_id e promovendo status pendente -> identificado)
+    // Atualizar gabarito_arquivos (promovendo TANTO 'pendente' QUANTO 'erro' -> 'identificado'!)
     await pool.query(
       `UPDATE gabarito_arquivos
        SET codigo_aluno = ?,
            nome_aluno = ?,
            turma_id = COALESCE(?, turma_id),
-           status = CASE WHEN status = 'pendente' THEN 'identificado' ELSE status END
+           status = CASE WHEN status IN ('pendente', 'erro') THEN 'identificado' ELSE status END
        WHERE id = ?`,
       [codigo_aluno, nome_aluno, turmaIdResolvido, arquivoId]
     );
 
-    // Se já foi corrigido, atualizar gabarito_respostas também (incluindo turma_id)
+    // Se já foi corrigido (caso legado de folha corrigida sem aluno), migrar/upsert em gabarito_respostas sem risco de ER_DUP_ENTRY
     if (arq.status === "corrigido") {
-      // O registro antigo pode estar com codigo_aluno = "ARQ_<id>" ou o nome arquivo
-      const oldCodigo = arq.old_codigo || `ARQ_${arquivoId}`;
-      await pool.query(
-        `UPDATE gabarito_respostas
-         SET codigo_aluno = ?,
-             nome_aluno = ?,
-             turma_id = COALESCE(?, turma_id),
-             turma_nome = COALESCE(turma_nome, ?)
-         WHERE avaliacao_id = ? AND escola_id = ? AND codigo_aluno = ?`,
-        [codigo_aluno, nome_aluno, turmaIdResolvido, arq.lote_turma_nome || null, arq.avaliacao_id, escola_id, oldCodigo]
-      );
+      const oldCandidates = [...new Set([arq.old_codigo, `ARQ_${arquivoId}`].filter(Boolean))];
+      let migrado = false;
+      for (const oldCod of oldCandidates) {
+        if (String(oldCod) === String(codigo_aluno)) continue;
+        const [oldRows] = await pool.query(
+          `SELECT respostas_aluno, acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem
+           FROM gabarito_respostas
+           WHERE avaliacao_id = ? AND escola_id = ? AND codigo_aluno = ?
+           LIMIT 1`,
+          [arq.avaliacao_id, escola_id, oldCod]
+        );
+        if (oldRows.length > 0) {
+          const rOld = oldRows[0];
+          await pool.query(
+            `INSERT INTO gabarito_respostas
+              (avaliacao_id, escola_id, codigo_aluno, nome_aluno, turma_id, turma_nome,
+               respostas_aluno, acertos, total_questoes, nota, acertos_por_disciplina, detalhes, origem)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               nome_aluno = VALUES(nome_aluno),
+               turma_id = COALESCE(VALUES(turma_id), turma_id),
+               turma_nome = COALESCE(VALUES(turma_nome), turma_nome),
+               respostas_aluno = VALUES(respostas_aluno),
+               acertos = VALUES(acertos),
+               total_questoes = VALUES(total_questoes),
+               nota = VALUES(nota),
+               acertos_por_disciplina = VALUES(acertos_por_disciplina),
+               detalhes = VALUES(detalhes),
+               corrigido_em = CURRENT_TIMESTAMP`,
+            [
+              arq.avaliacao_id, escola_id,
+              codigo_aluno, nome_aluno,
+              turmaIdResolvido, turmaNomeResolvido,
+              typeof rOld.respostas_aluno === "string" ? rOld.respostas_aluno : JSON.stringify(rOld.respostas_aluno || []),
+              rOld.acertos, rOld.total_questoes, rOld.nota,
+              rOld.acertos_por_disciplina == null
+                ? null
+                : (typeof rOld.acertos_por_disciplina === "string" ? rOld.acertos_por_disciplina : JSON.stringify(rOld.acertos_por_disciplina)),
+              typeof rOld.detalhes === "string" ? rOld.detalhes : JSON.stringify(rOld.detalhes || []),
+              rOld.origem || "omr",
+            ]
+          );
+          await pool.query(
+            `DELETE FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ? AND codigo_aluno = ?`,
+            [arq.avaliacao_id, escola_id, oldCod]
+          );
+          migrado = true;
+          break;
+        }
+      }
+      if (!migrado) {
+        await recalcularNotaArquivo(arquivoId, escola_id).catch(() => {});
+      }
     }
 
-    console.log(`[vincular-aluno] arq ${arquivoId}: ${arq.old_nome || "(sem nome)"} → ${nome_aluno} (RE: ${codigo_aluno})`);
+    await sincronizarStatusLote(pool, arq.lote_id);
 
-    res.json({ ok: true, codigo_aluno, nome_aluno });
+    console.log(`[vincular-aluno] arq ${arquivoId}: ${arq.old_nome || "(sem nome)"} → ${nome_aluno} (RE: ${codigo_aluno}) status=${novoStatus}`);
+
+    res.json({ ok: true, codigo_aluno, nome_aluno, status: novoStatus, turma_id: turmaIdResolvido });
   } catch (err) {
     console.error("Erro ao vincular aluno:", err);
     res.status(500).json({ error: "Erro ao vincular aluno." });
