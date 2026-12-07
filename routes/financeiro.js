@@ -587,6 +587,31 @@ export function calcularExercicioCompletoPdaf({
       }
 
       const gasto = gastosPorPortaria.get(pid) || { custeio: 0, capital: 0 };
+
+      // Regra de encerramento de portaria zerada:
+      // Quando a portaria já teve seu saldo integralmente zerado em trimestre anterior
+      // (custeio === 0 e capital === 0 na abertura deste trimestre) e não possui despesa
+      // vinculada neste trimestre nem em trimestres posteriores do exercício, ela permanece
+      // disponível apenas no trimestre em que foi zerada e deixa de renderizar nos próximos.
+      if (
+        tri > triEntrada &&
+        credCusteioCents === 0 &&
+        credCapitalCents === 0 &&
+        gasto.custeio === 0 &&
+        gasto.capital === 0
+      ) {
+        const temDespesaPosteriorNoAno = despesas.some(
+          (d) =>
+            Number(d.portaria_id) === pid &&
+            parseTrimestre(d.trimestre, d.data_pagamento) > tri &&
+            (toCents(d.valor_custeio) !== 0 || toCents(d.valor_capital) !== 0)
+        );
+        if (!temDespesaPosteriorNoAno) {
+          saldoAnteriorPortaria.set(pid, { custeio: 0, capital: 0 });
+          continue;
+        }
+      }
+
       const saldoCustCents = credCusteioCents - gasto.custeio;
       const saldoCapCents = credCapitalCents - gasto.capital;
       const saldoTotCents = saldoCustCents + saldoCapCents;
