@@ -121,7 +121,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
          FROM financeiro_pdaf_despesas d
          LEFT JOIN financeiro_pdaf_portarias p ON p.id = d.portaria_id
          WHERE d.exercicio BETWEEN ? AND ? AND d.escola_id IN (${placeholders})
-         ORDER BY d.exercicio ASC, d.data_pagamento ASC, d.id ASC`,
+         ORDER BY d.exercicio ASC, d.trimestre ASC, CAST(d.compra AS UNSIGNED) ASC, d.data_pagamento ASC, d.id ASC`,
         [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(

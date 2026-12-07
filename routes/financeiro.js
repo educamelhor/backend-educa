@@ -1241,7 +1241,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
        FROM financeiro_pdaf_despesas d
        LEFT JOIN financeiro_pdaf_portarias p ON p.id = d.portaria_id
        WHERE d.escola_id = ? AND d.exercicio BETWEEN ? AND ?
-       ORDER BY d.exercicio ASC, d.data_pagamento ASC, d.id ASC`,
+       ORDER BY d.exercicio ASC, d.trimestre ASC, CAST(d.compra AS UNSIGNED) ASC, d.data_pagamento ASC, d.id ASC`,
       [escolaId, anoInicial, exercicio]
     ),
     db.query(
@@ -1388,6 +1388,49 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   for (const pr of prestRows || []) {
     prestacoesMap[Number(pr.trimestre)] = pr;
   }
+
+  // Normaliza automaticamente a sequência numérica ("01", "02", "03"...) por trimestre
+  // nos trimestres em elaboração/diligência (corrige eventuais lacunas ou números avulsos legados)
+  const updatesSequenciaPendentes = [];
+  for (let triN = 1; triN <= 4; triN++) {
+    const stTri = String(prestacoesMap[triN]?.status || "EM_ELABORACAO").toUpperCase();
+    if (STATUS_BLOQUEADOS_ESCOLA.has(stTri)) continue;
+
+    const rowsTri = despesasHistoricas.filter(
+      (d) => Number(d.exercicio) === Number(exercicio) && Number(d.trimestre) === triN
+    );
+    if (rowsTri.length === 0) continue;
+
+    const planoTri = calcularMapaSequenciaComprasTrimestre(rowsTri);
+    for (const row of rowsTri) {
+      const codEsp = planoTri.idParaCodigo.get(Number(row.id));
+      if (codEsp && String(row.compra || "").trim() !== codEsp) {
+        row.compra = codEsp;
+        updatesSequenciaPendentes.push([codEsp, row.id, escolaId]);
+      }
+    }
+  }
+  if (updatesSequenciaPendentes.length > 0) {
+    await Promise.all(
+      updatesSequenciaPendentes.map((params) =>
+        db.query(
+          "UPDATE financeiro_pdaf_despesas SET compra = ? WHERE id = ? AND escola_id = ?",
+          params
+        )
+      )
+    );
+  }
+  despesasHistoricas.sort((a, b) => {
+    if (a.exercicio !== b.exercicio) return a.exercicio - b.exercicio;
+    if (a.trimestre !== b.trimestre) return a.trimestre - b.trimestre;
+    const ca = extrairOrdemNumericaCompra(a.compra);
+    const cb = extrairOrdemNumericaCompra(b.compra);
+    if (ca !== cb) return ca - cb;
+    const da = String(a.data_pagamento || "");
+    const dbIso = String(b.data_pagamento || "");
+    if (da !== dbIso) return da.localeCompare(dbIso);
+    return Number(a.id) - Number(b.id);
+  });
 
   const anoAtual = new Date().getFullYear();
   const anosSet = new Set([exercicio]);
@@ -2891,6 +2934,103 @@ router.post(
   }
 );
 
+function extrairOrdemNumericaCompra(valor) {
+  const m = String(valor || "").trim().match(/^(\d+)/);
+  if (!m) return 999999;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 && n < 999999 ? n : 999999;
+}
+
+// Calcula o mapa determinístico id -> código sequencial ("01", "02", "03"...) dentro de UM trimestre.
+// Parcelas irmãs de uma mesma Compra Rateada (`grupo_rateio_uid`) recebem o MESMO número de Compra.
+export function calcularMapaSequenciaComprasTrimestre(rowsTrimestre = []) {
+  const gruposMap = new Map();
+
+  for (const r of rowsTrimestre || []) {
+    const idNum = Number(r.id);
+    const chaveGrupo = r.grupo_rateio_uid
+      ? `G_${r.grupo_rateio_uid}`
+      : `I_${idNum}`;
+    const numAtual = extrairOrdemNumericaCompra(r.compra);
+    const dataIso = String(r.data_pagamento || "9999-12-31").slice(0, 10);
+
+    if (!gruposMap.has(chaveGrupo)) {
+      gruposMap.set(chaveGrupo, {
+        chaveGrupo,
+        rows: [r],
+        numAtual,
+        minData: dataIso,
+        minId: idNum,
+      });
+    } else {
+      const g = gruposMap.get(chaveGrupo);
+      g.rows.push(r);
+      if (numAtual < g.numAtual) g.numAtual = numAtual;
+      if (dataIso < g.minData) g.minData = dataIso;
+      if (idNum < g.minId) g.minId = idNum;
+    }
+  }
+
+  const gruposOrdenados = Array.from(gruposMap.values()).sort((a, b) => {
+    if (a.numAtual !== b.numAtual) return a.numAtual - b.numAtual;
+    if (a.minData !== b.minData) return a.minData.localeCompare(b.minData);
+    return a.minId - b.minId;
+  });
+
+  const idParaCodigo = new Map();
+  gruposOrdenados.forEach((g, idx) => {
+    const codigo = String(idx + 1).padStart(2, "0");
+    for (const row of g.rows) {
+      idParaCodigo.set(Number(row.id), codigo);
+    }
+  });
+
+  return {
+    idParaCodigo,
+    totalComprasLogicas: gruposOrdenados.length,
+    proximaCompra: String(gruposOrdenados.length + 1).padStart(2, "0"),
+  };
+}
+
+async function sincronizarSequenciaComprasTrimestre(
+  db,
+  escolaId,
+  exercicio,
+  trimestre,
+  { ignorarVerificacaoBloqueio = false } = {}
+) {
+  if (!ignorarVerificacaoBloqueio) {
+    const bloq = await verificarTrimestreBloqueado(
+      db,
+      escolaId,
+      exercicio,
+      trimestre
+    );
+    if (bloq) return null;
+  }
+
+  const [rows] = await db.query(
+    `SELECT id, compra, grupo_rateio_uid,
+            DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento
+       FROM financeiro_pdaf_despesas
+      WHERE escola_id = ? AND exercicio = ? AND trimestre = ?
+      ORDER BY id ASC`,
+    [escolaId, exercicio, trimestre]
+  );
+
+  const plano = calcularMapaSequenciaComprasTrimestre(rows || []);
+  for (const r of rows || []) {
+    const esperado = plano.idParaCodigo.get(Number(r.id));
+    if (esperado && String(r.compra || "").trim() !== esperado) {
+      await db.query(
+        "UPDATE financeiro_pdaf_despesas SET compra = ? WHERE id = ? AND escola_id = ?",
+        [esperado, r.id, escolaId]
+      );
+    }
+  }
+  return plano;
+}
+
 function formatarMoedaBRBackend(valor) {
   return Number(valor || 0).toLocaleString("pt-BR", {
     style: "currency",
@@ -3305,17 +3445,16 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
   }
 
   const body = req.body || {};
-  const compraLimpa = String(body.compra || "").trim();
   const fornecedorLimpo = String(body.fornecedor || "").trim();
   const descricaoLimpa = String(body.descricao_geral || "").trim();
   const dataIso = normalizarDataIso(body.data_pagamento);
   const ano = parseExercicio(body.exercicio || String(dataIso).slice(0, 4));
   const trimestre = parseTrimestre(body.trimestre, dataIso);
 
-  if (!compraLimpa || !fornecedorLimpo || !descricaoLimpa) {
+  if (!fornecedorLimpo || !descricaoLimpa) {
     return res.status(400).json({
       ok: false,
-      message: "Preencha os campos obrigatórios: Compra, Fornecedor e Descrição Geral.",
+      message: "Preencha os campos obrigatórios: Fornecedor e Descrição Geral.",
     });
   }
 
@@ -3397,7 +3536,7 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
           ano,
           trimestre,
           p.portariaId,
-          compraLimpa,
+          "999999",
           dataIso,
           body.documento_fiscal ? String(body.documento_fiscal).trim() : null,
           body.ordem_servico_orcamentos ? String(body.ordem_servico_orcamentos).trim() : null,
@@ -3415,6 +3554,16 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
       );
       insertedIds.push(ins.insertId);
     }
+
+    const planoSeqPost = await sincronizarSequenciaComprasTrimestre(
+      db,
+      escolaId,
+      ano,
+      trimestre,
+      { ignorarVerificacaoBloqueio: true }
+    );
+    const compraGerada =
+      planoSeqPost?.idParaCodigo?.get(Number(insertedIds[0])) || "01";
 
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
@@ -3435,11 +3584,12 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
     return res.status(201).json({
       ok: true,
       ids: insertedIds,
+      compra: compraGerada,
       documentos_ids: documentosIds,
       message:
         parcelasValidadas.length > 1
-          ? `Compra rateada em ${parcelasValidadas.length} fontes registrada com sucesso.`
-          : "Compra/despesa registrada com sucesso.",
+          ? `Compra ${compraGerada} rateada em ${parcelasValidadas.length} fontes registrada com sucesso.`
+          : `Compra ${compraGerada} registrada com sucesso.`,
     });
   } catch (err) {
     try { await db.query("ROLLBACK"); } catch {}
@@ -3458,22 +3608,21 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
   }
 
   const body = req.body || {};
-  const compraLimpa = String(body.compra || "").trim();
   const fornecedorLimpo = String(body.fornecedor || "").trim();
   const descricaoLimpa = String(body.descricao_geral || "").trim();
   const dataIso = normalizarDataIso(body.data_pagamento);
 
-  if (!compraLimpa || !fornecedorLimpo || !descricaoLimpa) {
+  if (!fornecedorLimpo || !descricaoLimpa) {
     return res.status(400).json({
       ok: false,
-      message: "Preencha os campos obrigatórios: Compra, Fornecedor e Descrição Geral.",
+      message: "Preencha os campos obrigatórios: Fornecedor e Descrição Geral.",
     });
   }
 
   try {
     await ensureFinanceiroTables(db);
     const [[atual]] = await db.query(
-      "SELECT id, exercicio, trimestre, grupo_rateio_uid FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
+      "SELECT id, exercicio, trimestre, compra, grupo_rateio_uid FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
       [id, escolaId]
     );
     if (!atual) {
@@ -3560,6 +3709,13 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     const criadoPor = getUsuarioLabel(req);
     const primeiraParc = parcelasValidadas[0];
 
+    const mudouTrimestreOuAno =
+      Number(atual.exercicio) !== Number(ano) ||
+      Number(atual.trimestre) !== Number(novoTrimestre);
+    const compraBaseTransicao = mudouTrimestreOuAno
+      ? "999999"
+      : String(atual.compra || "999999").trim();
+
     await db.query("START TRANSACTION");
 
     // 1) Atualiza a linha âncora (`id`) com a 1ª parcela
@@ -3575,7 +3731,7 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
         ano,
         novoTrimestre,
         primeiraParc.portariaId,
-        compraLimpa,
+        compraBaseTransicao,
         dataIso,
         body.documento_fiscal ? String(body.documento_fiscal).trim() : null,
         body.ordem_servico_orcamentos ? String(body.ordem_servico_orcamentos).trim() : null,
@@ -3644,7 +3800,7 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
           ano,
           novoTrimestre,
           p.portariaId,
-          compraLimpa,
+          compraBaseTransicao,
           dataIso,
           body.documento_fiscal ? String(body.documento_fiscal).trim() : null,
           body.ordem_servico_orcamentos ? String(body.ordem_servico_orcamentos).trim() : null,
@@ -3662,6 +3818,25 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       );
       finalIds.push(ins.insertId);
     }
+
+    const planoSeqPut = await sincronizarSequenciaComprasTrimestre(
+      db,
+      escolaId,
+      ano,
+      novoTrimestre,
+      { ignorarVerificacaoBloqueio: true }
+    );
+    if (mudouTrimestreOuAno) {
+      await sincronizarSequenciaComprasTrimestre(
+        db,
+        escolaId,
+        atual.exercicio,
+        atual.trimestre,
+        { ignorarVerificacaoBloqueio: true }
+      );
+    }
+    const compraAtualizada =
+      planoSeqPut?.idParaCodigo?.get(Number(id)) || compraBaseTransicao;
 
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
@@ -3682,11 +3857,12 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     return res.json({
       ok: true,
       ids: finalIds,
+      compra: compraAtualizada,
       documentos_ids: documentosIds,
       message:
         parcelasValidadas.length > 1
-          ? `Compra rateada em ${parcelasValidadas.length} fontes atualizada com sucesso.`
-          : "Compra/despesa atualizada com sucesso.",
+          ? `Compra ${compraAtualizada} rateada em ${parcelasValidadas.length} fontes atualizada com sucesso.`
+          : `Compra ${compraAtualizada} atualizada com sucesso.`,
     });
   } catch (err) {
     try { await db.query("ROLLBACK"); } catch {}
@@ -3895,6 +4071,13 @@ router.delete("/pdaf/despesas/:id", async (req, res) => {
     }
 
     await db.query("DELETE FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ?", [id, escolaId]);
+    await sincronizarSequenciaComprasTrimestre(
+      db,
+      escolaId,
+      atual.exercicio,
+      atual.trimestre,
+      { ignorarVerificacaoBloqueio: true }
+    );
 
     for (const doc of docsParaApagarStorage) {
       await removerArquivoPdafStorage(doc);
