@@ -377,6 +377,55 @@ function normalizarDataIso(val, allowNull = false) {
   return allowNull ? null : new Date().toISOString().slice(0, 10);
 }
 
+// Extrai (exercicio, trimestre) estritamente da data de pagamento (YYYY-MM-DD),
+// impedindo erro humano de registrar despesa em trimestre/exercício divergente da data.
+export function extrairCompetenciaEstritaDataPagamento(val) {
+  const s = String(val || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return {
+      ok: false,
+      message: "Informe uma Data de Pagamento válida.",
+    };
+  }
+  const [anoStr, mesStr, diaStr] = s.split("-");
+  const ano = Number(anoStr);
+  const mes = Number(mesStr);
+  const dia = Number(diaStr);
+  const dtCheck = new Date(Date.UTC(ano, mes - 1, dia));
+  const dataValida =
+    Number.isInteger(ano) &&
+    Number.isInteger(mes) &&
+    Number.isInteger(dia) &&
+    mes >= 1 &&
+    mes <= 12 &&
+    dia >= 1 &&
+    dia <= 31 &&
+    dtCheck.getUTCFullYear() === ano &&
+    dtCheck.getUTCMonth() === mes - 1 &&
+    dtCheck.getUTCDate() === dia;
+
+  if (!dataValida) {
+    return {
+      ok: false,
+      message: "A Data de Pagamento informada é inválida no calendário.",
+    };
+  }
+  if (ano < ANO_MARCO_ZERO_PDAF || ano > 2100) {
+    return {
+      ok: false,
+      message: `A Data de Pagamento (${formatarDataCurtaBR(
+        s
+      )}) deve ser a partir de 01/01/${ANO_MARCO_ZERO_PDAF} (Marco Zero do PDAF).`,
+    };
+  }
+  return {
+    ok: true,
+    dataIso: s,
+    exercicio: ano,
+    trimestre: Math.ceil(mes / 3),
+  };
+}
+
 export function toCents(val) {
   if (val === null || val === undefined || val === "") return 0;
   if (typeof val === "number") {
@@ -1246,12 +1295,12 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     ),
     db.query(
       `SELECT
-         trimestre, status, processo_sei_prestacao,
+         exercicio, trimestre, status, processo_sei_prestacao,
          observacoes_escola, parecer_uniag,
          enviado_por, enviado_em, analisado_por, analisado_em, atualizado_em
        FROM financeiro_pdaf_prestacoes
-       WHERE escola_id = ? AND exercicio = ?`,
-      [escolaId, exercicio]
+       WHERE escola_id = ?`,
+      [escolaId]
     ),
     db.query("SELECT DISTINCT exercicio FROM financeiro_pdaf_portarias WHERE escola_id = ?", [escolaId]),
     db.query("SELECT DISTINCT exercicio FROM financeiro_pdaf_despesas WHERE escola_id = ?", [escolaId]),
@@ -1385,8 +1434,95 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   });
 
   const prestacoesMap = {};
+  const statusPrestGlobalMap = new Map();
   for (const pr of prestRows || []) {
-    prestacoesMap[Number(pr.trimestre)] = pr;
+    const anoPr = Number(pr.exercicio);
+    const triPr = Number(pr.trimestre);
+    statusPrestGlobalMap.set(
+      `${anoPr}_${triPr}`,
+      String(pr.status || "EM_ELABORACAO").toUpperCase()
+    );
+    if (anoPr === Number(exercicio)) {
+      prestacoesMap[triPr] = pr;
+    }
+  }
+
+  // Auto-cura de competência pela Data de Pagamento (corrige lançamentos salvos em
+  // trimestre/exercício errado enquanto ambos os trimestres estiverem abertos)
+  const portariasPorIdMap = new Map(
+    portariasHistoricas.map((p) => [Number(p.id), p])
+  );
+  const updatesCompetenciaPendentes = [];
+  const trimestresAfetadosCura = new Set();
+
+  for (const d of despesasHistoricas) {
+    const compReal = extrairCompetenciaEstritaDataPagamento(d.data_pagamento);
+    if (!compReal.ok) continue;
+
+    const anoGravado = Number(d.exercicio);
+    const triGravado = Number(d.trimestre);
+    if (
+      anoGravado === compReal.exercicio &&
+      triGravado === compReal.trimestre
+    ) {
+      continue;
+    }
+
+    const stOrig =
+      statusPrestGlobalMap.get(`${anoGravado}_${triGravado}`) || "EM_ELABORACAO";
+    const stDest =
+      statusPrestGlobalMap.get(`${compReal.exercicio}_${compReal.trimestre}`) ||
+      "EM_ELABORACAO";
+    if (
+      STATUS_BLOQUEADOS_ESCOLA.has(stOrig) ||
+      STATUS_BLOQUEADOS_ESCOLA.has(stDest)
+    ) {
+      continue;
+    }
+
+    if (d.portaria_id) {
+      const portRef = portariasPorIdMap.get(Number(d.portaria_id));
+      if (portRef && Number(portRef.exercicio) > compReal.exercicio) {
+        continue;
+      }
+    }
+
+    d.exercicio = compReal.exercicio;
+    d.trimestre = compReal.trimestre;
+    updatesCompetenciaPendentes.push({
+      id: d.id,
+      grupoRateioUid: d.grupo_rateio_uid || null,
+      novoAno: compReal.exercicio,
+      novoTri: compReal.trimestre,
+    });
+    trimestresAfetadosCura.add(`${anoGravado}_${triGravado}`);
+    trimestresAfetadosCura.add(`${compReal.exercicio}_${compReal.trimestre}`);
+  }
+
+  if (updatesCompetenciaPendentes.length > 0) {
+    for (const u of updatesCompetenciaPendentes) {
+      await db.query(
+        "UPDATE financeiro_pdaf_despesas SET exercicio = ?, trimestre = ? WHERE id = ? AND escola_id = ?",
+        [u.novoAno, u.novoTri, u.id, escolaId]
+      );
+      if (u.grupoRateioUid) {
+        await db.query(
+          "UPDATE financeiro_pdaf_documentos SET exercicio = ?, trimestre = ? WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)",
+          [u.novoAno, u.novoTri, escolaId, u.id, u.grupoRateioUid]
+        );
+      } else {
+        await db.query(
+          "UPDATE financeiro_pdaf_documentos SET exercicio = ?, trimestre = ? WHERE escola_id = ? AND despesa_id = ?",
+          [u.novoAno, u.novoTri, escolaId, u.id]
+        );
+      }
+    }
+    for (const chaveAfetada of trimestresAfetadosCura) {
+      const [anoAf, triAf] = chaveAfetada.split("_").map(Number);
+      if (anoAf !== Number(exercicio)) {
+        await sincronizarSequenciaComprasTrimestre(db, escolaId, anoAf, triAf);
+      }
+    }
   }
 
   // Normaliza automaticamente a sequência numérica ("01", "02", "03"...) por trimestre
@@ -3447,9 +3583,17 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
   const body = req.body || {};
   const fornecedorLimpo = String(body.fornecedor || "").trim();
   const descricaoLimpa = String(body.descricao_geral || "").trim();
-  const dataIso = normalizarDataIso(body.data_pagamento);
-  const ano = parseExercicio(body.exercicio || String(dataIso).slice(0, 4));
-  const trimestre = parseTrimestre(body.trimestre, dataIso);
+  const compDataPost = extrairCompetenciaEstritaDataPagamento(body.data_pagamento);
+
+  if (!compDataPost.ok) {
+    return res.status(400).json({
+      ok: false,
+      message: compDataPost.message,
+    });
+  }
+  const dataIso = compDataPost.dataIso;
+  const ano = compDataPost.exercicio;
+  const trimestre = compDataPost.trimestre;
 
   if (!fornecedorLimpo || !descricaoLimpa) {
     return res.status(400).json({
@@ -3584,12 +3728,14 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
     return res.status(201).json({
       ok: true,
       ids: insertedIds,
+      exercicio: ano,
+      trimestre,
       compra: compraGerada,
       documentos_ids: documentosIds,
       message:
         parcelasValidadas.length > 1
-          ? `Compra ${compraGerada} rateada em ${parcelasValidadas.length} fontes registrada com sucesso.`
-          : `Compra ${compraGerada} registrada com sucesso.`,
+          ? `Compra ${compraGerada} rateada em ${parcelasValidadas.length} fontes registrada com sucesso no ${trimestre}º Trimestre/${ano}.`
+          : `Compra ${compraGerada} registrada com sucesso no ${trimestre}º Trimestre/${ano}.`,
     });
   } catch (err) {
     try { await db.query("ROLLBACK"); } catch {}
@@ -3610,7 +3756,15 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
   const body = req.body || {};
   const fornecedorLimpo = String(body.fornecedor || "").trim();
   const descricaoLimpa = String(body.descricao_geral || "").trim();
-  const dataIso = normalizarDataIso(body.data_pagamento);
+  const compDataPut = extrairCompetenciaEstritaDataPagamento(body.data_pagamento);
+
+  if (!compDataPut.ok) {
+    return res.status(400).json({
+      ok: false,
+      message: compDataPut.message,
+    });
+  }
+  const dataIso = compDataPut.dataIso;
 
   if (!fornecedorLimpo || !descricaoLimpa) {
     return res.status(400).json({
@@ -3640,8 +3794,8 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       }
     }
 
-    const ano = parseExercicio(body.exercicio || atual.exercicio);
-    const novoTrimestre = parseTrimestre(body.trimestre, dataIso);
+    const ano = compDataPut.exercicio;
+    const novoTrimestre = compDataPut.trimestre;
 
     const bloqAnt = await verificarTrimestreBloqueado(db, escolaId, atual.exercicio, atual.trimestre);
     const bloqNovo = await verificarTrimestreBloqueado(db, escolaId, ano, novoTrimestre);
@@ -3857,12 +4011,14 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     return res.json({
       ok: true,
       ids: finalIds,
+      exercicio: ano,
+      trimestre: novoTrimestre,
       compra: compraAtualizada,
       documentos_ids: documentosIds,
       message:
         parcelasValidadas.length > 1
-          ? `Compra ${compraAtualizada} rateada em ${parcelasValidadas.length} fontes atualizada com sucesso.`
-          : `Compra ${compraAtualizada} atualizada com sucesso.`,
+          ? `Compra ${compraAtualizada} rateada em ${parcelasValidadas.length} fontes atualizada com sucesso no ${novoTrimestre}º Trimestre/${ano}.`
+          : `Compra ${compraAtualizada} atualizada com sucesso no ${novoTrimestre}º Trimestre/${ano}.`,
     });
   } catch (err) {
     try { await db.query("ROLLBACK"); } catch {}

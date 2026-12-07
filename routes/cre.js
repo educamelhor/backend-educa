@@ -21,6 +21,7 @@ import {
   ensureFinanceiroTables,
   ANO_MARCO_ZERO_PDAF,
   parseExercicio,
+  extrairCompetenciaEstritaDataPagamento,
   toCents,
   centsToDecimal,
   calcularExercicioCompletoPdaf,
@@ -209,10 +210,11 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     for (const d of despRows || []) {
       const eid = Number(d.escola_id);
       if (!despesasMap.has(eid)) despesasMap.set(eid, []);
+      const compD = extrairCompetenciaEstritaDataPagamento(d.data_pagamento);
       despesasMap.get(eid).push({
         ...d,
-        exercicio: Number(d.exercicio),
-        trimestre: Number(d.trimestre || 1),
+        exercicio: compD.ok ? compD.exercicio : Number(d.exercicio),
+        trimestre: compD.ok ? compD.trimestre : Number(d.trimestre || 1),
         portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
         fonte_codigo:
           d.fonte_recurso === "RENDIMENTO"
