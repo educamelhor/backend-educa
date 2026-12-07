@@ -68,6 +68,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
   const portariasMap = new Map();
   const rendMapPorEscola = new Map();
   const despesasMap = new Map();
+  const recursosPropriosMap = new Map();
   const prestacoesMapPorEscola = new Map();
 
   if (escolaIds.length > 0) {
@@ -81,6 +82,8 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       [prestRows],
       [anosPort],
       [anosDesp],
+      [rpRows],
+      [anosRp],
     ] = await Promise.all([
       db.query(
         `SELECT escola_id, nome_uex, cnpj, endereco
@@ -142,6 +145,19 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         `SELECT DISTINCT exercicio FROM financeiro_pdaf_despesas WHERE escola_id IN (${placeholders})`,
         escolaIds
       ),
+      db.query(
+        `SELECT id, escola_id, exercicio, trimestre,
+                DATE_FORMAT(data_deposito, '%Y-%m-%d') AS data_deposito,
+                destino_tipo, portaria_id, natureza, valor, motivo
+           FROM financeiro_pdaf_recursos_proprios
+          WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})
+          ORDER BY exercicio ASC, trimestre ASC, data_deposito ASC, id ASC`,
+        [anoInicial, exercicio, ...escolaIds]
+      ),
+      db.query(
+        `SELECT DISTINCT exercicio FROM financeiro_pdaf_recursos_proprios WHERE escola_id IN (${placeholders})`,
+        escolaIds
+      ),
     ]);
 
     for (const r of anosPort || []) {
@@ -150,6 +166,11 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       }
     }
     for (const r of anosDesp || []) {
+      if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+        anosSet.add(Number(r.exercicio));
+      }
+    }
+    for (const r of anosRp || []) {
       if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
         anosSet.add(Number(r.exercicio));
       }
@@ -230,6 +251,19 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       if (!prestacoesMapPorEscola.has(eid)) prestacoesMapPorEscola.set(eid, {});
       prestacoesMapPorEscola.get(eid)[Number(pr.trimestre)] = pr;
     }
+
+    for (const rp of rpRows || []) {
+      const eid = Number(rp.escola_id);
+      if (!recursosPropriosMap.has(eid)) recursosPropriosMap.set(eid, []);
+      const compRp = extrairCompetenciaEstritaDataPagamento(rp.data_deposito);
+      recursosPropriosMap.get(eid).push({
+        ...rp,
+        exercicio: compRp.ok ? compRp.exercicio : Number(rp.exercicio),
+        trimestre: compRp.ok ? compRp.trimestre : Number(rp.trimestre || 1),
+        portaria_id: rp.portaria_id ? Number(rp.portaria_id) : null,
+        valor: Number(rp.valor || 0),
+      });
+    }
   }
 
   const calculosPorEscola = new Map();
@@ -249,6 +283,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     const portariasHistoricas = portariasMap.get(eid) || [];
     const rendimentosPorAno = rendMapPorEscola.get(eid) || {};
     const despesasHistoricas = despesasMap.get(eid) || [];
+    const recursosPropriosHistoricos = recursosPropriosMap.get(eid) || [];
     const prestacoesMap = prestacoesMapPorEscola.get(eid) || {};
 
     const resolvido = resolverCadeiaMultiAnualPdaf({
@@ -257,6 +292,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       portariasHistoricas,
       rendimentosPorAno,
       despesasHistoricas,
+      recursosPropriosHistoricos,
       prestacoesMapAlvo: prestacoesMap,
     });
 
