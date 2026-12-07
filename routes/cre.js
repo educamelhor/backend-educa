@@ -37,6 +37,8 @@ import {
   gerarAcessoDocumentoPdaf,
   lerBufferDocumentoPdaf,
 } from "../services/pdafStorageService.js";
+import { getEscolaLogos } from "../utils/logoHelper.js";
+import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = _dirname(__filename);
@@ -1095,6 +1097,79 @@ router.get(
       return res.status(500).json({
         ok: false,
         message: "Erro ao gerar planilha oficial .xlsx da unidade escolar.",
+      });
+    }
+  }
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 5.1) UNIAG — Exportar Demonstrativo Oficial PDAF em PDF (Padrão SEI-GDF)
+// GET /api/cre/uniag/escolas/:escolaId/exportar-pdf?exercicio=YYYY&trimestre=1..4
+// ══════════════════════════════════════════════════════════════════════════════
+router.get(
+  "/uniag/escolas/:escolaId/exportar-pdf",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const escolaId = Number(req.params.escolaId);
+    const exercicio = parseExercicio(req.query?.exercicio);
+    const triRaw = Number(req.query?.trimestre);
+    const trimestre = [1, 2, 3, 4].includes(triRaw) ? triRaw : 1;
+    const modo =
+      String(req.query?.modo || "trimestre").toLowerCase().trim() === "anual"
+        ? "anual"
+        : "trimestre";
+    const disposition =
+      String(req.query?.disposition || "").toLowerCase().trim() === "inline"
+        ? "inline"
+        : "attachment";
+
+    if (!escolaId || Number.isNaN(escolaId) || escolaId <= 0) {
+      return res.status(400).json({ ok: false, message: "ID de unidade escolar inválido." });
+    }
+
+    try {
+      await ensureFinanceiroTables(db);
+
+      const [[escola]] = await db.query(
+        "SELECT id, nome, apelido FROM escolas WHERE id = ? AND regional_id = ? LIMIT 1",
+        [escolaId, regionalId]
+      );
+      if (!escola) {
+        return res.status(404).json({
+          ok: false,
+          message: "Unidade escolar não encontrada ou não vinculada a esta Coordenação Regional.",
+        });
+      }
+
+      const [dadosPdaf, logos] = await Promise.all([
+        carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
+        getEscolaLogos(escolaId),
+      ]);
+
+      const buffer = await gerarBufferPdfPdaf(dadosPdaf, {
+        trimestre,
+        modo,
+        logos,
+      });
+
+      const apelidoLimpo = String(escola.apelido || escola.nome || `ESCOLA_${escolaId}`)
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-zA-Z0-9_-]+/g, "_")
+        .toUpperCase();
+      const sufixoPeriodo = modo === "anual" ? "ANUAL" : `${trimestre}TRI`;
+      const filename = `SEI_PDAF_${dadosPdaf.exercicio}_${sufixoPeriodo}_${apelidoLimpo}.pdf`;
+
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `${disposition}; filename="${filename}"`);
+      return res.send(buffer);
+    } catch (err) {
+      console.error("[CRE][EXPORTAR PDF ESCOLA] Erro:", err);
+      return res.status(500).json({
+        ok: false,
+        message: "Erro ao gerar demonstrativo oficial em PDF da unidade escolar.",
       });
     }
   }

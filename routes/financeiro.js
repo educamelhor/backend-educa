@@ -27,6 +27,8 @@ import {
   normalizarNumeroOsUnico,
   normalizarChaveNotaFiscalUnica,
 } from "../services/pdafDocumentoExtractor.js";
+import { getEscolaLogos } from "../utils/logoHelper.js";
+import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
 
 const router = express.Router();
 
@@ -1622,10 +1624,29 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     [recursosPropriosRows],
     [anosRp],
   ] = await Promise.all([
-    db.query(
-      "SELECT id, nome, apelido, cnpj, endereco, cidade, estado FROM escolas WHERE id = ? LIMIT 1",
-      [escolaId]
-    ),
+    (async () => {
+      try {
+        return await db.query(
+          `SELECT
+             e.id, e.nome, e.apelido, e.cnpj, e.endereco, e.cidade, e.estado, e.regional_id,
+             r.nome AS regional_nome, r.apelido AS regional_apelido,
+             r.codigo_cre AS regional_codigo, r.cidade AS regional_cidade,
+             (SELECT dir.nome FROM usuarios dir
+              WHERE dir.escola_id = e.id AND dir.perfil = 'diretor' AND dir.ativo = 1
+              ORDER BY dir.id DESC LIMIT 1) AS diretor_nome
+           FROM escolas e
+           LEFT JOIN regionais r ON r.id = e.regional_id
+           WHERE e.id = ?
+           LIMIT 1`,
+          [escolaId]
+        );
+      } catch {
+        return await db.query(
+          "SELECT id, nome, apelido, cnpj, endereco, cidade, estado FROM escolas WHERE id = ? LIMIT 1",
+          [escolaId]
+        );
+      }
+    })(),
     db.query(
       "SELECT escola_id, nome_uex, cnpj, endereco, atualizado_por, atualizado_em FROM financeiro_uex_config WHERE escola_id = ? LIMIT 1",
       [escolaId]
@@ -1712,14 +1733,27 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   const esc = escolaRows?.[0] || {};
   const uexRow = uexRows?.[0] || null;
   const enderecoPadrao = [esc.endereco, esc.cidade, esc.estado].filter(Boolean).join(" - ");
+  const cidadeRef = esc.regional_cidade || esc.cidade || "";
 
   const uex = {
     configurada: Boolean(uexRow),
+    escola_id: Number(escolaId),
     nome_uex: uexRow?.nome_uex || `CAIXA ESCOLAR — ${esc.apelido || esc.nome || "UNIDADE ESCOLAR"}`,
     cnpj: uexRow?.cnpj || esc.cnpj || "",
     endereco: uexRow?.endereco || enderecoPadrao || "",
     escola_nome: esc.nome || "",
     escola_apelido: esc.apelido || esc.nome || "",
+    diretor_nome: esc.diretor_nome || null,
+    escola_cidade: esc.cidade || "",
+    escola_estado: esc.estado || "DF",
+    regional_id: esc.regional_id ? Number(esc.regional_id) : null,
+    regional_nome:
+      esc.regional_nome ||
+      (cidadeRef
+        ? `Coordenação Regional de Ensino de ${cidadeRef}`
+        : "Coordenação Regional de Ensino"),
+    regional_apelido: esc.regional_apelido || null,
+    regional_codigo: esc.regional_codigo || null,
   };
 
   const portariasHistoricas = (portariasRows || []).map((p) => ({
@@ -5732,6 +5766,57 @@ router.get("/pdaf/exportar-xlsx", async (req, res) => {
   } catch (err) {
     console.error("[FINANCEIRO][EXPORTAR XLSX]", err);
     return res.status(500).json({ ok: false, message: "Erro ao gerar planilha oficial de prestação de contas." });
+  }
+});
+
+// 13) GET /api/financeiro/pdaf/exportar-pdf?exercicio=YYYY&trimestre=1..4 — Exportar Demonstrativo Oficial em PDF (Padrão SEI-GDF)
+router.get("/pdaf/exportar-pdf", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
+  }
+
+  try {
+    const exercicio = parseExercicio(req.query?.exercicio);
+    const trimestre = parseTrimestre(req.query?.trimestre);
+    const modo =
+      String(req.query?.modo || "trimestre").toLowerCase().trim() === "anual"
+        ? "anual"
+        : "trimestre";
+    const disposition =
+      String(req.query?.disposition || "").toLowerCase().trim() === "inline"
+        ? "inline"
+        : "attachment";
+
+    const [dadosPdaf, logos] = await Promise.all([
+      carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
+      getEscolaLogos(escolaId),
+    ]);
+
+    const buffer = await gerarBufferPdfPdaf(dadosPdaf, {
+      trimestre,
+      modo,
+      logos,
+    });
+
+    const apelidoLimpo = String(dadosPdaf?.uex?.escola_apelido || `ESCOLA_${escolaId}`)
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-zA-Z0-9_-]+/g, "_")
+      .toUpperCase();
+    const sufixoPeriodo = modo === "anual" ? "ANUAL" : `${trimestre}TRI`;
+    const filename = `SEI_PDAF_${dadosPdaf.exercicio}_${sufixoPeriodo}_${apelidoLimpo}.pdf`;
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `${disposition}; filename="${filename}"`);
+    return res.send(buffer);
+  } catch (err) {
+    console.error("[FINANCEIRO][EXPORTAR PDF]", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao gerar demonstrativo oficial em PDF para o SEI-GDF.",
+    });
   }
 });
 
