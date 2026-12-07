@@ -70,6 +70,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
   const prestacoesMapPorEscola = new Map();
 
   if (escolaIds.length > 0) {
+    await ensureFinanceiroTables(db);
     const placeholders = escolaIds.map(() => "?").join(", ");
     const [
       [uexRows],
@@ -101,7 +102,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         [anoInicial, exercicio, ...escolaIds]
       ),
       db.query(
-        `SELECT escola_id, exercicio, mes, valor, natureza, atualizado_em
+        `SELECT escola_id, exercicio, mes, valor, natureza, valor_custeio, valor_capital, atualizado_em
            FROM financeiro_pdaf_rendimentos
           WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})`,
         [anoInicial, exercicio, ...escolaIds]
@@ -183,13 +184,25 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       }
       const m = Number(r.mes);
       if (m >= 0 && m <= 12) {
-        porAno[anoR][m] = {
-          valor: Number(r.valor || 0),
-          natureza:
-            String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
-              ? "CAPITAL"
-              : "CUSTEIO",
-        };
+        const natRow =
+          String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+            ? "CAPITAL"
+            : "CUSTEIO";
+        if (m === 0 && (r.valor_custeio !== null || r.valor_capital !== null)) {
+          const vc = Number(r.valor_custeio || 0);
+          const vk = Number(r.valor_capital || 0);
+          porAno[anoR][0] = {
+            valor: Number((vc + vk).toFixed(2)),
+            custeio: vc,
+            capital: vk,
+            natureza: vk > 0 && vc === 0 ? "CAPITAL" : "CUSTEIO",
+          };
+        } else {
+          porAno[anoR][m] = {
+            valor: Number(r.valor || 0),
+            natureza: natRow,
+          };
+        }
       }
     }
 

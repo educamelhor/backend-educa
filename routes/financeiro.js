@@ -161,6 +161,8 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         mes            TINYINT NOT NULL COMMENT '0 = Saldo Reprogramado Ano Anterior; 1..12 = Jan..Dez',
         valor          DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         natureza       ENUM('CUSTEIO', 'CAPITAL') NOT NULL DEFAULT 'CUSTEIO',
+        valor_custeio  DECIMAL(14,2) DEFAULT NULL,
+        valor_capital  DECIMAL(14,2) DEFAULT NULL,
         observacoes    VARCHAR(255) DEFAULT NULL,
         atualizado_por VARCHAR(200) DEFAULT NULL,
         atualizado_em  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -176,6 +178,27 @@ export async function ensureFinanceiroTables(dbConn = pool) {
       "natureza",
       "ENUM('CUSTEIO', 'CAPITAL') NOT NULL DEFAULT 'CUSTEIO' AFTER valor"
     );
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_rendimentos",
+      "valor_custeio",
+      "DECIMAL(14,2) DEFAULT NULL AFTER natureza"
+    );
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_rendimentos",
+      "valor_capital",
+      "DECIMAL(14,2) DEFAULT NULL AFTER valor_custeio"
+    );
+
+    try {
+      await dbConn.query(`
+        UPDATE financeiro_pdaf_rendimentos
+           SET valor_custeio = CASE WHEN natureza = 'CAPITAL' THEN 0.00 ELSE valor END,
+               valor_capital = CASE WHEN natureza = 'CAPITAL' THEN valor ELSE 0.00 END
+         WHERE mes = 0 AND valor_custeio IS NULL AND valor_capital IS NULL
+      `);
+    } catch {}
 
     // 4) Tabela legada de entradas (mantida para integridade retrocompatível)
     await dbConn.query(`
@@ -1023,6 +1046,8 @@ export function resolverCadeiaMultiAnualPdaf({
       const item0 = extrairItemRendimentoNorm(rendBrutoAno[0]);
       rendMapEfetivo[0] = {
         valor: centsToDecimal(item0.valorCents),
+        custeio: centsToDecimal(item0.custeioCents),
+        capital: centsToDecimal(item0.capitalCents),
         natureza: item0.natureza,
       };
     } else {
@@ -1065,6 +1090,8 @@ export function resolverCadeiaMultiAnualPdaf({
         reprogramado2024 = {
           custeio: centsToDecimal(cust2024Cents),
           capital: centsToDecimal(cap2024Cents),
+          rendimento_custeio: centsToDecimal(r0Norm.custeioCents),
+          rendimento_capital: centsToDecimal(r0Norm.capitalCents),
           rendimento: centsToDecimal(rend2024Cents),
           rendimento_natureza: r0Norm.natureza,
           total: centsToDecimal(cust2024Cents + cap2024Cents + rend2024Cents),
@@ -1169,7 +1196,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       [escolaId, anoInicial, exercicio]
     ),
     db.query(
-      `SELECT exercicio, mes, valor, natureza, observacoes, atualizado_por, atualizado_em
+      `SELECT exercicio, mes, valor, natureza, valor_custeio, valor_capital, observacoes, atualizado_por, atualizado_em
          FROM financeiro_pdaf_rendimentos
         WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
         ORDER BY exercicio ASC, mes ASC`,
@@ -1248,13 +1275,28 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       }
     }
     if (mesNum >= 0 && mesNum <= 12) {
-      rendimentosPorAno[anoR][mesNum] = {
-        valor: Number(r.valor || 0),
-        natureza:
-          String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
-            ? "CAPITAL"
-            : "CUSTEIO",
-      };
+      const natRow =
+        String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+          ? "CAPITAL"
+          : "CUSTEIO";
+      if (
+        mesNum === 0 &&
+        (r.valor_custeio !== null || r.valor_capital !== null)
+      ) {
+        const vc = Number(r.valor_custeio || 0);
+        const vk = Number(r.valor_capital || 0);
+        rendimentosPorAno[anoR][0] = {
+          valor: Number((vc + vk).toFixed(2)),
+          custeio: vc,
+          capital: vk,
+          natureza: vk > 0 && vc === 0 ? "CAPITAL" : "CUSTEIO",
+        };
+      } else {
+        rendimentosPorAno[anoR][mesNum] = {
+          valor: Number(r.valor || 0),
+          natureza: natRow,
+        };
+      }
     }
   }
 
@@ -2147,6 +2189,50 @@ router.put("/pdaf/rendimentos", async (req, res) => {
     for (const item of itens) {
       const mes = Number(item?.mes);
       if (!Number.isInteger(mes) || mes < 0 || mes > 12) continue;
+
+      if (mes === 0) {
+        const informouSeparado =
+          item?.valor_custeio !== undefined || item?.valor_capital !== undefined;
+        const natFallback =
+          String(item?.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+            ? "CAPITAL"
+            : "CUSTEIO";
+        const cust0Cents = informouSeparado
+          ? Math.max(0, toCents(item?.valor_custeio))
+          : natFallback === "CAPITAL"
+          ? 0
+          : Math.max(0, toCents(item?.valor));
+        const cap0Cents = informouSeparado
+          ? Math.max(0, toCents(item?.valor_capital))
+          : natFallback === "CAPITAL"
+          ? Math.max(0, toCents(item?.valor))
+          : 0;
+        const soma0Cents = cust0Cents + cap0Cents;
+        const nat0 = cap0Cents > 0 && cust0Cents === 0 ? "CAPITAL" : "CUSTEIO";
+
+        await db.query(
+          `INSERT INTO financeiro_pdaf_rendimentos (
+             escola_id, exercicio, mes, valor, natureza, valor_custeio, valor_capital, atualizado_por
+           ) VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             valor = VALUES(valor),
+             natureza = VALUES(natureza),
+             valor_custeio = VALUES(valor_custeio),
+             valor_capital = VALUES(valor_capital),
+             atualizado_por = VALUES(atualizado_por)`,
+          [
+            escolaId,
+            exercicio,
+            centsToDecimal(soma0Cents),
+            nat0,
+            centsToDecimal(cust0Cents),
+            centsToDecimal(cap0Cents),
+            usuario,
+          ]
+        );
+        continue;
+      }
+
       const valCents = Math.max(0, toCents(item?.valor));
       const natLimpa =
         String(item?.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
