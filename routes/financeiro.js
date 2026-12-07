@@ -2866,6 +2866,411 @@ router.post(
   }
 );
 
+function formatarMoedaBRBackend(valor) {
+  return Number(valor || 0).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// MOTOR ZERO-TRUST DE VALIDAÇÃO DE SALDO (BLOQUEIO ANTI-SALDO NEGATIVO)
+// - Verifica exclusivamente as fontes (Portarias / Rendimentos) e naturezas
+//   (Custeio / Capital) tocadas pelo lançamento atual.
+// - Em edição, recompõe automaticamente o saldo que as linhas anteriores deste
+//   mesmo lançamento (`ignorarDespesaIds`) já ocupavam.
+// - Verifica toda a cadeia futura (trimestres seguintes e exercícios seguintes)
+//   para impedir que um lançamento retroativo deixe negativa uma portaria já
+//   consumida à frente.
+// ══════════════════════════════════════════════════════════════════════════════
+export function simularEValidarSaldosLancamentoPdaf({
+  exercicioLancamento,
+  trimestreLancamento,
+  parcelasValidadas = [],
+  portariasHistoricas = [],
+  rendimentosPorAno = {},
+  despesasExistentes = [],
+  ignorarDespesaIds = [],
+  uex = { cnpj: "00.000.000/0001-00", nome_uex: "UEx" },
+}) {
+  const anoLanc = parseExercicio(exercicioLancamento);
+  const triLanc = parseTrimestre(trimestreLancamento);
+  const ignorarSet = new Set(
+    (ignorarDespesaIds || []).map((x) => Number(x)).filter((x) => x > 0)
+  );
+
+  // Agrupa o total solicitado neste lançamento por fonte (PORT_<id> ou RENDIMENTO)
+  const fontesTocadas = new Map();
+  const portariasCatalogo = new Map(
+    (portariasHistoricas || []).map((p) => [Number(p.id), p])
+  );
+
+  for (const parc of parcelasValidadas || []) {
+    const ehRend = parc.fonte === "RENDIMENTO";
+    const pid = ehRend ? null : Number(parc.portariaId);
+    const key = ehRend ? "RENDIMENTO" : `PORT_${pid}`;
+    const portInfo = pid ? portariasCatalogo.get(pid) : null;
+    const atual = fontesTocadas.get(key) || {
+      key,
+      fonte: parc.fonte,
+      portariaId: pid,
+      numeroPortaria: portInfo?.numero_portaria || null,
+      fonteLabel: ehRend
+        ? "Rendimentos de Aplicação"
+        : `Portaria ${portInfo?.numero_portaria || pid}`,
+      solicitadoCustCents: 0,
+      solicitadoCapCents: 0,
+    };
+    atual.solicitadoCustCents += toCents(parc.custeio);
+    atual.solicitadoCapCents += toCents(parc.capital);
+    fontesTocadas.set(key, atual);
+  }
+
+  if (fontesTocadas.size === 0) {
+    return { ok: true, violacao: null };
+  }
+
+  const despesasBase = (despesasExistentes || []).filter(
+    (d) => !ignorarSet.has(Number(d.id))
+  );
+
+  const dataSintetica = `${anoLanc}-${String((triLanc - 1) * 3 + 1).padStart(2, "0")}-10`;
+  const despesasVirtuais = (parcelasValidadas || []).map((p, idx) => ({
+    id: -1000 - idx,
+    exercicio: anoLanc,
+    trimestre: triLanc,
+    portaria_id: p.fonte === "RENDIMENTO" ? null : Number(p.portariaId),
+    fonte_recurso: p.fonte,
+    valor_custeio: Number(p.custeio || 0),
+    valor_capital: Number(p.capital || 0),
+    compra: "SIM",
+    fornecedor: "SIMULACAO",
+    cnpj_cpf: "00.000.000/0001-00",
+    ordem_servico_orcamentos: "SIM",
+    data_pagamento: dataSintetica,
+  }));
+
+  const despesasSimuladas = [...despesasBase, ...despesasVirtuais];
+
+  let anoMax = anoLanc;
+  for (const p of portariasHistoricas || []) {
+    if (Number(p.exercicio) > anoMax) anoMax = Number(p.exercicio);
+  }
+  for (const d of despesasBase) {
+    if (Number(d.exercicio) > anoMax) anoMax = Number(d.exercicio);
+  }
+  for (const k of Object.keys(rendimentosPorAno || {})) {
+    if (Number(k) > anoMax) anoMax = Number(k);
+  }
+
+  const calculosPorAno = new Map();
+  for (let ano = anoLanc; ano <= anoMax; ano++) {
+    const resAno = resolverCadeiaMultiAnualPdaf({
+      exercicio: ano,
+      uex,
+      portariasHistoricas,
+      rendimentosPorAno,
+      despesasHistoricas: despesasSimuladas,
+      prestacoesMapAlvo: {},
+    });
+    calculosPorAno.set(ano, resAno.calculado);
+  }
+
+  for (const infoFonte of fontesTocadas.values()) {
+    const naturezasChecar = [];
+    if (infoFonte.solicitadoCustCents > 0) {
+      naturezasChecar.push({
+        natureza: "CUSTEIO",
+        naturezaLabel: "Custeio",
+        solicitadoCents: infoFonte.solicitadoCustCents,
+      });
+    }
+    if (infoFonte.solicitadoCapCents > 0) {
+      naturezasChecar.push({
+        natureza: "CAPITAL",
+        naturezaLabel: "Capital",
+        solicitadoCents: infoFonte.solicitadoCapCents,
+      });
+    }
+
+    for (const natCheck of naturezasChecar) {
+      let minSaldoCents = Infinity;
+      let anoConflito = anoLanc;
+      let triConflito = triLanc;
+
+      for (let ano = anoLanc; ano <= anoMax; ano++) {
+        const calcAno = calculosPorAno.get(ano);
+        const triIni = ano === anoLanc ? triLanc : 1;
+        for (let tri = triIni; tri <= 4; tri++) {
+          const tObj = calcAno?.trimestres?.[tri];
+          if (!tObj) continue;
+
+          let saldoNoTriCents = 0;
+          if (infoFonte.key === "RENDIMENTO") {
+            saldoNoTriCents =
+              natCheck.natureza === "CAPITAL"
+                ? toCents(tObj.rendimentos?.saldo_capital || 0)
+                : toCents(tObj.rendimentos?.saldo_custeio || 0);
+          } else {
+            const linhasTri = [
+              ...(tObj.ordinario?.linhas || []),
+              ...(tObj.emendas?.linhas || []),
+            ];
+            const linhaPort = linhasTri.find(
+              (l) => Number(l.portaria_id) === Number(infoFonte.portariaId)
+            );
+            if (!linhaPort) {
+              // Portaria ainda não vigente neste trimestre
+              if (ano === anoLanc && tri === triLanc) {
+                saldoNoTriCents = -natCheck.solicitadoCents;
+              } else {
+                continue;
+              }
+            } else {
+              saldoNoTriCents =
+                natCheck.natureza === "CAPITAL"
+                  ? toCents(linhaPort.saldo_capital || 0)
+                  : toCents(linhaPort.saldo_custeio || 0);
+            }
+          }
+
+          if (saldoNoTriCents < minSaldoCents) {
+            minSaldoCents = saldoNoTriCents;
+            anoConflito = ano;
+            triConflito = tri;
+          }
+        }
+      }
+
+      if (minSaldoCents < 0) {
+        const excedenteCents = Math.abs(minSaldoCents);
+        const disponivelRealCents = Math.max(
+          0,
+          natCheck.solicitadoCents + minSaldoCents
+        );
+        const retroativo =
+          anoConflito > anoLanc ||
+          (anoConflito === anoLanc && triConflito > triLanc);
+
+        const valorSolicitado = centsToDecimal(natCheck.solicitadoCents);
+        const saldoDisponivel = centsToDecimal(disponivelRealCents);
+        const valorExcedente = centsToDecimal(excedenteCents);
+
+        const message = retroativo
+          ? `Saldo insuficiente em ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}): parte do recurso já foi consumida no ${triConflito}º Trimestre/${anoConflito}, restando ${formatarMoedaBRBackend(
+              saldoDisponivel
+            )} livres para o lançamento de ${formatarMoedaBRBackend(
+              valorSolicitado
+            )} (faltam ${formatarMoedaBRBackend(
+              valorExcedente
+            )}). Rateie a diferença com outra Portaria/Fonte.`
+          : `Saldo insuficiente em ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}): disponível ${formatarMoedaBRBackend(
+              saldoDisponivel
+            )} para lançamento de ${formatarMoedaBRBackend(
+              valorSolicitado
+            )} (faltam ${formatarMoedaBRBackend(
+              valorExcedente
+            )}). Selecione outra Portaria/Fonte para ratear a diferença.`;
+
+        return {
+          ok: false,
+          violacao: {
+            fonte_key: infoFonte.key,
+            fonte_recurso: infoFonte.fonte,
+            portaria_id: infoFonte.portariaId,
+            numero_portaria: infoFonte.numeroPortaria,
+            fonte_label: infoFonte.fonteLabel,
+            natureza: natCheck.natureza,
+            exercicio_lancamento: anoLanc,
+            trimestre_lancamento: triLanc,
+            exercicio_conflito: anoConflito,
+            trimestre_conflito: triConflito,
+            retroativo,
+            valor_solicitado: valorSolicitado,
+            saldo_disponivel: saldoDisponivel,
+            valor_excedente: valorExcedente,
+            message,
+          },
+        };
+      }
+    }
+  }
+
+  return { ok: true, violacao: null };
+}
+
+async function validarSaldosPosLancamentoPdaf({
+  db,
+  escolaId,
+  exercicioLancamento,
+  trimestreLancamento,
+  parcelasValidadas = [],
+  ignorarDespesaIds = [],
+}) {
+  const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, parseExercicio(exercicioLancamento));
+  const [[portariasRows], [rendRows], [despesasRows]] = await Promise.all([
+    db.query(
+      `SELECT id, escola_id, exercicio, tipo, numero_portaria, titulo_portaria,
+              DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+              eh_reprogramado, trimestre_entrada, credito_custeio, credito_capital
+         FROM financeiro_pdaf_portarias
+        WHERE escola_id = ? AND exercicio >= ?
+        ORDER BY exercicio ASC, eh_reprogramado DESC, data_portaria ASC, id ASC`,
+      [escolaId, anoInicial]
+    ),
+    db.query(
+      `SELECT exercicio, mes, valor, natureza, valor_custeio, valor_capital
+         FROM financeiro_pdaf_rendimentos
+        WHERE escola_id = ? AND exercicio >= ?
+        ORDER BY exercicio ASC, mes ASC`,
+      [escolaId, anoInicial]
+    ),
+    db.query(
+      `SELECT id, escola_id, exercicio, trimestre, portaria_id,
+              DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento,
+              fonte_recurso, valor_custeio, valor_capital, grupo_rateio_uid
+         FROM financeiro_pdaf_despesas
+        WHERE escola_id = ? AND exercicio >= ?
+        ORDER BY exercicio ASC, data_pagamento ASC, id ASC`,
+      [escolaId, anoInicial]
+    ),
+  ]);
+
+  const portariasHistoricas = (portariasRows || []).map((p) => ({
+    ...p,
+    exercicio: Number(p.exercicio),
+    eh_reprogramado: Number(p.eh_reprogramado) === 1,
+    trimestre_entrada: Number(p.trimestre_entrada || 1),
+    credito_custeio: Number(p.credito_custeio || 0),
+    credito_capital: Number(p.credito_capital || 0),
+  }));
+
+  const rendimentosPorAno = {};
+  for (const r of rendRows || []) {
+    const anoR = Number(r.exercicio);
+    const mesNum = Number(r.mes);
+    if (!rendimentosPorAno[anoR]) {
+      rendimentosPorAno[anoR] = {};
+      for (let m = 0; m <= 12; m++) {
+        rendimentosPorAno[anoR][m] = { valor: 0, natureza: "CUSTEIO" };
+      }
+    }
+    if (mesNum >= 0 && mesNum <= 12) {
+      const natRow =
+        String(r.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+          ? "CAPITAL"
+          : "CUSTEIO";
+      if (
+        mesNum === 0 &&
+        (r.valor_custeio !== null || r.valor_capital !== null)
+      ) {
+        const vc = Number(r.valor_custeio || 0);
+        const vk = Number(r.valor_capital || 0);
+        rendimentosPorAno[anoR][0] = {
+          valor: Number((vc + vk).toFixed(2)),
+          custeio: vc,
+          capital: vk,
+          natureza: vk > 0 && vc === 0 ? "CAPITAL" : "CUSTEIO",
+        };
+      } else {
+        rendimentosPorAno[anoR][mesNum] = {
+          valor: Number(r.valor || 0),
+          natureza: natRow,
+        };
+      }
+    }
+  }
+
+  const despesasExistentes = (despesasRows || []).map((d) => ({
+    ...d,
+    exercicio: Number(d.exercicio),
+    trimestre: parseTrimestre(d.trimestre, d.data_pagamento),
+    portaria_id: d.portaria_id ? Number(d.portaria_id) : null,
+    valor_custeio: Number(d.valor_custeio || 0),
+    valor_capital: Number(d.valor_capital || 0),
+  }));
+
+  return simularEValidarSaldosLancamentoPdaf({
+    exercicioLancamento,
+    trimestreLancamento,
+    parcelasValidadas,
+    portariasHistoricas,
+    rendimentosPorAno,
+    despesasExistentes,
+    ignorarDespesaIds,
+  });
+}
+
+async function normalizarEValidarParcelasDespesa(db, escolaId, ano, body) {
+  const parcelasRaw =
+    Array.isArray(body?.rateios) && body.rateios.length > 0
+      ? body.rateios
+      : [
+          {
+            fonte_recurso: body?.fonte_recurso,
+            portaria_id: body?.portaria_id,
+            valor_custeio: body?.valor_custeio,
+            valor_capital: body?.valor_capital,
+          },
+        ];
+
+  const parcelasValidadas = [];
+  for (const parc of parcelasRaw) {
+    let fonte = String(parc?.fonte_recurso || "ORDINARIO").toUpperCase().trim();
+    let portariaId = parc?.portaria_id ? Number(parc.portaria_id) : null;
+    const custCents = toCents(parc?.valor_custeio);
+    const capCents = toCents(parc?.valor_capital);
+
+    if (custCents < 0 || capCents < 0 || custCents + capCents <= 0) {
+      return {
+        erroStatus: 400,
+        erroMessage:
+          "Cada parcela da compra deve ter valor maior que zero em Custeio e/ou Capital.",
+      };
+    }
+
+    if (fonte === "RENDIMENTO") {
+      portariaId = null;
+    } else {
+      if (!portariaId) {
+        return {
+          erroStatus: 400,
+          erroMessage:
+            "Selecione a Portaria específica que custeará esta despesa (ou selecione Rendimentos).",
+        };
+      }
+      const [[portRow]] = await db.query(
+        "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
+        [portariaId, escolaId, ano]
+      );
+      if (!portRow) {
+        return {
+          erroStatus: 404,
+          erroMessage:
+            "Portaria selecionada não pertence a esta escola/exercício.",
+        };
+      }
+      fonte = portRow.tipo;
+    }
+
+    if (!FONTES_VALIDAS.has(fonte)) {
+      return {
+        erroStatus: 400,
+        erroMessage: "Fonte de recurso inválida.",
+      };
+    }
+
+    parcelasValidadas.push({
+      fonte,
+      portariaId,
+      custeio: centsToDecimal(custCents),
+      capital: centsToDecimal(capCents),
+    });
+  }
+
+  return { parcelasValidadas };
+}
+
 // 7) POST /api/financeiro/pdaf/despesas — Registrar Compra Simples ou Rateada (com ou sem Dossiê Anexado)
 router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
   const db = req.db || pool;
@@ -2889,18 +3294,6 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
     });
   }
 
-  // Suporte nativo a Rateio (ex.: OS 90060 paga parte com Portaria A e parte com Portaria B)
-  const parcelasRaw = Array.isArray(body.rateios) && body.rateios.length > 0
-    ? body.rateios
-    : [
-        {
-          fonte_recurso: body.fonte_recurso,
-          portaria_id: body.portaria_id,
-          valor_custeio: body.valor_custeio,
-          valor_capital: body.valor_capital,
-        },
-      ];
-
   try {
     await ensureFinanceiroTables(db);
 
@@ -2912,48 +3305,30 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
       });
     }
 
-    const parcelasValidadas = [];
-    for (const parc of parcelasRaw) {
-      let fonte = String(parc.fonte_recurso || "ORDINARIO").toUpperCase().trim();
-      let portariaId = parc.portaria_id ? Number(parc.portaria_id) : null;
-      const custCents = toCents(parc.valor_custeio);
-      const capCents = toCents(parc.valor_capital);
+    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body);
+    if (normParc.erroStatus) {
+      return res.status(normParc.erroStatus).json({
+        ok: false,
+        message: normParc.erroMessage,
+      });
+    }
+    const { parcelasValidadas } = normParc;
 
-      if (custCents < 0 || capCents < 0 || custCents + capCents <= 0) {
-        return res.status(400).json({
-          ok: false,
-          message: "Cada parcela da compra deve ter valor maior que zero em Custeio e/ou Capital.",
-        });
-      }
-
-      if (fonte === "RENDIMENTO") {
-        portariaId = null;
-      } else {
-        if (!portariaId) {
-          return res.status(400).json({
-            ok: false,
-            message: "Selecione a Portaria específica que custeará esta despesa (ou selecione Rendimentos).",
-          });
-        }
-        const [[portRow]] = await db.query(
-          "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
-          [portariaId, escolaId, ano]
-        );
-        if (!portRow) {
-          return res.status(404).json({ ok: false, message: "Portaria selecionada não pertence a esta escola/exercício." });
-        }
-        fonte = portRow.tipo;
-      }
-
-      if (!FONTES_VALIDAS.has(fonte)) {
-        return res.status(400).json({ ok: false, message: "Fonte de recurso inválida." });
-      }
-
-      parcelasValidadas.push({
-        fonte,
-        portariaId,
-        custeio: centsToDecimal(custCents),
-        capital: centsToDecimal(capCents),
+    // Trava Zero-Trust contra saldo negativo (no trimestre atual e em trimestres/anos seguintes)
+    const validacaoSaldo = await validarSaldosPosLancamentoPdaf({
+      db,
+      escolaId,
+      exercicioLancamento: ano,
+      trimestreLancamento: trimestre,
+      parcelasValidadas,
+      ignorarDespesaIds: [],
+    });
+    if (!validacaoSaldo.ok) {
+      return res.status(422).json({
+        ok: false,
+        code: "SALDO_INSUFICIENTE_FONTE",
+        violacao: validacaoSaldo.violacao,
+        message: validacaoSaldo.violacao.message,
       });
     }
 
@@ -3048,7 +3423,7 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
   }
 });
 
-// 8) PUT /api/financeiro/pdaf/despesas/:id — Editar Despesa (e anexar novos documentos opcionais)
+// 8) PUT /api/financeiro/pdaf/despesas/:id — Editar Despesa (suporta conversão simples <-> rateada + anexos)
 router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
@@ -3062,19 +3437,11 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
   const fornecedorLimpo = String(body.fornecedor || "").trim();
   const descricaoLimpa = String(body.descricao_geral || "").trim();
   const dataIso = normalizarDataIso(body.data_pagamento);
-  const custeioCents = toCents(body.valor_custeio);
-  const capitalCents = toCents(body.valor_capital);
 
   if (!compraLimpa || !fornecedorLimpo || !descricaoLimpa) {
     return res.status(400).json({
       ok: false,
       message: "Preencha os campos obrigatórios: Compra, Fornecedor e Descrição Geral.",
-    });
-  }
-  if (custeioCents < 0 || capitalCents < 0 || custeioCents + capitalCents <= 0) {
-    return res.status(400).json({
-      ok: false,
-      message: "Informe um valor maior que zero em Custeio e/ou Capital.",
     });
   }
 
@@ -3086,6 +3453,17 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     );
     if (!atual) {
       return res.status(404).json({ ok: false, message: "Compra/despesa não encontrada." });
+    }
+
+    let idsAtuaisDoLancamento = [id];
+    if (atual.grupo_rateio_uid) {
+      const [irmasRows] = await db.query(
+        "SELECT id FROM financeiro_pdaf_despesas WHERE escola_id = ? AND grupo_rateio_uid = ? ORDER BY id ASC",
+        [escolaId, atual.grupo_rateio_uid]
+      );
+      if (Array.isArray(irmasRows) && irmasRows.length > 0) {
+        idsAtuaisDoLancamento = irmasRows.map((r) => Number(r.id));
+      }
     }
 
     const ano = parseExercicio(body.exercicio || atual.exercicio);
@@ -3100,23 +3478,31 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       });
     }
 
-    let fonte = String(body.fonte_recurso || "ORDINARIO").toUpperCase().trim();
-    let portariaId = body.portaria_id ? Number(body.portaria_id) : null;
+    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body);
+    if (normParc.erroStatus) {
+      return res.status(normParc.erroStatus).json({
+        ok: false,
+        message: normParc.erroMessage,
+      });
+    }
+    const { parcelasValidadas } = normParc;
 
-    if (fonte === "RENDIMENTO") {
-      portariaId = null;
-    } else {
-      if (!portariaId) {
-        return res.status(400).json({ ok: false, message: "Selecione a Portaria vinculada à despesa." });
-      }
-      const [[portRow]] = await db.query(
-        "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
-        [portariaId, escolaId, ano]
-      );
-      if (!portRow) {
-        return res.status(404).json({ ok: false, message: "Portaria selecionada inválida." });
-      }
-      fonte = portRow.tipo;
+    // Trava Zero-Trust contra saldo negativo recompondo as linhas anteriores deste mesmo lançamento
+    const validacaoSaldo = await validarSaldosPosLancamentoPdaf({
+      db,
+      escolaId,
+      exercicioLancamento: ano,
+      trimestreLancamento: novoTrimestre,
+      parcelasValidadas,
+      ignorarDespesaIds: idsAtuaisDoLancamento,
+    });
+    if (!validacaoSaldo.ok) {
+      return res.status(422).json({
+        ok: false,
+        code: "SALDO_INSUFICIENTE_FONTE",
+        violacao: validacaoSaldo.violacao,
+        message: validacaoSaldo.violacao.message,
+      });
     }
 
     // Trava Zero-Trust contra duplicação em outros lançamentos (ou reanexar mesmo binário nesta compra)
@@ -3142,20 +3528,28 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       });
     }
 
+    const novoGrupoUid =
+      parcelasValidadas.length > 1
+        ? atual.grupo_rateio_uid || crypto.randomUUID()
+        : null;
+    const criadoPor = getUsuarioLabel(req);
+    const primeiraParc = parcelasValidadas[0];
+
     await db.query("START TRANSACTION");
 
+    // 1) Atualiza a linha âncora (`id`) com a 1ª parcela
     await db.query(
       `UPDATE financeiro_pdaf_despesas
           SET exercicio = ?, trimestre = ?, portaria_id = ?,
               compra = ?, data_pagamento = ?, documento_fiscal = ?,
               ordem_servico_orcamentos = ?, fornecedor = ?, cnpj_cpf = ?,
               descricao_geral = ?, fonte_recurso = ?, processo_incorporacao = ?,
-              valor_custeio = ?, valor_capital = ?, observacoes = ?
+              valor_custeio = ?, valor_capital = ?, grupo_rateio_uid = ?, observacoes = ?
         WHERE id = ? AND escola_id = ?`,
       [
         ano,
         novoTrimestre,
-        portariaId,
+        primeiraParc.portariaId,
         compraLimpa,
         dataIso,
         body.documento_fiscal ? String(body.documento_fiscal).trim() : null,
@@ -3163,37 +3557,85 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
         fornecedorLimpo,
         body.cnpj_cpf ? String(body.cnpj_cpf).trim() : null,
         descricaoLimpa,
-        fonte,
+        primeiraParc.fonte,
         body.processo_incorporacao ? String(body.processo_incorporacao).trim() : null,
-        centsToDecimal(custeioCents),
-        centsToDecimal(capitalCents),
+        primeiraParc.custeio,
+        primeiraParc.capital,
+        novoGrupoUid,
         body.observacoes ? String(body.observacoes).trim() : null,
         id,
         escolaId,
       ]
     );
 
-    // Se a despesa mudou de trimestre/exercício, mantém dossiê e eventuais parcelas irmãs sincronizados
+    // 2) Reancora todos os documentos existentes deste lançamento na linha `id` + `novoGrupoUid`
+    const placeholdersAtuais = idsAtuaisDoLancamento.map(() => "?").join(",");
     if (atual.grupo_rateio_uid) {
       await db.query(
-        `UPDATE financeiro_pdaf_despesas
-            SET exercicio = ?, trimestre = ?, data_pagamento = ?
-          WHERE escola_id = ? AND grupo_rateio_uid = ? AND id <> ?`,
-        [ano, novoTrimestre, dataIso, escolaId, atual.grupo_rateio_uid, id]
-      );
-      await db.query(
         `UPDATE financeiro_pdaf_documentos
-            SET exercicio = ?, trimestre = ?
-          WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)`,
-        [ano, novoTrimestre, escolaId, id, atual.grupo_rateio_uid]
+            SET despesa_id = ?, grupo_rateio_uid = ?, exercicio = ?, trimestre = ?
+          WHERE escola_id = ? AND (despesa_id IN (${placeholdersAtuais}) OR grupo_rateio_uid = ?)`,
+        [
+          id,
+          novoGrupoUid,
+          ano,
+          novoTrimestre,
+          escolaId,
+          ...idsAtuaisDoLancamento,
+          atual.grupo_rateio_uid,
+        ]
       );
     } else {
       await db.query(
         `UPDATE financeiro_pdaf_documentos
-            SET exercicio = ?, trimestre = ?
-          WHERE escola_id = ? AND despesa_id = ?`,
-        [ano, novoTrimestre, escolaId, id]
+            SET despesa_id = ?, grupo_rateio_uid = ?, exercicio = ?, trimestre = ?
+          WHERE escola_id = ? AND despesa_id IN (${placeholdersAtuais})`,
+        [id, novoGrupoUid, ano, novoTrimestre, escolaId, ...idsAtuaisDoLancamento]
       );
+    }
+
+    // 3) Remove eventuais parcelas irmãs antigas e insere as novas parcelas adicionais (2..N)
+    const idsIrmasAntigas = idsAtuaisDoLancamento.filter((x) => x !== id);
+    if (idsIrmasAntigas.length > 0) {
+      await db.query(
+        `DELETE FROM financeiro_pdaf_despesas
+          WHERE escola_id = ? AND id IN (${idsIrmasAntigas.map(() => "?").join(",")})`,
+        [escolaId, ...idsIrmasAntigas]
+      );
+    }
+
+    const finalIds = [id];
+    for (let i = 1; i < parcelasValidadas.length; i++) {
+      const p = parcelasValidadas[i];
+      const [ins] = await db.query(
+        `INSERT INTO financeiro_pdaf_despesas (
+           escola_id, exercicio, trimestre, portaria_id, compra, data_pagamento,
+           documento_fiscal, ordem_servico_orcamentos, fornecedor, cnpj_cpf,
+           descricao_geral, fonte_recurso, processo_incorporacao,
+           valor_custeio, valor_capital, grupo_rateio_uid, observacoes, criado_por
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          escolaId,
+          ano,
+          novoTrimestre,
+          p.portariaId,
+          compraLimpa,
+          dataIso,
+          body.documento_fiscal ? String(body.documento_fiscal).trim() : null,
+          body.ordem_servico_orcamentos ? String(body.ordem_servico_orcamentos).trim() : null,
+          fornecedorLimpo,
+          body.cnpj_cpf ? String(body.cnpj_cpf).trim() : null,
+          descricaoLimpa,
+          p.fonte,
+          body.processo_incorporacao ? String(body.processo_incorporacao).trim() : null,
+          p.custeio,
+          p.capital,
+          novoGrupoUid,
+          body.observacoes ? String(body.observacoes).trim() : null,
+          criadoPor,
+        ]
+      );
+      finalIds.push(ins.insertId);
     }
 
     const documentosIds = await salvarArquivosDoRequestNoBanco({
@@ -3205,17 +3647,21 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       exercicio: ano,
       trimestre: novoTrimestre,
       despesaId: id,
-      grupoRateioUid: atual.grupo_rateio_uid || null,
+      grupoRateioUid: novoGrupoUid,
       metadadosExtracaoJson: body.metadados_extracao || null,
-      criadoPor: getUsuarioLabel(req),
+      criadoPor,
     });
 
     await db.query("COMMIT");
 
     return res.json({
       ok: true,
+      ids: finalIds,
       documentos_ids: documentosIds,
-      message: "Compra/despesa atualizada com sucesso.",
+      message:
+        parcelasValidadas.length > 1
+          ? `Compra rateada em ${parcelasValidadas.length} fontes atualizada com sucesso.`
+          : "Compra/despesa atualizada com sucesso.",
     });
   } catch (err) {
     try { await db.query("ROLLBACK"); } catch {}
