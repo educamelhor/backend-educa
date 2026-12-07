@@ -377,22 +377,16 @@ function normalizarDataIso(val, allowNull = false) {
   return allowNull ? null : new Date().toISOString().slice(0, 10);
 }
 
-// Extrai (exercicio, trimestre) estritamente da data de pagamento (YYYY-MM-DD),
-// impedindo erro humano de registrar despesa em trimestre/exercício divergente da data.
-export function extrairCompetenciaEstritaDataPagamento(val) {
+// Valida se uma string representa uma data real existente no calendário (YYYY-MM-DD)
+export function validarDataCalendarioIso(val) {
   const s = String(val || "").trim().slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) {
-    return {
-      ok: false,
-      message: "Informe uma Data de Pagamento válida.",
-    };
-  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
   const [anoStr, mesStr, diaStr] = s.split("-");
   const ano = Number(anoStr);
   const mes = Number(mesStr);
   const dia = Number(diaStr);
   const dtCheck = new Date(Date.UTC(ano, mes - 1, dia));
-  const dataValida =
+  const ok =
     Number.isInteger(ano) &&
     Number.isInteger(mes) &&
     Number.isInteger(dia) &&
@@ -403,27 +397,205 @@ export function extrairCompetenciaEstritaDataPagamento(val) {
     dtCheck.getUTCFullYear() === ano &&
     dtCheck.getUTCMonth() === mes - 1 &&
     dtCheck.getUTCDate() === dia;
+  if (!ok) return null;
+  return {
+    dataIso: s,
+    ano,
+    mes,
+    dia,
+    trimestre: Math.ceil(mes / 3),
+  };
+}
 
-  if (!dataValida) {
+// Extrai (exercicio, trimestre) estritamente da data de pagamento (YYYY-MM-DD),
+// impedindo erro humano de registrar despesa em trimestre/exercício divergente da data.
+export function extrairCompetenciaEstritaDataPagamento(val) {
+  const raw = String(val || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return {
+      ok: false,
+      message: "Informe uma Data de Pagamento válida.",
+    };
+  }
+  const cal = validarDataCalendarioIso(raw);
+  if (!cal) {
     return {
       ok: false,
       message: "A Data de Pagamento informada é inválida no calendário.",
     };
   }
-  if (ano < ANO_MARCO_ZERO_PDAF || ano > 2100) {
+  if (cal.ano < ANO_MARCO_ZERO_PDAF || cal.ano > 2100) {
     return {
       ok: false,
       message: `A Data de Pagamento (${formatarDataCurtaBR(
-        s
+        cal.dataIso
       )}) deve ser a partir de 01/01/${ANO_MARCO_ZERO_PDAF} (Marco Zero do PDAF).`,
     };
   }
   return {
     ok: true,
-    dataIso: s,
-    exercicio: ano,
-    trimestre: Math.ceil(mes / 3),
+    dataIso: cal.dataIso,
+    exercicio: cal.ano,
+    trimestre: cal.trimestre,
   };
+}
+
+// Valida obrigatoriedade e consistência cronológica da Data do Crédito na Conta
+// para TODAS as Portarias (PDAF Ordinário e Emenda Parlamentar; 2024 e 2025+).
+export function validarDataCreditoPortariaPdaf({
+  dataPagamentoCredito,
+  dataPortaria,
+  ehReprogramado = false,
+  exercicio,
+}) {
+  const anoExercicio = parseExercicio(exercicio);
+  const reprog = Boolean(ehReprogramado);
+
+  const calCredito = validarDataCalendarioIso(dataPagamentoCredito);
+  if (!calCredito) {
+    return {
+      ok: false,
+      code: "DATA_CREDITO_OBRIGATORIA",
+      message:
+        "Informe uma Data do Crédito na Conta válida (dia em que o recurso da Portaria/Emenda entrou na conta bancária da escola).",
+    };
+  }
+
+  let dataPortariaIso = null;
+  if (dataPortaria !== null && dataPortaria !== undefined && String(dataPortaria).trim() !== "") {
+    const calPort = validarDataCalendarioIso(dataPortaria);
+    if (!calPort) {
+      return {
+        ok: false,
+        code: "DATA_PORTARIA_INVALIDA",
+        message: "A Data de Publicação da Portaria informada é inválida no calendário.",
+      };
+    }
+    dataPortariaIso = calPort.dataIso;
+  }
+
+  if (reprog) {
+    if (anoExercicio !== ANO_MARCO_ZERO_PDAF) {
+      return {
+        ok: false,
+        code: "REPROGRAMADO_FORA_MARCO_ZERO",
+        message:
+          "O cadastro manual de Saldo Reprogramado de 2024 é exclusivo do Exercício 2025 (1º Trimestre). A partir de 2026 o transporte é automático.",
+      };
+    }
+    if (!dataPortariaIso || dataPortariaIso >= `${ANO_MARCO_ZERO_PDAF}-01-01`) {
+      return {
+        ok: false,
+        code: "DATA_PORTARIA_2024_OBRIGATORIA",
+        message:
+          "Para compor o Saldo Reprogramado de 2024, informe uma Portaria ou Emenda com data de publicação anterior a 01/01/2025.",
+      };
+    }
+    if (calCredito.dataIso >= `${ANO_MARCO_ZERO_PDAF}-01-01`) {
+      return {
+        ok: false,
+        code: "DATA_CREDITO_2024_INVALIDA",
+        message:
+          "Para Portarias/Emendas do Saldo Reprogramado de 2024, a Data do Crédito na Conta deve ser até 31/12/2024 (recurso já disponível em conta na virada para 2025).",
+      };
+    }
+  } else {
+    if (calCredito.dataIso < `${ANO_MARCO_ZERO_PDAF}-01-01`) {
+      return {
+        ok: false,
+        code: "CREDITO_ANTERIOR_MARCO_ZERO",
+        message:
+          "Recursos creditados em conta antes de 01/01/2025 compõem o Saldo Reprogramado de 2024 — registre-os na aba '0. Saldo Reprogramado 2024' (1º Trimestre/2025).",
+      };
+    }
+    if (calCredito.ano !== anoExercicio) {
+      return {
+        ok: false,
+        code: "CREDITO_EXERCICIO_DIVERGENTE",
+        message: `A Data do Crédito na Conta (${formatarDataCurtaBR(
+          calCredito.dataIso
+        )}) pertence ao Exercício ${calCredito.ano}, diferente do Exercício ${anoExercicio} selecionado.`,
+      };
+    }
+  }
+
+  if (dataPortariaIso && calCredito.dataIso < dataPortariaIso) {
+    return {
+      ok: false,
+      code: "CREDITO_ANTERIOR_PORTARIA",
+      message: `A Data do Crédito na Conta (${formatarDataCurtaBR(
+        calCredito.dataIso
+      )}) não pode ser anterior à Data de Publicação da Portaria (${formatarDataCurtaBR(
+        dataPortariaIso
+      )}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    dataCreditoIso: calCredito.dataIso,
+    dataPortariaIso,
+    trimestreEntrada: reprog ? 1 : calCredito.trimestre,
+  };
+}
+
+// Resolve a data efetiva do crédito em conta de uma portaria:
+// 1) data_pagamento_credito confirmada; 2) fallback provisório para legado = data_portaria,
+// somente se plausível (ano <= exercício de origem — descarta datas "hoje" gravadas por engano).
+export function resolverDataCreditoEfetivaPortaria(p) {
+  const cred = validarDataCalendarioIso(p?.data_pagamento_credito);
+  if (cred) return cred.dataIso;
+  const port = validarDataCalendarioIso(p?.data_portaria);
+  if (!port) return null;
+  const anoOrigem = Number(p?.exercicio_origem || p?.exercicio || 0);
+  if (anoOrigem && port.ano > anoOrigem) return null;
+  return port.dataIso;
+}
+
+// Verifica se a despesa ocorre em data igual ou posterior ao crédito efetivo da portaria em conta.
+export function verificarCompatibilidadeCronologicaDespesaPortaria(
+  dataPagamentoIso,
+  portariaRow
+) {
+  const dtDesp = String(dataPagamentoIso || "").trim().slice(0, 10);
+  const dtCreditoEfetiva = String(
+    resolverDataCreditoEfetivaPortaria(portariaRow) || ""
+  )
+    .trim()
+    .slice(0, 10);
+
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(dtDesp) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(dtCreditoEfetiva)
+  ) {
+    return { ok: true, dataCreditoEfetiva: dtCreditoEfetiva || null };
+  }
+
+  if (dtDesp < dtCreditoEfetiva) {
+    const numPort = portariaRow?.numero_portaria || `#${portariaRow?.id || ""}`;
+    return {
+      ok: false,
+      code: "CREDITO_POSTERIOR_A_DESPESA",
+      dataCreditoEfetiva: dtCreditoEfetiva,
+      violacaoCredito: {
+        portaria_id: Number(portariaRow?.id || portariaRow?.portaria_id || 0),
+        tipo: portariaRow?.tipo || "ORDINARIO",
+        numero_portaria: numPort,
+        data_pagamento_despesa: dtDesp,
+        data_credito_portaria: dtCreditoEfetiva,
+        credito_confirmado: Boolean(portariaRow?.data_pagamento_credito),
+      },
+      message: `Bloqueio Contábil: a Portaria ${numPort} teve crédito em conta em ${formatarDataCurtaBR(
+        dtCreditoEfetiva
+      )}, data posterior ao pagamento desta despesa (${formatarDataCurtaBR(
+        dtDesp
+      )}). Selecione uma Portaria já creditada até ${formatarDataCurtaBR(
+        dtDesp
+      )} ou corrija a data de pagamento.`,
+    };
+  }
+
+  return { ok: true, dataCreditoEfetiva: dtCreditoEfetiva };
 }
 
 export function toCents(val) {
@@ -609,7 +781,21 @@ export function calcularExercicioCompletoPdaf({
 
     for (const p of portariasOrd) {
       const pid = Number(p.id);
-      const triEntrada = Number(p.eh_reprogramado) === 1 ? 1 : parseTrimestre(p.trimestre_entrada, p.data_portaria);
+      const dtCredIso = p.data_pagamento_credito
+        ? String(p.data_pagamento_credito).slice(0, 10)
+        : null;
+      const triPorCredito =
+        !p.eh_reprogramado &&
+        !p.eh_transporte_anual &&
+        dtCredIso &&
+        /^\d{4}-\d{2}-\d{2}$/.test(dtCredIso) &&
+        Number(dtCredIso.slice(0, 4)) === Number(exercicio)
+          ? Math.ceil(Number(dtCredIso.slice(5, 7)) / 3)
+          : null;
+      const triEntrada =
+        Number(p.eh_reprogramado) === 1
+          ? 1
+          : triPorCredito || parseTrimestre(p.trimestre_entrada, dtCredIso || p.data_portaria);
 
       // Portarias liberadas em trimestres futuros ainda não compõem o trimestre atual
       if (triEntrada > tri) continue;
@@ -680,6 +866,9 @@ export function calcularExercicioCompletoPdaf({
         numero_portaria: p.numero_portaria,
         titulo_portaria: p.titulo_portaria || montarTituloPadraoPortaria(p.numero_portaria, p.data_portaria),
         data_portaria: p.data_portaria,
+        data_pagamento_credito: p.data_pagamento_credito || null,
+        data_credito_efetiva: resolverDataCreditoEfetivaPortaria(p),
+        credito_confirmado: Boolean(p.data_pagamento_credito),
         eh_reprogramado: Boolean(p.eh_reprogramado),
         trimestre_entrada: triEntrada,
         origem_credito: origemCredito,
@@ -779,6 +968,13 @@ export function calcularExercicioCompletoPdaf({
           mensagem: `A Portaria ${l.numero_portaria} está com saldo de Capital negativo (${l.saldo_capital.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}).`,
         });
       }
+      if (!l.credito_confirmado && !l.eh_transporte_anual) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "PORTARIA_SEM_DATA_CREDITO",
+          mensagem: `Informe a Data do Crédito na Conta da Portaria ${l.numero_portaria} (atualmente usando a data da portaria como referência provisória).`,
+        });
+      }
     }
 
     if (centsToDecimal(saldoRendFinalCents) < -0.005) {
@@ -804,7 +1000,30 @@ export function calcularExercicioCompletoPdaf({
       }
     }
 
+    const mapaCreditoPortarias = new Map(
+      portariasOrd.map((p) => [Number(p.id), p])
+    );
     for (const d of despesasTri) {
+      if (d.portaria_id && d.fonte_recurso !== "RENDIMENTO") {
+        const portRef = mapaCreditoPortarias.get(Number(d.portaria_id));
+        if (portRef) {
+          const chk = verificarCompatibilidadeCronologicaDespesaPortaria(
+            d.data_pagamento,
+            portRef
+          );
+          if (!chk.ok) {
+            pendencias.push({
+              nivel: "ERRO",
+              codigo: "DESPESA_ANTERIOR_CREDITO_PORTARIA",
+              mensagem: `A Compra ${d.compra} (${d.fornecedor}) foi paga em ${formatarDataCurtaBR(
+                d.data_pagamento
+              )}, antes do crédito em conta da Portaria ${portRef.numero_portaria} (${formatarDataCurtaBR(
+                chk.dataCreditoEfetiva
+              )}). Troque a portaria ou corrija a data.`,
+            });
+          }
+        }
+      }
       if (d.fonte_recurso !== "RENDIMENTO" && !d.portaria_id) {
         pendencias.push({
           nivel: "ERRO",
@@ -2109,7 +2328,6 @@ router.post("/pdaf/portarias", async (req, res) => {
   const numeroPortaria = String(body.numero_portaria || "").trim().toUpperCase();
   const dataPortaria = normalizarDataIso(body.data_portaria, true);
   const ehReprogramado = Boolean(body.eh_reprogramado) ? 1 : 0;
-  const trimestreEntrada = ehReprogramado ? 1 : parseTrimestre(body.trimestre_entrada, dataPortaria);
   const custeioCents = toCents(body.credito_custeio);
   const capitalCents = toCents(body.credito_capital);
 
@@ -2122,25 +2340,25 @@ router.post("/pdaf/portarias", async (req, res) => {
   if (custeioCents < 0 || capitalCents < 0 || custeioCents + capitalCents <= 0) {
     return res.status(400).json({ ok: false, message: "Informe um valor maior que zero em Crédito Custeio e/ou Capital." });
   }
-  if (ehReprogramado) {
-    if (exercicio !== ANO_MARCO_ZERO_PDAF) {
-      return res.status(400).json({
-        ok: false,
-        message: "O cadastro manual de Saldo Reprogramado de 2024 é exclusivo do Exercício 2025 (1º Trimestre). A partir de 2026 o transporte é automático.",
-      });
-    }
-    if (!dataPortaria || dataPortaria >= `${ANO_MARCO_ZERO_PDAF}-01-01`) {
-      return res.status(400).json({
-        ok: false,
-        message: "Para compor o Saldo Reprogramado de 2024, informe uma Portaria ou Emenda com data de publicação anterior a 01/01/2025.",
-      });
-    }
-  } else if (dataPortaria && dataPortaria < `${ANO_MARCO_ZERO_PDAF}-01-01` && exercicio === ANO_MARCO_ZERO_PDAF) {
+  if (!ehReprogramado && dataPortaria && dataPortaria < `${ANO_MARCO_ZERO_PDAF}-01-01` && exercicio === ANO_MARCO_ZERO_PDAF) {
     return res.status(400).json({
       ok: false,
       message: "Portarias com data anterior a 2025 identificam o Saldo Reprogramado de 2024 — registre-as na aba '0. Saldo Reprogramado 2024' do 1º Trimestre de 2025.",
     });
   }
+
+  // Data do Crédito na Conta obrigatória (PDAF Ordinário e Emenda) + trimestre derivado automaticamente
+  const valCredito = validarDataCreditoPortariaPdaf({
+    dataPagamentoCredito: body.data_pagamento_credito,
+    dataPortaria,
+    ehReprogramado,
+    exercicio,
+  });
+  if (!valCredito.ok) {
+    return res.status(400).json({ ok: false, code: valCredito.code, message: valCredito.message });
+  }
+  const dataCreditoIso = valCredito.dataCreditoIso;
+  const trimestreEntrada = valCredito.trimestreEntrada;
 
   const tituloPortaria =
     String(body.titulo_portaria || "").trim() ||
@@ -2178,7 +2396,7 @@ router.post("/pdaf/portarias", async (req, res) => {
         centsToDecimal(capitalCents),
         body.deputado ? String(body.deputado).trim() : null,
         body.processo_sei_liberacao ? String(body.processo_sei_liberacao).trim() : null,
-        normalizarDataIso(body.data_pagamento_credito, true),
+        dataCreditoIso,
         body.destinacao_oficio ? String(body.destinacao_oficio).trim() : null,
         body.observacoes ? String(body.observacoes).trim() : null,
         getUsuarioLabel(req),
@@ -2188,7 +2406,7 @@ router.post("/pdaf/portarias", async (req, res) => {
     return res.status(201).json({
       ok: true,
       id: result.insertId,
-      message: `Portaria ${numeroPortaria} registrada com sucesso.`,
+      message: `Portaria ${numeroPortaria} registrada com sucesso (crédito em ${formatarDataCurtaBR(dataCreditoIso)} • liberada no ${trimestreEntrada}º Trimestre).`,
     });
   } catch (err) {
     if (err?.code === "ER_DUP_ENTRY") {
@@ -2216,7 +2434,6 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
   const numeroPortaria = String(body.numero_portaria || "").trim().toUpperCase();
   const dataPortaria = normalizarDataIso(body.data_portaria, true);
   const ehReprogramado = Boolean(body.eh_reprogramado) ? 1 : 0;
-  const trimestreEntrada = ehReprogramado ? 1 : parseTrimestre(body.trimestre_entrada, dataPortaria);
   const custeioCents = toCents(body.credito_custeio);
   const capitalCents = toCents(body.credito_capital);
 
@@ -2257,6 +2474,44 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
       });
     }
 
+    // Data do Crédito na Conta obrigatória + trimestre de entrada derivado automaticamente do crédito
+    const valCredito = validarDataCreditoPortariaPdaf({
+      dataPagamentoCredito: body.data_pagamento_credito,
+      dataPortaria,
+      ehReprogramado,
+      exercicio: atual.exercicio,
+    });
+    if (!valCredito.ok) {
+      return res.status(400).json({ ok: false, code: valCredito.code, message: valCredito.message });
+    }
+    const dataCreditoIso = valCredito.dataCreditoIso;
+    const trimestreEntrada = valCredito.trimestreEntrada;
+
+    // Auditoria retroativa: nenhuma despesa já vinculada pode ter sido paga antes do novo crédito em conta
+    const [[conflitoDesp]] = await db.query(
+      `SELECT id, compra, exercicio, trimestre, fornecedor,
+              DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento
+         FROM financeiro_pdaf_despesas
+        WHERE escola_id = ? AND portaria_id = ? AND data_pagamento < ?
+        ORDER BY data_pagamento ASC, id ASC
+        LIMIT 1`,
+      [escolaId, id, dataCreditoIso]
+    );
+    if (conflitoDesp) {
+      return res.status(422).json({
+        ok: false,
+        code: "CREDITO_POSTERIOR_DESPESA_EXISTENTE",
+        conflito: conflitoDesp,
+        message: `Não é possível definir o crédito em conta em ${formatarDataCurtaBR(
+          dataCreditoIso
+        )}: a Compra ${conflitoDesp.compra} (${conflitoDesp.trimestre}º Tri/${conflitoDesp.exercicio} • ${
+          conflitoDesp.fornecedor || "fornecedor"
+        }) já foi paga com esta portaria em ${formatarDataCurtaBR(
+          conflitoDesp.data_pagamento
+        )}. Revise a data do crédito ou troque a portaria daquela compra.`,
+      });
+    }
+
     const statusBloq = await verificarTrimestreBloqueado(db, escolaId, atual.exercicio, Math.min(atual.trimestre_entrada, trimestreEntrada));
     if (statusBloq) {
       return res.status(409).json({
@@ -2288,7 +2543,7 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
         centsToDecimal(capitalCents),
         body.deputado ? String(body.deputado).trim() : null,
         body.processo_sei_liberacao ? String(body.processo_sei_liberacao).trim() : null,
-        normalizarDataIso(body.data_pagamento_credito, true),
+        dataCreditoIso,
         body.destinacao_oficio ? String(body.destinacao_oficio).trim() : null,
         body.observacoes ? String(body.observacoes).trim() : null,
         id,
@@ -2999,6 +3254,8 @@ router.post(
           tipo: "ORDINARIO",
           saldo_custeio: l.saldo_custeio,
           saldo_capital: l.saldo_capital,
+          data_pagamento_credito: l.data_pagamento_credito || null,
+          data_credito_efetiva: l.data_credito_efetiva || null,
         });
       }
       for (const l of triData?.emendas?.linhas || []) {
@@ -3009,6 +3266,8 @@ router.post(
           tipo: "EMENDA",
           saldo_custeio: l.saldo_custeio,
           saldo_capital: l.saldo_capital,
+          data_pagamento_credito: l.data_pagamento_credito || null,
+          data_credito_efetiva: l.data_credito_efetiva || null,
         });
       }
       // Inclui também portarias de outros trimestres do exercício para caso o comprovante
@@ -3022,6 +3281,8 @@ router.post(
             tipo: p.tipo || "ORDINARIO",
             saldo_custeio: p.credito_custeio,
             saldo_capital: p.credito_capital,
+            data_pagamento_credito: p.data_pagamento_credito || null,
+            data_credito_efetiva: resolverDataCreditoEfetivaPortaria(p),
           });
         }
       }
@@ -3502,7 +3763,7 @@ async function validarSaldosPosLancamentoPdaf({
   });
 }
 
-async function normalizarEValidarParcelasDespesa(db, escolaId, ano, body) {
+async function normalizarEValidarParcelasDespesa(db, escolaId, ano, body, dataIso = null) {
   const parcelasRaw =
     Array.isArray(body?.rateios) && body.rateios.length > 0
       ? body.rateios
@@ -3541,7 +3802,12 @@ async function normalizarEValidarParcelasDespesa(db, escolaId, ano, body) {
         };
       }
       const [[portRow]] = await db.query(
-        "SELECT id, tipo FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? AND exercicio <= ? LIMIT 1",
+        `SELECT id, tipo, numero_portaria, exercicio,
+                DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+                DATE_FORMAT(data_pagamento_credito, '%Y-%m-%d') AS data_pagamento_credito
+           FROM financeiro_pdaf_portarias
+          WHERE id = ? AND escola_id = ? AND exercicio <= ?
+          LIMIT 1`,
         [portariaId, escolaId, ano]
       );
       if (!portRow) {
@@ -3550,6 +3816,21 @@ async function normalizarEValidarParcelasDespesa(db, escolaId, ano, body) {
           erroMessage:
             "Portaria selecionada não pertence a esta escola/exercício.",
         };
+      }
+      // Trava Zero-Trust cronológica: despesa nunca pode anteceder o crédito da portaria em conta
+      if (dataIso) {
+        const chkCrono = verificarCompatibilidadeCronologicaDespesaPortaria(
+          dataIso,
+          portRow
+        );
+        if (!chkCrono.ok) {
+          return {
+            erroStatus: 422,
+            erroCode: chkCrono.code,
+            violacaoCredito: chkCrono.violacaoCredito,
+            erroMessage: chkCrono.message,
+          };
+        }
       }
       fonte = portRow.tipo;
     }
@@ -3613,10 +3894,12 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
       });
     }
 
-    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body);
+    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body, dataIso);
     if (normParc.erroStatus) {
       return res.status(normParc.erroStatus).json({
         ok: false,
+        code: normParc.erroCode || undefined,
+        violacao_credito: normParc.violacaoCredito || undefined,
         message: normParc.erroMessage,
       });
     }
@@ -3806,10 +4089,12 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       });
     }
 
-    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body);
+    const normParc = await normalizarEValidarParcelasDespesa(db, escolaId, ano, body, dataIso);
     if (normParc.erroStatus) {
       return res.status(normParc.erroStatus).json({
         ok: false,
+        code: normParc.erroCode || undefined,
+        violacao_credito: normParc.violacaoCredito || undefined,
         message: normParc.erroMessage,
       });
     }
