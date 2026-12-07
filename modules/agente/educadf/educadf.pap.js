@@ -502,6 +502,47 @@ async function verificarBimestreAtivo(page, bimNumStr) {
   }, bimNumStr).catch(() => ({ bimestreCorretoAtivo: false, outrosBimestres: false, semTabs: false, ativos: [] }));
 }
 
+// ============================================================================
+// HELPER: Aguarda a barra de filtros do calendário (lombada 2026) com tolerância
+// a portal lento. Antes: 12s e, se falhasse, caía no fluxo LEGADO (ng-select) que
+// não existe mais → "Filtro Turma não encontrado ou não selecionado".
+// Agora: 25s → recarrega a página → +25s. Se nada aparecer, lança PORTAL_TIMEOUT
+// (elegível a retry automático) em vez de um falso "turma não encontrada".
+// ============================================================================
+async function aguardarBarraFiltros(page, session, tag = 'educadf') {
+  const SEL_LOMBADA = 'button.dc-lombada-botao';
+  const SEL_LEGADO  = 'ng-select[placeholder="Turma/Agrupamento"], ng-select[placeholder="Turma"]';
+
+  for (let tentativa = 1; tentativa <= 2; tentativa++) {
+    const achou = await Promise.race([
+      page.waitForSelector(SEL_LOMBADA, { timeout: 25000 }).then(() => 'lombada'),
+      page.waitForSelector(SEL_LEGADO,  { timeout: 25000 }).then(() => 'legado'),
+    ]).catch(() => null);
+
+    if (achou === 'lombada') return true;
+    if (achou === 'legado') {
+      console.warn(`[${tag}] Barra de filtros legada (ng-select) detectada.`);
+      return false;
+    }
+
+    if (page.url().includes('/auth')) {
+      throw Object.assign(new Error('Sessão do EDUCADF expirou (redirecionado para login).'), { errorCode: 'PORTAL_TIMEOUT' });
+    }
+
+    if (tentativa === 1) {
+      console.warn(`[${tag}] ⏱️ Barra de filtros não carregou em 25s — recarregando o calendário...`);
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await session.delay(3000);
+      await removerBackdrops(page);
+    }
+  }
+
+  throw Object.assign(
+    new Error('O EDUCADF não carregou a barra de filtros do Diário de Classe (portal lento ou congestionado).'),
+    { errorCode: 'PORTAL_TIMEOUT' }
+  );
+}
+
 async function aguardarSemOverlay(page, descricao = '') {
   const label = descricao ? ` [${descricao}]` : '';
 
@@ -1800,9 +1841,7 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
     console.log(`[educadf.pap] 4/7 Aplicando filtros — Turma: ${plano.turmas} → candidatos=${JSON.stringify(candidatosTurma)} | Componente: ${plano.disciplina} → "${componenteEducaDF}"`);
 
     // ── Detecta qual design de filtro está ativo ────────────────────────
-    const isLombada = await page.waitForSelector('button.dc-lombada-botao', { timeout: 12000 })
-      .then(() => true)
-      .catch(() => false);
+    const isLombada = await aguardarBarraFiltros(page, session, 'educadf.pap');
 
     if (isLombada) {
       // ══════════════════════════════════════════════════════════════════
@@ -2374,8 +2413,9 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
 
     let botaoBimestreClicado = false;
     let bimNumEfetivoPAP = bimNumPAP;
-    for (let tentativa = 1; tentativa <= 3 && !botaoBimestreClicado; tentativa++) {
-      console.log(`[educadf.pap] 10a Tentativa ${tentativa}/3...`);
+    let tabsNuncaApareceram = true;
+    for (let tentativa = 1; tentativa <= 6 && !botaoBimestreClicado; tentativa++) {
+      console.log(`[educadf.pap] 10a Tentativa ${tentativa}/6...`);
 
       const tabInfo = await page.evaluate((num) => {
         const norm = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -2392,26 +2432,47 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
           tabAlvo = tabs.find(el => norm(el.textContent || '').includes(`${numUsado}O BIMESTRE`));
         }
         if (!tabAlvo) return { error: 'não encontrado' };
+        const jaAtivo = tabAlvo.classList.contains('active') || tabAlvo.getAttribute('aria-selected') === 'true';
         tabAlvo.scrollIntoView({ block: 'center' });
         const rect = tabAlvo.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, txt: tabAlvo.textContent?.trim(), numUsado };
-      }, bimNumPAP);
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, txt: tabAlvo.textContent?.trim(), numUsado, jaAtivo };
+      }, bimNumPAP).catch(() => null);
 
-      if (!tabInfo || tabInfo.error) { await session.delay(3000); continue; }
+      if (!tabInfo || tabInfo.error) {
+        // Portal lento: a aba Procedimentos pode não ter renderizado as abas de bimestre — re-clica nela
+        if (tentativa % 2 === 0) {
+          await page.evaluate(() => {
+            const el = [...document.querySelectorAll('a, [role="tab"]')].find(l => {
+              const t = (l.textContent || '').toLowerCase();
+              return t.includes('procedimento') && t.includes('avaliativo');
+            });
+            if (el) el.click();
+          }).catch(() => {});
+        }
+        await session.delay(3000);
+        continue;
+      }
+      tabsNuncaApareceram = false;
       bimNumEfetivoPAP = tabInfo.numUsado || bimNumPAP;
+
+      if (tabInfo.jaAtivo) {
+        botaoBimestreClicado = true;
+        console.log(`[educadf.pap] ⚡ ${bimNumEfetivoPAP}º Bimestre já estava ativo`);
+        break;
+      }
 
       console.log(`[educadf.pap] 10a Tab "${tabInfo.txt}" em (${tabInfo.x.toFixed(0)}, ${tabInfo.y.toFixed(0)})`);
       await page.mouse.click(tabInfo.x, tabInfo.y);
-      await session.delay(1200);
+      await session.delay(1500 + tentativa * 300);
 
       // Verifica se mudou
       const check = await page.evaluate(() => {
         const norm = (s) => String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '')
           .replace(/\u00ba/g, 'o').replace(/\u00b0/g, 'o').toUpperCase();
-        const tabs = [...document.querySelectorAll('.nav-link')]
+        const tabs = [...document.querySelectorAll('.nav-link, [role="tab"]')]
           .filter(el => norm(el.textContent || '').includes('BIMESTRE') && el.textContent.trim().length < 30);
-        return tabs.map(t => ({ txt: t.textContent.trim(), active: t.classList.contains('active') }));
-      });
+        return tabs.map(t => ({ txt: t.textContent.trim(), active: t.classList.contains('active') || t.getAttribute('aria-selected') === 'true' }));
+      }).catch(() => []);
       console.log(`[educadf.pap] 10a PÓS-clique: ${JSON.stringify(check)}`);
 
       const alvoOk = check.find(t => t.txt.includes(`${bimNumEfetivoPAP}º`) && t.active);
@@ -2423,7 +2484,31 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
     }
 
     if (!botaoBimestreClicado) {
-      return { ok: false, message: `Não foi possível selecionar ${bimNumPAP}º Bimestre. Abortando.`, durationMs: Date.now() - startedAt };
+      await session.screenshot('pap_10_bimestre_FALHA').catch(() => {});
+      return {
+        ok: false,
+        message: tabsNuncaApareceram
+          ? `O EDUCADF não carregou as abas de bimestre do Diário (portal lento). Não foi possível selecionar ${bimNumPAP}º Bimestre.`
+          : `Não foi possível selecionar ${bimNumPAP}º Bimestre. Abortando.`,
+        errorCode: 'PORTAL_TIMEOUT',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    // Diário do bimestre fechado no EDUCADF (ex.: planos antigos do 1º/2º Bimestre) → mensagem explícita, sem retry
+    await session.delay(800);
+    const diarioFechado = await page.evaluate(() => {
+      const txt = (document.querySelector('ngb-offcanvas-panel, .offcanvas.show') || document.body).innerText || '';
+      const temCriar = [...document.querySelectorAll('button')].some(b => /criar procedimento/i.test(b.textContent || '') && b.offsetParent !== null);
+      return /di[aá]rio fechado/i.test(txt) && !temCriar;
+    }).catch(() => false);
+    if (diarioFechado) {
+      return {
+        ok: false,
+        message: `DIARIO_FECHADO: O Diário do ${bimNumPAP}º Bimestre desta turma já está fechado no EDUCADF. Peça a reabertura à direção/secretaria no próprio EDUCADF antes de migrar.`,
+        errorCode: 'DIARIO_FECHADO',
+        durationMs: Date.now() - startedAt,
+      };
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -2733,14 +2818,31 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
         await btnSalvar.click({ timeout: 8000, force: true }).catch(() => {});
       }
 
-      // Aguarda modal fechar
+      // Aguarda modal fechar (portal congestionado pode levar >8s para salvar)
       const modalFechou = await page.locator('ngb-modal-window')
-        .waitFor({ state: 'detached', timeout: 8000 })
+        .waitFor({ state: 'detached', timeout: 20000 })
         .then(() => true)
         .catch(() => false);
 
       const modalAindaAberto = !modalFechou && await page.locator('text=Criar Instrumento/Procedimento Avaliativo').isVisible().catch(() => false);
       let itemOk = !modalAindaAberto;
+
+      // Anti falso-negativo: fecha o modal e confere se a coluna apareceu na grade mesmo assim
+      if (!itemOk) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await session.delay(2500);
+        const criadoMesmoAssim = await page.evaluate((alvo) => {
+          const norm = (s) => String(s || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^A-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+          const a = norm(alvo);
+          return [...document.querySelectorAll('th.pa-col-procedimento, th, .ev-topo, .ev-card')]
+            .some(el => norm(el.textContent).startsWith(a) || norm(el.textContent).includes(a));
+        }, nomeAtividade).catch(() => false);
+        if (criadoMesmoAssim) {
+          console.log(`[educadf.pap] ✅ [item ${iIdx+1}] "${nomeAtividade}" confirmado na grade após fechar o modal.`);
+          itemOk = true;
+        }
+      }
 
       if (itemOk) {
         totalCriados++;
@@ -2859,9 +2961,7 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
     console.log(`[educadf.notas] 3/7 Aplicando filtros — Turma: "${plano.turmas}" → candidatos=${JSON.stringify(candidatosTurmaN)} | Componente: ${componenteEducaDF}`);
 
     // ── Detecta qual design de filtro está ativo ────────────────────────
-    const isLombadaN = await page.waitForSelector('button.dc-lombada-botao', { timeout: 12000 })
-      .then(() => true)
-      .catch(() => false);
+    const isLombadaN = await aguardarBarraFiltros(page, session, 'educadf.notas');
 
     if (isLombadaN) {
       // ══════════════════════════════════════════════════════════════════
@@ -3328,6 +3428,7 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       return {
         ok: false,
         message: `Não foi possível selecionar o ${bimNumNotas}º Bimestre no EDUCADF após 3 tentativas. Verifique se a aba de procedimentos está carregada corretamente.`,
+        errorCode: 'PORTAL_TIMEOUT',
         durationMs: 0,
       };
     }

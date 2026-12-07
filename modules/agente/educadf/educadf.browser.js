@@ -298,14 +298,37 @@ export class EducaDFBrowser {
    * @returns {Promise<any>}
    */
   static async withSession(callback, opts = {}) {
+    // Limita Chromiums simultâneos no container: vários professores clicando ao mesmo tempo
+    // (ex.: 3 exportações em 23s) esgotavam CPU/RAM e deixavam o portal "lento" para o robô.
+    await EducaDFBrowser._acquireSlot();
     const session = new EducaDFBrowser(opts);
     try {
       await session.launch();
       return await callback(session);
     } finally {
       await session.close();
+      EducaDFBrowser._releaseSlot();
     }
   }
+
+  static _acquireSlot() {
+    if (EducaDFBrowser._ativos < EducaDFBrowser.MAX_CONCURRENT) {
+      EducaDFBrowser._ativos++;
+      return Promise.resolve();
+    }
+    console.log(`[EducaDFBrowser] Fila: ${EducaDFBrowser._fila.length + 1} sessão(ões) aguardando (máx ${EducaDFBrowser.MAX_CONCURRENT} simultâneas).`);
+    return new Promise(resolve => EducaDFBrowser._fila.push(resolve));
+  }
+
+  static _releaseSlot() {
+    const proximo = EducaDFBrowser._fila.shift();
+    if (proximo) proximo();
+    else EducaDFBrowser._ativos = Math.max(0, EducaDFBrowser._ativos - 1);
+  }
 }
+
+EducaDFBrowser.MAX_CONCURRENT = Math.max(1, Number(process.env.AGENTE_MAX_CONCURRENT || 2));
+EducaDFBrowser._ativos = 0;
+EducaDFBrowser._fila = [];
 
 export default EducaDFBrowser;

@@ -467,8 +467,20 @@ export async function loginEducaDF(session, { login, senha, perfil = 'professor'
       };
     }
 
-    // TIMEOUT — informa URL atual para diagnóstico
+    // TIMEOUT — se mesmo assim a URL já saiu de /auth, o login concluiu (portal só demorou)
     const urlTimeout = page.url().substring(0, 100);
+    if (!page.url().includes('/auth')) {
+      console.log(`[educadf.login] ✅ Login concluído após espera longa (url: ${urlTimeout})`);
+      return {
+        ok: true,
+        message: 'Login realizado com sucesso no EducaDF (portal lento).',
+        screenshotPath: screenshotAfter,
+        durationMs: Date.now() - startedAt,
+        errorCode: null,
+        usedLogin: loginEfetivo,
+        usedCpfFallback: usouCpfFallback,
+      };
+    }
     console.warn(`[educadf.login] ⏱️ Timeout. URL atual: ${urlTimeout}`);
     return {
       ok: false,
@@ -483,12 +495,18 @@ export async function loginEducaDF(session, { login, senha, perfil = 'professor'
     // Tentar tirar screenshot do erro
     const errorScreenshot = await session.screenshot('login_erro').catch(() => null);
 
+    // Falhas de rede/timeout ao abrir o portal = instabilidade do EDUCADF (elegível a retry automático)
+    const msg = String(err.message || '');
+    const isRede = /net::ERR_|Timeout \d+ms exceeded|ECONNRESET|ETIMEDOUT|ENOTFOUND|ERR_CONNECTION/i.test(msg);
+
     return {
       ok: false,
-      message: `Erro durante login: ${err.message}`,
+      message: isRede
+        ? `EDUCADF indisponível ou congestionado ao abrir a tela de login (${msg.split('\n')[0].substring(0, 160)}).`
+        : `Erro durante login: ${msg}`,
       screenshotPath: errorScreenshot,
       durationMs: Date.now() - startedAt,
-      errorCode: 'UNEXPECTED_ERROR',
+      errorCode: isRede ? 'PORTAL_INDISPONIVEL' : 'UNEXPECTED_ERROR',
     };
   }
 }

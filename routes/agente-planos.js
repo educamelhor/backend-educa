@@ -18,7 +18,7 @@ import { exportarPAPEducaDF, exportarNotasEducaDF } from '../modules/agente/educ
 
 const router = express.Router();
 
-const LOCK_TTL_MS = 15 * 60 * 1000; // 15 minutos — lock stale é ignorado
+const LOCK_TTL_MS = 30 * 60 * 1000; // 30 minutos (fila de sessões + retries) — lock stale é ignorado
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 function getUserId(req) {
@@ -94,8 +94,9 @@ function lockAtivo(plano) {
 }
 
 async function setLock(db, planoId) {
+  // Limpa o erro da execução anterior: evita que o front exiba um erro "velho" enquanto a nova roda
   await db.query(
-    'UPDATE planos_avaliacao SET agente_executando_desde = NOW() WHERE id = ?',
+    'UPDATE planos_avaliacao SET agente_executando_desde = NOW(), agente_ultimo_erro = NULL WHERE id = ?',
     [planoId]
   ).catch(err => console.warn('[agente-planos] setLock:', err.message));
 }
@@ -316,11 +317,24 @@ async function lerPeriodosGovernanca(db, escolaId, anoLetivo, bimestreStr) {
 
 const MAX_TENTATIVAS_PORTAL = 3;
 const DELAY_RETRY_PORTAL_MS = [15_000, 30_000, 60_000];
+const CODIGOS_RETRY = ['PORTAL_INDISPONIVEL', 'PORTAL_TIMEOUT', 'TIMEOUT_LOGIN', 'LOGIN_TIMEOUT'];
+const RE_MSG_RETRY = /net::ERR_|ERR_CONNECTION|ECONNRESET|ETIMEDOUT|Timeout \d+ms exceeded|portal pode estar lento|indispon[ií]vel|congestionad/i;
+
+function deveRetentar(resultado) {
+  if (!resultado || resultado.ok) return false;
+  if (resultado.errorCode === 'INVALID_CREDENTIALS') return false;
+  return CODIGOS_RETRY.includes(resultado.errorCode) || RE_MSG_RETRY.test(String(resultado.message || ''));
+}
 
 async function executarComRetry(db, planoId, msgPrefix, fn) {
   for (let tentativa = 1; tentativa <= MAX_TENTATIVAS_PORTAL; tentativa++) {
-    const resultado = await fn();
-    if (resultado.ok || !['PORTAL_INDISPONIVEL', 'PORTAL_TIMEOUT', 'TIMEOUT_LOGIN'].includes(resultado.errorCode)) {
+    let resultado;
+    try {
+      resultado = await fn();
+    } catch (err) {
+      resultado = { ok: false, message: err.message, errorCode: err.errorCode };
+    }
+    if (!deveRetentar(resultado)) {
       return resultado;
     }
     if (tentativa < MAX_TENTATIVAS_PORTAL) {
