@@ -1780,6 +1780,1219 @@ router.get("/ranking", async (req, res) => {
   }
 });
 
+// ══════════════════════════════════════════════════════════════════════════
+// LISTA DE PROFESSORES (Quadro Funcional & Folha de Assinatura Docente)
+// GET /api/listas-impressao/professores
+// Query params:
+//   turno:            todos (default) | Matutino | Vespertino | Noturno | Integral
+//   incluir_integral: 1 (default) | 0 — inclui docentes de 2 turnos que atuam no turno filtrado
+//   vinculo:          todos (default) | efetivo | temporario (ou contrato) | outros
+//   status:           ativos (default) | inativos | todos
+//   abrangencia:      regencia (default) | ampliado (inclui Sala de Recursos/Coordenação Pedagógica)
+//   modelo:           quadro (default) | assinatura
+//   titulo:           Título customizado (opcional)
+//   data:             YYYY-MM-DD (opcional — default: hoje em America/Sao_Paulo)
+// ══════════════════════════════════════════════════════════════════════════
+const MOCK_ADM_STAFF_IDS_PDF = new Set([
+  "adm-terc-1",
+  "adm-terc-2",
+  "adm-terc-3",
+  "adm-serv-4",
+]);
+
+function limparCpfDocentePdf(v) {
+  return String(v || "").replace(/\D/g, "").slice(0, 14);
+}
+
+function mascararCpfLgpdPdf(cpfRaw) {
+  const d = limparCpfDocentePdf(cpfRaw);
+  if (d.length !== 11) return "";
+  return `${d.slice(0, 3)}.***.***-${d.slice(9, 11)}`;
+}
+
+function normalizarNomeChaveDocentePdf(v) {
+  return String(v || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizarTurnoDocentePdf(raw) {
+  const s = String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+  if (!s) return "";
+  if (s.includes("mat") && s.includes("not")) return "Matutino e Noturno";
+  if (s.includes("vesp") && s.includes("not")) return "Vespertino e Noturno";
+  if ((s.includes("mat") && s.includes("vesp")) || s.includes("int") || s.includes("diurno")) {
+    return "Integral";
+  }
+  if (s.includes("mat") || s === "m") return "Matutino";
+  if (s.includes("vesp") || s === "v" || s.includes("tarde")) return "Vespertino";
+  if (s.includes("not") || s === "n" || s.includes("noite")) return "Noturno";
+  return String(raw || "").trim();
+}
+
+function extrairTurnosAtuacaoDocentePdf(turnoLabel, turnosExtras = []) {
+  const set = new Set();
+  const addFromLabel = (lbl) => {
+    const t = normalizarTurnoDocentePdf(lbl);
+    if (!t) return;
+    if (t === "Integral") {
+      set.add("Matutino");
+      set.add("Vespertino");
+    } else if (t === "Matutino e Noturno") {
+      set.add("Matutino");
+      set.add("Noturno");
+    } else if (t === "Vespertino e Noturno") {
+      set.add("Vespertino");
+      set.add("Noturno");
+    } else if (t === "Matutino" || t === "Vespertino" || t === "Noturno") {
+      set.add(t);
+    }
+  };
+  addFromLabel(turnoLabel);
+  for (const ex of turnosExtras) addFromLabel(ex);
+  return set;
+}
+
+function mapFuncaoCategoriaDocentePdf(funcaoNorm) {
+  const f = String(funcaoNorm || "").toLowerCase().trim();
+  if (f === "professor" || f === "docente") return "professor";
+  if (
+    f.includes("diretor") ||
+    f.includes("vice") ||
+    f.includes("supervisor")
+  ) {
+    return "direcao";
+  }
+  if (
+    f.includes("coord") ||
+    f.includes("pedag") ||
+    f.includes("orient") ||
+    f.includes("aee") ||
+    f.includes("recurso") ||
+    f.includes("psicolog")
+  ) {
+    return "pedagogico";
+  }
+  if (f.includes("secret") || f.includes("admin")) return "administrativo";
+  if (f.includes("discip") || f.includes("monitor") || f.includes("comand")) return "disciplinar";
+  if (f.includes("vigil") || f.includes("terc")) return "terceirizado";
+  return "apoio";
+}
+
+function mapFuncaoLabelDocentePdf(funcaoNorm) {
+  const f = String(funcaoNorm || "").toLowerCase().trim();
+  const mapa = {
+    professor: "Professor(a) Regente",
+    coordenador: "Coordenador(a) Pedagógico",
+    coordenacao: "Coordenador(a) Pedagógico",
+    orientador: "Orientador(a) Educacional",
+    sala_recursos: "Professor(a) Sala de Recursos (AEE)",
+    aee: "Professor(a) Sala de Recursos (AEE)",
+    diretor: "Diretor(a)",
+    vice_diretor: "Vice-Diretor(a)",
+    supervisor: "Supervisor(a)",
+    secretaria: "Secretário(a) Escolar",
+  };
+  return mapa[f] || (f ? f.charAt(0).toUpperCase() + f.slice(1) : "Servidor(a)");
+}
+
+function classificarVinculoDocentePdf(vinculoRaw) {
+  const v = String(vinculoRaw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+  if (!v || v === "efetivo" || v === "readaptado") {
+    return {
+      grupo: "efetivo",
+      badge: "EFETIVO",
+      cor: "#166534",
+      bg: "#dcfce7",
+      border: "#86efac",
+    };
+  }
+  if (v.includes("temp") || v.includes("contrat") || v.includes("subst")) {
+    return {
+      grupo: "temporario",
+      badge: "CONTRATO",
+      cor: "#92400e",
+      bg: "#fef3c7",
+      border: "#fcd34d",
+    };
+  }
+  if (v.includes("volunt")) {
+    return {
+      grupo: "outros",
+      badge: "VOLUNT.",
+      cor: "#4338ca",
+      bg: "#e0e7ff",
+      border: "#a5b4fc",
+    };
+  }
+  if (v.includes("comiss")) {
+    return {
+      grupo: "outros",
+      badge: "COMISS.",
+      cor: "#6d28d9",
+      bg: "#ede9fe",
+      border: "#c4b5fd",
+    };
+  }
+  if (v.includes("estag")) {
+    return {
+      grupo: "outros",
+      badge: "ESTÁGIO",
+      cor: "#0f766e",
+      bg: "#ccfbf1",
+      border: "#5eead4",
+    };
+  }
+  return {
+    grupo: "outros",
+    badge: v.slice(0, 9).toUpperCase() || "OUTRO",
+    cor: "#475569",
+    bg: "#f1f5f9",
+    border: "#cbd5e1",
+  };
+}
+
+function formatarMatriculaOuCpfDocentePdf(matriculaRaw, cpfRaw) {
+  const mat = String(matriculaRaw || "").trim();
+  const ehPlaceholderInterno = /^(PROF|CAD|EQ)-\d+$/i.test(mat);
+  if (mat && !ehPlaceholderInterno && mat !== "—") {
+    return mat;
+  }
+  const cpfMasc = mascararCpfLgpdPdf(cpfRaw);
+  return cpfMasc || "—";
+}
+
+function limparDisciplinasAtuacaoDocentePdf({ disciplinas = [], subcargo = "", cargo = "", categoria = "professor" }) {
+  const listaLimpa = [];
+  const seen = new Set();
+  const pushItem = (txt) => {
+    const t = String(txt || "").replace(/\.\.\.+$/, "").trim();
+    if (!t) return;
+    const key = t.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      listaLimpa.push(t);
+    }
+  };
+
+  for (const d of disciplinas) pushItem(d);
+
+  if (listaLimpa.length === 0 && subcargo) {
+    String(subcargo)
+      .split(/[,;/]/)
+      .forEach((p) => pushItem(p));
+  }
+
+  if (listaLimpa.length === 0 && cargo) {
+    const partes = String(cargo).split("—");
+    if (partes.length > 1) {
+      partes
+        .slice(1)
+        .join("—")
+        .split(/[,;]/)
+        .forEach((p) => pushItem(p));
+    } else if (categoria === "pedagogico") {
+      pushItem(cargo);
+    }
+  }
+
+  if (listaLimpa.length === 0) {
+    return categoria === "pedagogico" ? "Coord. / Apoio Pedagógico" : "Regência";
+  }
+  return listaLimpa.join(", ");
+}
+
+async function carregarDocentesUnificadosEscola(escolaId) {
+  const [
+    [profsRows],
+    [vincsRows],
+    [modRows],
+    [cadRows],
+    [admRows],
+    [usrRows],
+  ] = await Promise.all([
+    pool.query(
+      `SELECT p.id, p.cpf, p.nome, p.turno, p.status, p.aulas, d.nome AS disciplina_nome
+         FROM professores p
+         LEFT JOIN disciplinas d ON d.id = p.disciplina_id
+        WHERE p.escola_id = ?
+        ORDER BY p.id ASC`,
+      [escolaId]
+    ),
+    pool
+      .query(
+        `SELECT pv.professor_id, pv.turno, pv.aulas, pv.status, d.nome AS disciplina_nome
+           FROM professor_vinculos pv
+           INNER JOIN professores p ON p.id = pv.professor_id
+           LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
+          WHERE p.escola_id = ? AND (pv.status IS NULL OR pv.status = 'ativo')`,
+        [escolaId]
+      )
+      .catch(() => [[]]),
+    pool
+      .query(
+        `SELECT DISTINCT mo.professor_id, t.turno, d.nome AS disciplina_nome
+           FROM modulacao mo
+           INNER JOIN disciplinas d ON d.id = mo.disciplina_id
+           LEFT JOIN turmas t ON t.id = mo.turma_id
+          WHERE mo.escola_id = ?`,
+        [escolaId]
+      )
+      .catch(() => [[]]),
+    pool
+      .query(
+        `SELECT id, nome, cpf, funcao, ativo
+           FROM cadastro_membros_escola
+          WHERE escola_id = ?`,
+        [escolaId]
+      )
+      .catch(() => [[]]),
+    pool
+      .query(
+        `SELECT servidor_uid, tipo_registro, cpf, nome, matricula, categoria, vinculo, ativo, excluido, dados_json
+           FROM administrativo_servidores
+          WHERE escola_id = ?
+          ORDER BY id ASC`,
+        [escolaId]
+      )
+      .catch(() => [[]]),
+    pool
+      .query(
+        `SELECT cpf, perfil
+           FROM usuarios
+          WHERE escola_id = ? AND (ativo IS NULL OR ativo = 1)`,
+        [escolaId]
+      )
+      .catch(() => [[]]),
+  ]);
+
+  const perfisGestaoPorCpf = new Map();
+  for (const usr of usrRows || []) {
+    const c = limparCpfDocentePdf(usr.cpf);
+    const pf = String(usr.perfil || "").toLowerCase().trim();
+    if (!c || !pf) continue;
+    if (["diretor", "vice_diretor", "secretaria", "administrativo"].includes(pf)) {
+      perfisGestaoPorCpf.set(c, pf);
+    }
+  }
+
+  const vincPorProf = new Map();
+  for (const v of vincsRows || []) {
+    if (!vincPorProf.has(v.professor_id)) vincPorProf.set(v.professor_id, []);
+    vincPorProf.get(v.professor_id).push(v);
+  }
+
+  const modPorProf = new Map();
+  for (const m of modRows || []) {
+    if (!m.professor_id) continue;
+    if (!modPorProf.has(m.professor_id)) modPorProf.set(m.professor_id, []);
+    modPorProf.get(m.professor_id).push(m);
+  }
+
+  const overrides = {};
+  const customStaff = [];
+  const customByCpf = new Map();
+
+  for (const row of admRows || []) {
+    const uid = String(row.servidor_uid || "");
+    if (!uid || MOCK_ADM_STAFF_IDS_PDF.has(uid)) continue;
+    let parsed = {};
+    try {
+      parsed = row.dados_json ? JSON.parse(row.dados_json) : {};
+    } catch {
+      parsed = {};
+    }
+    if (!parsed || typeof parsed !== "object") parsed = {};
+
+    if (row.tipo_registro === "override" || uid.startsWith("sys-") || uid.startsWith("cpf:")) {
+      overrides[uid] = {
+        ...parsed,
+        id: uid,
+        ...(Number(row.excluido) === 1 ? { _deleted: true } : {}),
+      };
+    } else if (Number(row.excluido) !== 1 && !parsed._deleted) {
+      const itemCustom = {
+        ...parsed,
+        id: uid,
+        cpf: limparCpfDocentePdf(parsed.cpf || row.cpf),
+        nome: parsed.nome || row.nome || "Professor(a)",
+        matricula: parsed.matricula || row.matricula || "",
+        categoria: parsed.categoria || row.categoria || "",
+        vinculo: parsed.vinculo || row.vinculo || "efetivo",
+        ativo:
+          parsed.ativo !== undefined
+            ? Boolean(parsed.ativo)
+            : Number(row.ativo) === 1,
+      };
+      customStaff.push(itemCustom);
+      if (itemCustom.cpf) {
+        customByCpf.set(itemCustom.cpf, itemCustom);
+      }
+    }
+  }
+
+  const mapaPorChave = new Map();
+
+  // 1) Professores cadastrados em `professores`
+  for (const p of profsRows || []) {
+    const cpfLimpo = limparCpfDocentePdf(p.cpf);
+    const chave = cpfLimpo ? `cpf:${cpfLimpo}` : `prof:${p.id}`;
+    const pVincs = vincPorProf.get(p.id) || [];
+    const pMods = modPorProf.get(p.id) || [];
+
+    const turnosSet = new Set(
+      pVincs.map((v) => normalizarTurnoDocentePdf(v.turno)).filter(Boolean)
+    );
+    if (turnosSet.size === 0) {
+      pMods.forEach((m) => {
+        const tn = normalizarTurnoDocentePdf(m.turno);
+        if (tn) turnosSet.add(tn);
+      });
+    }
+    if (p.turno) {
+      const tn = normalizarTurnoDocentePdf(p.turno);
+      if (tn) turnosSet.add(tn);
+    }
+    const turnosArr = [...turnosSet];
+
+    const disciplinasSet = new Set(
+      pVincs.map((v) => v.disciplina_nome).filter(Boolean)
+    );
+    if (disciplinasSet.size === 0) {
+      pMods.forEach((m) => {
+        if (m.disciplina_nome) disciplinasSet.add(m.disciplina_nome);
+      });
+    }
+    if (disciplinasSet.size === 0 && p.disciplina_nome) {
+      disciplinasSet.add(p.disciplina_nome);
+    }
+    const disciplinasArr = [...disciplinasSet];
+
+    const totalAulas = pVincs.reduce(
+      (acc, v) => acc + (Number(v.aulas) || 0),
+      Number(p.aulas) || 0
+    );
+    const chInferida = totalAulas > 0 && totalAulas <= 20 ? "20h" : "40h";
+
+    const temMat = turnosArr.some((t) => t.includes("Matutino") || t === "Integral");
+    const temVesp = turnosArr.some((t) => t.includes("Vespertino") || t === "Integral");
+    const temNot = turnosArr.some((t) => t.includes("Noturno"));
+
+    let turnoLabel = "Integral";
+    if (chInferida === "20h") {
+      if (temNot && !temMat && !temVesp) turnoLabel = "Noturno";
+      else if (temVesp && !temMat) turnoLabel = "Vespertino";
+      else turnoLabel = "Matutino";
+    } else {
+      if (temMat && temNot && !temVesp) turnoLabel = "Matutino e Noturno";
+      else if (temVesp && temNot && !temMat) turnoLabel = "Vespertino e Noturno";
+      else if (temNot && !temMat && !temVesp) turnoLabel = "Noturno";
+      else if (temMat && !temVesp && !temNot && turnosArr.length === 1) turnoLabel = "Matutino";
+      else if (temVesp && !temMat && !temNot && turnosArr.length === 1) turnoLabel = "Vespertino";
+      else turnoLabel = "Integral";
+    }
+
+    const pAtivo = p.status
+      ? String(p.status).toLowerCase() !== "inativo"
+      : true;
+
+    if (mapaPorChave.has(chave)) {
+      const prev = mapaPorChave.get(chave);
+      const mergedDiscs = [...new Set([...(prev.disciplinas || []), ...disciplinasArr])];
+      const mergedTurnos = [...new Set([...(prev.turnosOriginais || []), ...turnosArr])];
+      mapaPorChave.set(chave, {
+        ...prev,
+        id: pAtivo ? `sys-prof-${p.id}` : prev.id,
+        altIds: [...(prev.altIds || []), `sys-prof-${p.id}`],
+        ativo: prev.ativo || pAtivo,
+        disciplinas: mergedDiscs,
+        turnosOriginais: mergedTurnos,
+      });
+      continue;
+    }
+
+    mapaPorChave.set(chave, {
+      id: `sys-prof-${p.id}`,
+      altIds: [`sys-prof-${p.id}`],
+      nome: p.nome || "Professor(a)",
+      cpf: cpfLimpo,
+      matricula: `PROF-${p.id}`,
+      cargo:
+        disciplinasArr.length > 0
+          ? `Professor(a) — ${disciplinasArr.join(", ")}`
+          : "Professor(a) Regente",
+      subcargo: "",
+      categoria: "professor",
+      vinculo: "efetivo",
+      carga_horaria: chInferida,
+      turno: turnoLabel,
+      turnosOriginais: turnosArr,
+      disciplinas: disciplinasArr,
+      ativo: pAtivo,
+    });
+  }
+
+  // 2) Membros de `cadastro_membros_escola` (enriquece função ou adiciona docentes/pedagógicos)
+  for (const m of cadRows || []) {
+    const funcaoNorm = String(m.funcao || "").toLowerCase().trim();
+    if (funcaoNorm === "aluno" || funcaoNorm === "responsavel") continue;
+
+    const cpfLimpo = limparCpfDocentePdf(m.cpf);
+    const chave = cpfLimpo ? `cpf:${cpfLimpo}` : `cad:${m.id}`;
+
+    if (mapaPorChave.has(chave)) {
+      const atual = mapaPorChave.get(chave);
+      const cargoExtra = mapFuncaoLabelDocentePdf(funcaoNorm);
+      if (!String(atual.cargo || "").includes(cargoExtra) && funcaoNorm !== "professor") {
+        atual.cargo = `${cargoExtra} / ${atual.cargo}`;
+        atual.categoria = mapFuncaoCategoriaDocentePdf(funcaoNorm);
+      }
+      continue;
+    }
+
+    mapaPorChave.set(chave, {
+      id: `sys-cad-${m.id}`,
+      altIds: [`sys-cad-${m.id}`],
+      nome: m.nome || "Servidor(a)",
+      cpf: cpfLimpo,
+      matricula: `CAD-${m.id}`,
+      cargo: mapFuncaoLabelDocentePdf(funcaoNorm),
+      subcargo: "",
+      categoria: mapFuncaoCategoriaDocentePdf(funcaoNorm),
+      vinculo: "efetivo",
+      carga_horaria: "40h",
+      turno: "Integral",
+      turnosOriginais: ["Integral"],
+      disciplinas: [],
+      ativo: Number(m.ativo ?? 1) === 1,
+    });
+  }
+
+  // 3) Aplica overrides da ficha funcional (`administrativo_servidores`)
+  const listaSistema = [];
+  const cpfsSistema = new Set();
+  const nomesSistema = new Set();
+
+  for (const u of mapaPorChave.values()) {
+    let ov = overrides[u.id] || null;
+    if (!ov && Array.isArray(u.altIds)) {
+      for (const aid of u.altIds) {
+        if (overrides[aid]) {
+          ov = overrides[aid];
+          break;
+        }
+      }
+    }
+    if (!ov && u.cpf && overrides[`cpf:${u.cpf}`]) {
+      ov = overrides[`cpf:${u.cpf}`];
+    }
+    const temOverrideExplicito = Boolean(ov);
+    ov = ov || {};
+    if (ov._deleted) continue;
+
+    const customMatch = !temOverrideExplicito && u.cpf ? customByCpf.get(u.cpf) : null;
+
+    const turnoEfetivo = normalizarTurnoDocentePdf(
+      ov.turno || customMatch?.turno || u.turno || "Integral"
+    );
+    const turnosAtuacao = ov.turno
+      ? extrairTurnosAtuacaoDocentePdf(ov.turno)
+      : extrairTurnosAtuacaoDocentePdf(turnoEfetivo, u.turnosOriginais || []);
+
+    let categoriaInferida = u.categoria || "professor";
+    if (
+      !ov.categoria &&
+      !customMatch?.categoria &&
+      categoriaInferida === "professor" &&
+      (!u.disciplinas || u.disciplinas.length === 0) &&
+      u.cpf &&
+      perfisGestaoPorCpf.has(u.cpf)
+    ) {
+      categoriaInferida = mapFuncaoCategoriaDocentePdf(perfisGestaoPorCpf.get(u.cpf));
+    }
+
+    const itemFinal = {
+      id: u.id,
+      nome: String(ov.nome || customMatch?.nome || u.nome || "Professor(a)").trim(),
+      cpf: limparCpfDocentePdf(ov.cpf || u.cpf),
+      matricula: ov.matricula || customMatch?.matricula || u.matricula || "",
+      categoria: ov.categoria || customMatch?.categoria || categoriaInferida,
+      vinculo: ov.vinculo || customMatch?.vinculo || u.vinculo || "efetivo",
+      carga_horaria: ov.carga_horaria || customMatch?.carga_horaria || u.carga_horaria || "40h",
+      turno: turnoEfetivo || "Integral",
+      turnosAtuacao,
+      cargo: ov.cargo || customMatch?.cargo || u.cargo || "",
+      subcargo: ov.subcargo || customMatch?.subcargo || u.subcargo || "",
+      disciplinas: u.disciplinas || [],
+      ativo:
+        ov.ativo !== undefined
+          ? Boolean(ov.ativo)
+          : u.ativo !== undefined
+          ? Boolean(u.ativo)
+          : true,
+    };
+
+    listaSistema.push(itemFinal);
+    if (itemFinal.cpf) cpfsSistema.add(itemFinal.cpf);
+    nomesSistema.add(normalizarNomeChaveDocentePdf(itemFinal.nome));
+  }
+
+  // 4) Anexa docentes cadastrados diretamente no Módulo Administrativo (`customStaff`) sem duplicar CPF/Nome
+  const listaCustom = [];
+  for (const c of customStaff) {
+    if (c.cpf && cpfsSistema.has(c.cpf)) continue;
+    if (!c.cpf && nomesSistema.has(normalizarNomeChaveDocentePdf(c.nome))) continue;
+
+    const turnoEfetivo = normalizarTurnoDocentePdf(c.turno || "Integral");
+    listaCustom.push({
+      id: c.id,
+      nome: String(c.nome || "Professor(a)").trim(),
+      cpf: c.cpf,
+      matricula: c.matricula || "",
+      categoria: c.categoria || "professor",
+      vinculo: c.vinculo || "efetivo",
+      carga_horaria: c.carga_horaria || "40h",
+      turno: turnoEfetivo || "Integral",
+      turnosAtuacao: extrairTurnosAtuacaoDocentePdf(turnoEfetivo),
+      cargo: c.cargo || "",
+      subcargo: c.subcargo || "",
+      disciplinas: [],
+      ativo: Boolean(c.ativo),
+    });
+  }
+
+  return [...listaSistema, ...listaCustom].sort((a, b) =>
+    String(a.nome || "").localeCompare(String(b.nome || ""), "pt-BR", {
+      sensitivity: "base",
+    })
+  );
+}
+
+router.get("/professores", async (req, res) => {
+  try {
+    const { escola_id } = req.user;
+    const {
+      turno: turnoQuery = "todos",
+      incluir_integral: incluirIntegralQuery = "1",
+      vinculo: vinculoQuery = "todos",
+      status: statusQuery = "ativos",
+      abrangencia: abrangenciaQuery = "regencia",
+      modelo: modeloQuery = "quadro",
+      titulo: tituloParam,
+      data: dataParam,
+    } = req.query;
+
+    const anoLetivo = anoLetivoPadrao();
+    const turnoNorm =
+      String(turnoQuery || "todos").toLowerCase() === "todos"
+        ? "todos"
+        : normalizarTurnoDocentePdf(turnoQuery);
+    const incluirIntegral = String(incluirIntegralQuery) !== "0";
+    const vinculoFiltro = String(vinculoQuery || "todos")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
+    const statusFiltro = String(statusQuery || "ativos").toLowerCase().trim();
+    const abrangencia = String(abrangenciaQuery || "regencia").toLowerCase().trim();
+    const isAssinatura = String(modeloQuery || "quadro").toLowerCase().trim() === "assinatura";
+
+    // 1) Dados da escola, logos e quadro unificado de servidores em paralelo
+    const [[[escola]], logosObj, todosServidores] = await Promise.all([
+      pool.query(
+        "SELECT id, nome, apelido, endereco, cidade, estado FROM escolas WHERE id = ?",
+        [escola_id]
+      ),
+      getEscolaLogos(escola_id),
+      carregarDocentesUnificadosEscola(escola_id),
+    ]);
+
+    const { logoLeft, logoRight, hasLogoLeft, hasLogoRight } = logosObj;
+
+    // 2) Filtrar por Abrangência (Regência vs Regência + Pedagógico/Sala de Recursos)
+    const categoriasAceitas =
+      abrangencia === "ampliado"
+        ? new Set(["professor", "pedagogico"])
+        : new Set(["professor"]);
+
+    const filtrados = todosServidores
+      .filter((s) => {
+        if (!categoriasAceitas.has(String(s.categoria || "professor").toLowerCase())) {
+          return false;
+        }
+        if (statusFiltro === "ativos" && !s.ativo) return false;
+        if (statusFiltro === "inativos" && s.ativo) return false;
+
+        const vincInfo = classificarVinculoDocentePdf(s.vinculo);
+        if (vinculoFiltro === "efetivo" && vincInfo.grupo !== "efetivo") return false;
+        if (
+          (vinculoFiltro === "temporario" || vinculoFiltro === "contrato") &&
+          vincInfo.grupo !== "temporario"
+        ) {
+          return false;
+        }
+        if (vinculoFiltro === "outros" && vincInfo.grupo !== "outros") return false;
+
+        if (turnoNorm !== "todos") {
+          const isMultiTurno =
+            s.turno === "Integral" ||
+            String(s.turno || "").includes(" e ") ||
+            (s.turnosAtuacao && s.turnosAtuacao.size >= 2);
+
+          if (turnoNorm === "Integral") {
+            if (!isMultiTurno) return false;
+          } else if (incluirIntegral) {
+            if (!s.turnosAtuacao || !s.turnosAtuacao.has(turnoNorm)) return false;
+          } else {
+            if (s.turno !== turnoNorm) return false;
+          }
+        }
+
+        return true;
+      })
+      .map((s) => ({
+        ...s,
+        vincInfo: classificarVinculoDocentePdf(s.vinculo),
+        matriculaExibicao: formatarMatriculaOuCpfDocentePdf(s.matricula, s.cpf),
+        atuacaoExibicao: limparDisciplinasAtuacaoDocentePdf(s),
+      }));
+
+    if (filtrados.length === 0) {
+      return res.status(404).json({
+        error: "Nenhum professor encontrado para os filtros selecionados.",
+      });
+    }
+
+    // 3) Metadados e Rótulos do Cabeçalho
+    const tituloPadrao = isAssinatura
+      ? "LISTA DE ASSINATURA — PROFESSORES"
+      : "LISTA DE PROFESSORES";
+    const titulo = tituloParam ? String(tituloParam).trim().toUpperCase() : tituloPadrao;
+
+    const dataAplicacao =
+      dataParam ||
+      new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(new Date());
+    const dataFormatada = fmtDataBr(dataAplicacao);
+
+    const turnoDisplay =
+      turnoNorm === "todos"
+        ? "Todos os Turnos"
+        : turnoNorm === "Integral"
+        ? "Integral (2 Turnos)"
+        : incluirIntegral
+        ? `${turnoNorm} (+ Integral)`
+        : `Só ${turnoNorm}`;
+
+    const vinculoDisplay =
+      vinculoFiltro === "efetivo"
+        ? "Efetivos"
+        : vinculoFiltro === "temporario" || vinculoFiltro === "contrato"
+        ? "Contrato Temporário"
+        : vinculoFiltro === "outros"
+        ? "Outros Vínculos"
+        : "Todos os Vínculos";
+
+    const statusDisplay =
+      statusFiltro === "inativos"
+        ? "Inativos"
+        : statusFiltro === "todos"
+        ? "Ativos e Inativos"
+        : "Ativos";
+
+    // 4) Estatísticas do grupo listado
+    const totalDocentes = filtrados.length;
+    const qtdEfetivos = filtrados.filter((d) => d.vincInfo.grupo === "efetivo").length;
+    const qtdTemporarios = filtrados.filter((d) => d.vincInfo.grupo === "temporario").length;
+    const qtd40h = filtrados.filter((d) => String(d.carga_horaria || "").includes("40")).length;
+    const qtd20h = filtrados.filter((d) => String(d.carga_horaria || "").includes("20")).length;
+    const qtdOutrosCh = Math.max(0, totalDocentes - qtd40h - qtd20h);
+    const pctEfetivos = Math.round((qtdEfetivos / totalDocentes) * 100);
+    const pctTemporarios = Math.round((qtdTemporarios / totalDocentes) * 100);
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 5) GERAÇÃO DO PDF PREMIUM A4 RETRATO
+    // ══════════════════════════════════════════════════════════════════════
+    const L = 36;
+    const R = 36;
+    const PAGE_W = 595.28;
+    const PAGE_H = 841.89;
+    const PW = PAGE_W - L - R; // 523.28 pt
+    const FOOTER_Y = PAGE_H - 24;
+    const MAX_Y = FOOTER_Y - 12;
+
+    const COR_AZUL = "#1e3a5f";
+    const COR_DOURADO = "#b8860b";
+    const COR_CINZA = "#555555";
+    const COR_VERDE = "#166534";
+    const COR_VERDE_BG = "#dcfce7";
+
+    const doc = new PDFDocument({
+      size: "A4",
+      margins: { top: 28, bottom: 0, left: L, right: R },
+      bufferPages: true,
+      info: {
+        Title: `${titulo} (${anoLetivo})`,
+        Author: "EDUCA.MELHOR — Sistema Educacional",
+        Subject: "Relação Oficial do Corpo Docente",
+      },
+    });
+
+    const pdfChunks = [];
+    const passThrough = new PassThrough();
+    passThrough.on("data", (c) => pdfChunks.push(c));
+    doc.pipe(passThrough);
+
+    const drawHeaderDocentes = () => {
+      const headerTop = 28;
+      const logoSize = 54;
+
+      if (hasLogoLeft && logoLeft) {
+        doc.image(logoLeft, L, headerTop, { width: logoSize, height: logoSize });
+      }
+      if (hasLogoRight && logoRight) {
+        doc.image(logoRight, L + PW - logoSize, headerTop, { width: logoSize, height: logoSize });
+      }
+
+      const hx = L + logoSize + 8;
+      const hw = PW - (logoSize + 8) * 2;
+
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(9)
+        .fillColor(COR_AZUL)
+        .text("SECRETARIA DE ESTADO DE EDUCAÇÃO DO DISTRITO FEDERAL", hx, headerTop + 3, {
+          width: hw,
+          align: "center",
+        });
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(8.5)
+        .fillColor(COR_AZUL)
+        .text(
+          `COORDENAÇÃO REGIONAL DE ENSINO DE ${(escola?.cidade || "PLANALTINA").toUpperCase()}`,
+          hx,
+          doc.y + 1,
+          { width: hw, align: "center" }
+        );
+      const nomeCompleto = escola?.apelido
+        ? `${escola.nome} — ${escola.apelido}`
+        : escola?.nome || "";
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(9)
+        .fillColor(COR_AZUL)
+        .text(nomeCompleto.toUpperCase(), hx, doc.y + 1, { width: hw, align: "center" });
+      doc
+        .font("Helvetica")
+        .fontSize(7.5)
+        .fillColor(COR_CINZA)
+        .text(escola?.endereco || "", hx, doc.y + 1, { width: hw, align: "center" });
+
+      doc.y = Math.max(doc.y + 5, headerTop + logoSize + 4);
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_DOURADO).lineWidth(2).stroke();
+      doc.y += 3;
+      doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_AZUL).lineWidth(0.8).stroke();
+      doc.y += 8;
+    };
+
+    drawHeaderDocentes();
+
+    // Título principal
+    doc
+      .font("Helvetica-Bold")
+      .fontSize(13)
+      .fillColor(COR_AZUL)
+      .text(titulo, L, doc.y, { width: PW, align: "center" });
+    doc.y += 4;
+    doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor("#cccccc").lineWidth(0.5).stroke();
+    doc.y += 6;
+
+    // Faixa de identificação institucional (#f0f4ff)
+    const infoY = doc.y;
+    const infoH = 20;
+    doc.roundedRect(L, infoY, PW, infoH, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+
+    const infoCols = [
+      { label: "Turno:", value: turnoDisplay },
+      { label: "Vínculo:", value: vinculoDisplay },
+      { label: "Situação:", value: statusDisplay },
+      { label: "Data:", value: dataFormatada },
+      { label: "Total:", value: `${totalDocentes} docente(s)` },
+    ];
+    const infoColW = PW / infoCols.length;
+    infoCols.forEach((col, i) => {
+      const cx = L + infoColW * i + 5;
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(6.7)
+        .fillColor(COR_AZUL)
+        .text(col.label, cx, infoY + 6.2, {
+          width: infoColW - 8,
+          lineBreak: false,
+          continued: true,
+        });
+      doc
+        .font("Helvetica")
+        .fontSize(6.7)
+        .fillColor("#334155")
+        .text(` ${col.value}`, { lineBreak: false });
+    });
+    doc.y = infoY + infoH + 7;
+
+    // Cards de estatísticas resumo
+    const statY = doc.y;
+    const statH = 23;
+    const statW = PW / 5;
+    const statsCards = [
+      {
+        label: "Docentes Listados",
+        value: String(totalDocentes),
+        cor: COR_AZUL,
+        bg: "#f0f4ff",
+        border: "#c7d2fe",
+      },
+      {
+        label: "Efetivos (SEEDF)",
+        value: `${qtdEfetivos} (${pctEfetivos}%)`,
+        cor: COR_VERDE,
+        bg: COR_VERDE_BG,
+        border: "#86efac",
+      },
+      {
+        label: "Contrato Temp.",
+        value: `${qtdTemporarios} (${pctTemporarios}%)`,
+        cor: "#92400e",
+        bg: "#fef3c7",
+        border: "#fcd34d",
+      },
+      {
+        label: "Regime 40h",
+        value: String(qtd40h),
+        cor: "#1d4ed8",
+        bg: "#eff6ff",
+        border: "#bfdbfe",
+      },
+      {
+        label: qtdOutrosCh > 0 ? "Regime 20h / 30h" : "Regime 20h",
+        value: String(qtd20h + qtdOutrosCh),
+        cor: "#334155",
+        bg: "#f8fafc",
+        border: "#cbd5e1",
+      },
+    ];
+    statsCards.forEach((s, i) => {
+      const sx = L + statW * i + (i > 0 ? 3 : 0);
+      const sw = statW - (i > 0 ? 3 : 0);
+      doc.roundedRect(sx, statY, sw, statH, 3).fillAndStroke(s.bg, s.border);
+      doc
+        .font("Helvetica")
+        .fontSize(6)
+        .fillColor(s.cor)
+        .text(s.label, sx + 2, statY + 3, { width: sw - 4, align: "center", lineBreak: false });
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(8.8)
+        .fillColor(s.cor)
+        .text(s.value, sx + 2, statY + 10.5, { width: sw - 4, align: "center", lineBreak: false });
+    });
+    doc.y = statY + statH + 9;
+
+    // ── Configuração das colunas da Tabela (Modo Quadro Docente vs Modo Assinatura) ──
+    const COL_N_W = 24;
+    const COL_MAT_W = isAssinatura ? 64 : 66;
+    const COL_VINC_W = isAssinatura ? 54 : 58;
+    const COL_TURNO_W = isAssinatura ? 62 : 76;
+    const COL_EXTRA_W = isAssinatura ? 155 : 124; // Assinatura vs Componente(s)/Atuação
+    const COL_NOME_W = PW - COL_N_W - COL_MAT_W - COL_VINC_W - COL_TURNO_W - COL_EXTRA_W;
+    const TH = 17;
+    const TR = isAssinatura ? 22 : 18.5;
+
+    const drawDocentesTableHeader = (y) => {
+      doc.rect(L, y, PW, TH).fill(COR_AZUL);
+      let tx = L;
+      const cols = [
+        { text: "Nº", w: COL_N_W, align: "center" },
+        { text: "MATRÍC. / CPF", w: COL_MAT_W, align: "center" },
+        { text: "PROFESSOR(A)", w: COL_NOME_W, align: "left" },
+        { text: "VÍNCULO", w: COL_VINC_W, align: "center" },
+        { text: isAssinatura ? "TURNO" : "TURNO / CH", w: COL_TURNO_W, align: "center" },
+        { text: isAssinatura ? "ASSINATURA" : "COMPONENTE(S) / ATUAÇÃO", w: COL_EXTRA_W, align: isAssinatura ? "center" : "left" },
+      ];
+      cols.forEach((col) => {
+        doc
+          .font("Helvetica-Bold")
+          .fontSize(7)
+          .fillColor("#ffffff")
+          .text(col.text, tx + 3, y + 5, { width: col.w - 6, align: col.align, lineBreak: false });
+        tx += col.w;
+      });
+      doc.y = y + TH;
+    };
+
+    const abrirNovaPaginaDocentes = () => {
+      doc.addPage();
+      drawHeaderDocentes();
+      const cY = doc.y;
+      doc.roundedRect(L, cY, PW, 16, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(7.2)
+        .fillColor(COR_AZUL)
+        .text(`${titulo} (Continuação)`, L + 8, cY + 4.2, { lineBreak: false });
+      doc
+        .font("Helvetica")
+        .fontSize(6.8)
+        .fillColor("#475569")
+        .text(`${turnoDisplay}  •  ${vinculoDisplay}  •  Ano Letivo ${anoLetivo}`, L, cY + 4.5, {
+          width: PW - 8,
+          align: "right",
+          lineBreak: false,
+        });
+      doc.y = cY + 20;
+      drawDocentesTableHeader(doc.y);
+    };
+
+    drawDocentesTableHeader(doc.y);
+
+    filtrados.forEach((d, i) => {
+      const sufixoInativo = statusFiltro === "todos" && !d.ativo ? " (INATIVO)" : "";
+      const textoNome = `${String(d.nome || "—").toUpperCase()}${sufixoInativo}`;
+
+      doc.font("Helvetica").fontSize(7.6);
+      const hNomeRaw = doc.heightOfString(textoNome, { width: COL_NOME_W - 10 });
+      const hNome = Math.min(18.5, Math.max(9, hNomeRaw));
+
+      let hExtra = 9;
+      if (!isAssinatura) {
+        doc.font("Helvetica").fontSize(6.9);
+        const hExtraRaw = doc.heightOfString(d.atuacaoExibicao, { width: COL_EXTRA_W - 8 });
+        hExtra = Math.min(18.5, Math.max(8.5, hExtraRaw));
+      }
+
+      const maxContentH = Math.max(hNome, hExtra);
+      const rowH = isAssinatura
+        ? Math.max(22, maxContentH + 7.5)
+        : Math.max(18, maxContentH + 6.5);
+
+      if (doc.y + rowH > MAX_Y) {
+        abrirNovaPaginaDocentes();
+      }
+
+      const rowY = doc.y;
+      if (i % 2 === 0) {
+        doc.rect(L, rowY, PW, rowH).fill("#f8fafc");
+      }
+
+      doc
+        .moveTo(L, rowY + rowH)
+        .lineTo(L + PW, rowY + rowH)
+        .strokeColor("#cbd5e1")
+        .lineWidth(0.35)
+        .stroke();
+
+      // Divisórias verticais
+      let bx = L;
+      [COL_N_W, COL_MAT_W, COL_NOME_W, COL_VINC_W, COL_TURNO_W].forEach((w) => {
+        bx += w;
+        doc
+          .moveTo(bx, rowY)
+          .lineTo(bx, rowY + rowH)
+          .strokeColor("#cbd5e1")
+          .lineWidth(0.3)
+          .stroke();
+      });
+
+      const cySingle = rowY + (rowH - 8) / 2 + 0.5;
+
+      // 1) Nº
+      doc
+        .font("Helvetica")
+        .fontSize(7.2)
+        .fillColor("#64748b")
+        .text(String(i + 1), L + 1, cySingle, {
+          width: COL_N_W - 2,
+          align: "center",
+          lineBreak: false,
+        });
+
+      // 2) Matrícula / CPF mascarado
+      const xMat = L + COL_N_W;
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(7)
+        .fillColor(COR_AZUL)
+        .text(d.matriculaExibicao, xMat + 2, cySingle, {
+          width: COL_MAT_W - 4,
+          height: 9,
+          align: "center",
+          lineBreak: false,
+          ellipsis: true,
+        });
+
+      // 3) Nome do Professor(a) (1 ou 2 linhas centralizadas verticalmente, sem corte)
+      const xNome = xMat + COL_MAT_W;
+      const yNome = rowY + (rowH - hNome) / 2 + 0.3;
+      doc
+        .font("Helvetica")
+        .fontSize(7.6)
+        .fillColor(d.ativo ? "#1e293b" : "#94a3b8")
+        .text(textoNome, xNome + 5, yNome, {
+          width: COL_NOME_W - 10,
+          height: hNome + 1.5,
+          ellipsis: true,
+        });
+
+      // 4) Vínculo (Badge colorido Efetivo vs Contrato)
+      const xVinc = xNome + COL_NOME_W;
+      const badgeH = 12.5;
+      const badgeY = rowY + (rowH - badgeH) / 2;
+      const badgeX = xVinc + 4;
+      const badgeW = COL_VINC_W - 8;
+      doc
+        .roundedRect(badgeX, badgeY, badgeW, badgeH, 3)
+        .fillAndStroke(d.vincInfo.bg, d.vincInfo.border);
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(6.3)
+        .fillColor(d.vincInfo.cor)
+        .text(d.vincInfo.badge, badgeX, badgeY + 3.2, {
+          width: badgeW,
+          align: "center",
+          lineBreak: false,
+        });
+
+      // 5) Turno / CH
+      const xTurno = xVinc + COL_VINC_W;
+      const turnoCurto =
+        d.turno === "Matutino e Noturno"
+          ? "Mat./Not."
+          : d.turno === "Vespertino e Noturno"
+          ? "Vesp./Not."
+          : d.turno || "—";
+      const textoTurnoCol = isAssinatura
+        ? turnoCurto
+        : `${turnoCurto}${d.carga_horaria ? ` • ${d.carga_horaria}` : ""}`;
+      doc
+        .font("Helvetica")
+        .fontSize(7)
+        .fillColor("#334155")
+        .text(textoTurnoCol, xTurno + 2, cySingle, {
+          width: COL_TURNO_W - 4,
+          height: 9,
+          align: "center",
+          lineBreak: false,
+          ellipsis: true,
+        });
+
+      // 6) Componente(s) / Atuação OU Campo em branco p/ Assinatura
+      const xExtra = xTurno + COL_TURNO_W;
+      if (!isAssinatura) {
+        const yExtra = rowY + (rowH - hExtra) / 2 + 0.3;
+        doc
+          .font("Helvetica")
+          .fontSize(6.9)
+          .fillColor("#475569")
+          .text(d.atuacaoExibicao, xExtra + 4, yExtra, {
+            width: COL_EXTRA_W - 8,
+            height: hExtra + 1.5,
+            ellipsis: true,
+          });
+      }
+
+      doc.y = rowY + rowH;
+    });
+
+    // Borda inferior da tabela
+    doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(COR_AZUL).lineWidth(1).stroke();
+    doc.y += 10;
+
+    // Assinaturas institucionais no rodapé final
+    if (doc.y + 44 > MAX_Y) {
+      doc.addPage();
+      drawHeaderDocentes();
+      const cY = doc.y;
+      doc.roundedRect(L, cY, PW, 16, 3).fillAndStroke("#f0f4ff", "#c7d2fe");
+      doc
+        .font("Helvetica-Bold")
+        .fontSize(7.2)
+        .fillColor(COR_AZUL)
+        .text(`${titulo} — Encerramento (${totalDocentes} docentes listados)`, L + 8, cY + 4.2, {
+          lineBreak: false,
+        });
+      doc.y = cY + 26;
+    }
+    const sigW = 185;
+    const sigLineY = doc.y + 24;
+    const sigNames = ["Direção / Vice-Direção", "Coordenação Pedagógica / Secretaria"];
+    [L + 20, L + PW - sigW - 20].forEach((sx, idx) => {
+      doc.moveTo(sx, sigLineY).lineTo(sx + sigW, sigLineY).strokeColor("#334155").lineWidth(0.5).stroke();
+      doc
+        .font("Helvetica")
+        .fontSize(8)
+        .fillColor("#475569")
+        .text(sigNames[idx], sx, sigLineY + 3, { width: sigW, align: "center", lineBreak: false });
+    });
+
+    // Rodapés numerados "Página X de Y"
+    const range = doc.bufferedPageRange();
+    for (let i = range.start; i < range.start + range.count; i++) {
+      doc.switchToPage(i);
+      doc
+        .moveTo(L, FOOTER_Y - 3)
+        .lineTo(L + PW, FOOTER_Y - 3)
+        .strokeColor("#cbd5e1")
+        .lineWidth(0.4)
+        .stroke();
+      doc
+        .font("Helvetica")
+        .fontSize(6.5)
+        .fillColor("#64748b")
+        .text(
+          `${titulo} • ${turnoDisplay} • ${vinculoDisplay} (${anoLetivo}) • Documento gerado pelo EDUCA.MELHOR • Página ${i + 1} de ${range.count}`,
+          L,
+          FOOTER_Y,
+          { width: PW, align: "center", lineBreak: false }
+        );
+    }
+
+    const ended = new Promise((resolve) => passThrough.on("end", resolve));
+    doc.end();
+    await ended;
+
+    const pdfBuffer = Buffer.concat(pdfChunks);
+    const slugTurno = String(turnoNorm || "todos")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/\s+/g, "_");
+    const slugVinc = String(vinculoFiltro || "todos").replace(/[^a-z0-9_-]/g, "");
+
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Disposition",
+      `inline; filename="lista_professores_${slugTurno}_${slugVinc}_${anoLetivo}.pdf"`
+    );
+    res.setHeader("Content-Length", pdfBuffer.length);
+    return res.end(pdfBuffer);
+  } catch (err) {
+    console.error("[LISTA-PROFESSORES] Erro ao gerar PDF:", err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: "Erro ao gerar Lista de Professores." });
+    }
+  }
+});
+
 // ── Rota principal: GET /api/listas-impressao/:turmaId ──────────────────
 // Query params:
 //   tipo:   assinatura_prova | chamada | assinatura_geral | branco
