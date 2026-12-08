@@ -411,8 +411,8 @@ router.post("/", async (req, res) => {
     const expiraEm = nowPlusHours(72);
 
     await conn.query(
-      `INSERT INTO usuarios_convites (usuario_id, escola_id, perfil, token_hash, expira_em)
-       VALUES (?, 0, 'contador', ?, ?)`,
+      `INSERT INTO usuarios_convites (usuario_id, token_hash, expira_em)
+       VALUES (?, ?, ?)`,
       [usuarioId, tokenHash, expiraEm]
     );
 
@@ -506,9 +506,18 @@ router.post("/", async (req, res) => {
       if (conn) await conn.query("ROLLBACK");
     } catch {}
     console.error("[PLATAFORMA_CONTADORES][POST] Erro:", err);
+    if (err?.code === "ER_DUP_ENTRY") {
+      const m = String(err.message || "").toLowerCase();
+      return res.status(409).json({
+        ok: false,
+        message: m.includes("cpf")
+          ? "Este CPF já possui vínculo global cadastrado. Utilize outro CPF para o contador de teste."
+          : "Este documento ou e-mail já está cadastrado em outro escritório.",
+      });
+    }
     return res.status(500).json({
       ok: false,
-      message: err?.message || "Erro ao cadastrar escritório contábil.",
+      message: "Erro interno ao pré-cadastrar escritório contábil.",
     });
   } finally {
     if (conn && conn !== db && typeof conn.release === "function") conn.release();
@@ -683,14 +692,22 @@ router.post("/:id/regenerar-convite", async (req, res) => {
     const expiraEm = nowPlusHours(72);
 
     await db.query(
-      `INSERT INTO usuarios_convites (usuario_id, escola_id, perfil, token_hash, expira_em)
-       VALUES (?, 0, 'contador', ?, ?)`,
+      `INSERT INTO usuarios_convites (usuario_id, token_hash, expira_em)
+       VALUES (?, ?, ?)`,
       [row.usuario_id, tokenHash, expiraEm]
     );
+
+    const emailEnviado = await enviarEmailConviteContador({
+      nome: row.nome,
+      escritorioNome: row.nome_exibicao,
+      email: row.email,
+      conviteToken,
+    });
 
     await registrarAuditoriaCeo(req, "contador.regenerar_convite", "escritorio_contabil", id, {
       usuario_id: row.usuario_id,
       email: row.email,
+      email_enviado: emailEnviado,
     });
 
     return res.json({
@@ -701,6 +718,7 @@ router.post("/:id/regenerar-convite", async (req, res) => {
       papel_label: `Contador(a) Responsável (${row.nome_exibicao})`,
       convite_token: conviteToken,
       expira_em: expiraEm,
+      email_convite_enviado: emailEnviado,
     });
   } catch (err) {
     console.error("[PLATAFORMA_CONTADORES][REGENERAR_CONVITE] Erro:", err);
