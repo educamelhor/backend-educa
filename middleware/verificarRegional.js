@@ -6,6 +6,9 @@
 // ============================================================================
 
 import pool from "../db.js";
+import { PERFIS_CRE } from "../services/creUniagService.js";
+
+export { PERFIS_CRE };
 
 export const CARGOS_CRE_LABELS = Object.freeze({
   coordenador_regional: "Coordenador(a) Geral da Regional",
@@ -14,6 +17,12 @@ export const CARGOS_CRE_LABELS = Object.freeze({
   chefe_unigep: "Chefe de Gestão de Pessoas (UNIGEP)",
   chefe_uniae: "Chefe de Infraestrutura e Apoio (UNIAE)",
   chefe_uniag: "Chefe de Administração Geral (UNIAG)",
+  servidor_uniag: "Servidor(a) UNIAG • Prestação de Contas",
+});
+
+// Cargos subordinados a um setor (sem chefia): herdam a habilitação do setor na Regional
+const CARGOS_SUBORDINADOS_SETOR_SIGLA = Object.freeze({
+  servidor_uniag: "UNIAG",
 });
 
 // Cargos efetivamente pré-cadastrados pelo CEO (o Coordenador Geral não utiliza o portal)
@@ -63,6 +72,10 @@ export function resolveModulosCre(cargoRegional) {
   if (cargo === "coordenador_regional" || cargo === "chefe_uniag") {
     return ["cre", "cre.gabinete", "cre.uniag"];
   }
+  // Servidor(a) da UNIAG: acessa somente a própria carteira (sem visão financeira da rede no Gabinete)
+  if (cargo === "servidor_uniag") {
+    return ["cre", "cre.uniag"];
+  }
   return ["cre", "cre.gabinete"];
 }
 
@@ -77,7 +90,7 @@ export async function resolveModulosCreDinamico(dbConn, regionalId, cargoRegiona
     await ensureRegionalModulosTable(conn);
 
     // Fonte única da verdade: setor desabilitado na Regional => cargo sem acesso algum
-    const siglaCargo = CARGOS_SETOR_CRE_SIGLA[cargo];
+    const siglaCargo = CARGOS_SETOR_CRE_SIGLA[cargo] || CARGOS_SUBORDINADOS_SETOR_SIGLA[cargo];
     if (siglaCargo) {
       const [[reg]] = await conn.query("SELECT tipo FROM regionais WHERE id = ? LIMIT 1", [regIdNum]);
       let setores = [];
@@ -135,20 +148,91 @@ export async function verificarRegional(req, res, next) {
       });
     }
 
-    const cargoRegional = String(req.user?.cargo_regional || "coordenador_regional")
-      .toLowerCase()
-      .trim();
+    // ── Revogação imediata (Zero-Trust): o JWT só informa QUEM é; o banco decide SE ainda pode ──
+    // Usuário desligado/bloqueado, cargo alterado, troca de Regional ou Regional inativa => HTTP 401
+    const usuarioId = Number(req.user?.usuario_id || req.user?.usuarioId || req.user?.id || 0);
+    const conta = await carregarContaCreAtual(req.db || pool, usuarioId);
+    const cargoToken = String(req.user?.cargo_regional || "").toLowerCase().trim();
+    const cargoBanco = String(conta?.cargo_regional || "coordenador_regional").toLowerCase().trim();
+
+    const motivoRevogacao = !conta
+      ? "Conta regional não localizada."
+      : !PERFIS_CRE.has(String(conta.perfil || "").toLowerCase().trim())
+      ? "Esta conta não pertence mais a uma Coordenação Regional."
+      : Number(conta.ativo) !== 1 || conta.desligado_em
+      ? "Seu acesso regional foi desativado pela chefia."
+      : Number(conta.regional_id) !== regionalId
+      ? "Seu vínculo de Regional foi alterado. Entre novamente."
+      : String(conta.regional_status || "ativa").toLowerCase() !== "ativa"
+      ? "Esta Coordenação Regional encontra-se bloqueada ou inativa."
+      : cargoToken && cargoToken !== cargoBanco
+      ? "Seu cargo regional foi alterado. Entre novamente."
+      : null;
+
+    if (motivoRevogacao) {
+      return res.status(401).json({ ok: false, code: "SESSAO_CRE_REVOGADA", message: motivoRevogacao });
+    }
 
     req.regional_id = regionalId;
-    req.cargo_regional = cargoRegional;
-    req.cargo_label = CARGOS_CRE_LABELS[cargoRegional] || "Gestor(a) Regional";
-    req.modulos_cre = await resolveModulosCreDinamico(req.db || pool, regionalId, cargoRegional);
+    req.cargo_regional = cargoBanco;
+    req.cargo_label = CARGOS_CRE_LABELS[cargoBanco] || "Gestor(a) Regional";
+    req.cre_usuario = {
+      id: Number(conta.id),
+      nome: conta.nome || "",
+      perfil: String(conta.perfil || "").toLowerCase().trim(),
+    };
+    req.modulos_cre = await resolveModulosCreDinamico(req.db || pool, regionalId, cargoBanco);
 
     return next();
   } catch (err) {
     console.error("❌ Erro em verificarRegional:", err?.message || err);
     return res.status(500).json({ ok: false, message: "Erro ao validar contexto regional." });
   }
+}
+
+let _colunaDesligadoGarantida = false;
+
+async function carregarContaCreAtual(db, usuarioId) {
+  if (!usuarioId || Number.isNaN(usuarioId) || usuarioId <= 0) return null;
+  if (!_colunaDesligadoGarantida) {
+    try { await db.query("ALTER TABLE usuarios ADD COLUMN desligado_em DATETIME DEFAULT NULL"); } catch {}
+    _colunaDesligadoGarantida = true;
+  }
+  const [[row]] = await db.query(
+    `SELECT u.id, u.nome, u.perfil, u.ativo, u.desligado_em, u.regional_id, u.cargo_regional,
+            r.status AS regional_status
+       FROM usuarios u
+       LEFT JOIN regionais r ON r.id = u.regional_id
+      WHERE u.id = ?
+      LIMIT 1`,
+    [usuarioId]
+  );
+  return row || null;
+}
+
+// Exige que o módulo CRE esteja liberado para o cargo (fonte: regional_cargo_modulos / padrão seguro)
+export function exigirModuloCre(modulo) {
+  return (req, res, next) => {
+    const modulosCre = Array.isArray(req.modulos_cre) ? req.modulos_cre : [];
+    if (modulosCre.includes(modulo)) return next();
+    return res.status(403).json({
+      ok: false,
+      message: "Este módulo não está habilitado para o seu cargo nesta Regional.",
+    });
+  };
+}
+
+// Ações exclusivas da Chefia da UNIAG (equipe, carteiras, validação SEI)
+export function exigirChefiaUniag(req, res, next) {
+  const cargo = String(req.cargo_regional || "").toLowerCase().trim();
+  const modulosCre = Array.isArray(req.modulos_cre) ? req.modulos_cre : [];
+  if ((cargo === "chefe_uniag" || cargo === "coordenador_regional") && modulosCre.includes("cre.uniag")) {
+    return next();
+  }
+  return res.status(403).json({
+    ok: false,
+    message: "Ação exclusiva da Chefia da UNIAG.",
+  });
 }
 
 export function exigirCargoRegional(...cargosPermitidos) {

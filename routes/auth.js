@@ -8,6 +8,7 @@ import { randomInt, createHash, randomBytes } from "crypto";
 import { getPermissoesPorPerfil } from "../routes/rbacMatrix.js";
 import {
   CARGOS_CRE_LABELS,
+  PERFIS_CRE,
   resolveModulosCre,
   resolveModulosCreDinamico,
 } from "../middleware/verificarRegional.js";
@@ -85,7 +86,7 @@ async function resolveModulosAtivos(dbPool, escola_id, perfil, cargo_regional = 
   if (perfilNorm === 'sala_de_recurso') perfilNorm = 'sala_recurso';
 
   // ── Coordenações Regionais de Ensino (CRE): escopo isolado, modulado pelo CEO ──
-  if (perfilNorm === 'chefe_regional' || perfilNorm === 'coordenador_regional') {
+  if (PERFIS_CRE.has(perfilNorm)) {
     return resolveModulosCreDinamico(dbPool, regional_id, cargo_regional);
   }
 
@@ -230,6 +231,9 @@ async function construirSessaoCre(usuarioRow) {
     .toLowerCase()
     .trim();
   const cargoLabel = CARGOS_CRE_LABELS[cargoRegional] || "Gestor(a) Regional";
+  const perfilSessaoCre = String(usuarioRow?.perfil || "").toLowerCase().trim() === "servidor_regional"
+    ? "servidor_regional"
+    : "chefe_regional";
   const nomeRegional = regRow.apelido || regRow.nome || "Coordenação Regional";
   const modulosAtivos = await resolveModulosCreDinamico(pool, regRow.id, cargoRegional);
   const usuarioIdNum = Number(usuarioRow.id);
@@ -252,7 +256,7 @@ async function construirSessaoCre(usuarioRow) {
       codigo_cre: regRow.codigo_cre || null,
       nome_regional: nomeRegional,
       nome_escola: nomeRegional,
-      perfil: "chefe_regional",
+      perfil: perfilSessaoCre,
       cargo_regional: cargoRegional,
       cargo_label: cargoLabel,
       perfis: [cargoRegional],
@@ -278,7 +282,7 @@ async function construirSessaoCre(usuarioRow) {
       codigo_cre: regRow.codigo_cre || null,
       nome_regional: nomeRegional,
       nome_escola: nomeRegional,
-      perfil: "chefe_regional",
+      perfil: perfilSessaoCre,
       cargo_regional: cargoRegional,
       cargo_label: cargoLabel,
       unidades_regional: unidadesRegional,
@@ -874,8 +878,8 @@ router.post("/login", async (req, res) => {
         AND LOWER(email) = ?
       ORDER BY
         CASE
-          WHEN ? = 'cre' AND LOWER(COALESCE(perfil, '')) IN ('chefe_regional', 'coordenador_regional') THEN 0
-          WHEN ? = 'escola' AND LOWER(COALESCE(perfil, '')) NOT IN ('chefe_regional', 'coordenador_regional') THEN 0
+          WHEN ? = 'cre' AND LOWER(COALESCE(perfil, '')) IN ('chefe_regional', 'coordenador_regional', 'servidor_regional') THEN 0
+          WHEN ? = 'escola' AND LOWER(COALESCE(perfil, '')) NOT IN ('chefe_regional', 'coordenador_regional', 'servidor_regional') THEN 0
           ELSE 1
         END ASC,
         (ativo = 1) DESC,
@@ -893,7 +897,7 @@ router.post("/login", async (req, res) => {
 
     // Validação inteligente de esfera (Escola / Contabilidade vs CREs)
     const perfilUsuarioNorm = String(usuario.perfil || "").toLowerCase().trim();
-    const isChefeCre = ["chefe_regional", "coordenador_regional"].includes(perfilUsuarioNorm);
+    const isChefeCre = PERFIS_CRE.has(perfilUsuarioNorm);
     const isContador = perfilUsuarioNorm === "contador";
     if (contextoReq === "cre" && !isChefeCre) {
       return res.status(403).json({
@@ -1233,7 +1237,7 @@ router.post("/confirmar", async (req, res) => {
 
     // ── Isolamento nativo de 3ª Esfera: Coordenações Regionais de Ensino (scope: "cre") ──
     const isChefeCreConfirmar =
-      ["chefe_regional", "coordenador_regional"].includes(String(usuarioBase.perfil || "").toLowerCase()) &&
+      PERFIS_CRE.has(String(usuarioBase.perfil || "").toLowerCase().trim()) &&
       Number(usuarioBase.regional_id || 0) > 0;
 
     if (isChefeCreConfirmar) {
@@ -2398,8 +2402,7 @@ router.get('/modulos', async (req, res) => {
     const perfilJwtNorm = String(perfil || '').toLowerCase().trim();
     if (
       String(scope || '').toLowerCase() === 'cre' ||
-      perfilJwtNorm === 'chefe_regional' ||
-      perfilJwtNorm === 'coordenador_regional'
+      PERFIS_CRE.has(perfilJwtNorm)
     ) {
       const modulosCre = await resolveModulosCreDinamico(pool, regional_id, cargo_regional);
       return res.json({ ok: true, modulos_ativos: modulosCre, escola_origem: null });

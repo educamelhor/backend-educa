@@ -33,7 +33,21 @@ import {
 import {
   CARGOS_CRE_LABELS,
   exigirCargoRegional,
+  exigirModuloCre,
 } from "../middleware/verificarRegional.js";
+import {
+  ACOES_UNIAG,
+  STATUS_PRESTACAO_LABELS,
+  ensureCreUniagSchema,
+  isChefiaUniag,
+  resolverEscopoUniag,
+  verificarEscolaNoEscopoUniag,
+  carregarSituacaoPagamentoEscolas,
+  carregarResponsaveisEscolas,
+  registrarHistoricoPrestacao,
+  getIpReq,
+} from "../services/creUniagService.js";
+import creUniagEquipeRouter from "./creUniagEquipe.js";
 import {
   gerarAcessoDocumentoPdaf,
   lerBufferDocumentoPdaf,
@@ -46,8 +60,28 @@ const __dirname = _dirname(__filename);
 
 const router = express.Router();
 
+// ── Equipe UNIAG & Carteiras (exclusivo da Chefia) ──
+router.use(creUniagEquipeRouter);
+
+// ── Escopo Zero-Trust para TODA rota de escola da UNIAG ──
+// Chefia: qualquer escola da Regional | Servidor(a): somente carteira ∩ PDAF contratado
+router.use("/uniag/escolas/:escolaId", async (req, res, next) => {
+  try {
+    const modulosCre = Array.isArray(req.modulos_cre) ? req.modulos_cre : [];
+    if (!modulosCre.includes("cre.uniag")) {
+      return res.status(403).json({ ok: false, message: "Módulo UNIAG não habilitado para o seu cargo nesta Regional." });
+    }
+    const verif = await verificarEscolaNoEscopoUniag(req.db || pool, req, req.params.escolaId);
+    if (!verif.ok) return res.status(verif.status).json({ ok: false, message: verif.message });
+    return next();
+  } catch (err) {
+    console.error("[CRE][ESCOPO UNIAG]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao validar o escopo da UNIAG." });
+  }
+});
+
 function getGestorCreLabel(req) {
-  const nome = String(req.user?.nome || "").trim();
+  const nome = String(req.cre_usuario?.nome || req.user?.nome || "").trim();
   const cargo = String(req.cargo_label || req.cargo_regional || "UNIAG/CRE").trim();
   if (nome && cargo) return `${nome} (${cargo})`;
   return nome || cargo;
@@ -379,7 +413,7 @@ const crePhotoUpload = multer({
 // 1) GABINETE REGIONAL — Visão Consolidada da Coordenação Regional e Escolas
 // GET /api/cre/gabinete?exercicio=YYYY
 // ══════════════════════════════════════════════════════════════════════════════
-router.get("/gabinete", async (req, res) => {
+router.get("/gabinete", exigirModuloCre("cre.gabinete"), async (req, res) => {
   const db = req.db || pool;
   const regionalId = Number(req.regional_id);
   const exercicio = parseExercicio(req.query?.exercicio);
@@ -517,7 +551,7 @@ router.get("/gabinete", async (req, res) => {
       for (let t = 1; t <= 4; t++) {
         const st = pack?.calculado?.trimestres?.[t]?.status || "EM_ELABORACAO";
         statusTrimestres[t] = st;
-        if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE") remessasAguardandoUniag += 1;
+        if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE" || st === "CONFERIDO_UNIAG") remessasAguardandoUniag += 1;
         if (st === "VALIDADO_SEI") remessasValidadasSei += 1;
       }
 
@@ -623,7 +657,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
       return res.status(404).json({ ok: false, message: "Coordenação Regional não encontrada." });
     }
 
-    const [escolasRows] = await db.query(
+    const [escolasRegionalRows] = await db.query(
       `SELECT
          e.id,
          e.nome,
@@ -656,6 +690,18 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
       [regionalId]
     );
 
+    // ── Escopo Zero-Trust: servidor(a) recebe somente a carteira com PDAF contratado ──
+    const escopo = await resolverEscopoUniag(db, req);
+    const escolasRows = escopo.modo === "CHEFE"
+      ? escolasRegionalRows || []
+      : (escolasRegionalRows || []).filter((e) => escopo.escolaIds.has(Number(e.id)));
+
+    const idsVisiveis = escolasRows.map((e) => Number(e.id));
+    const [pagamentosMap, responsaveisMap] = await Promise.all([
+      carregarSituacaoPagamentoEscolas(db, idsVisiveis),
+      carregarResponsaveisEscolas(db, regionalId),
+    ]);
+
     const { exerciciosDisponiveis, calculosPorEscola } =
       await carregarMapaPdafEscolasRegional(db, escolasRows, exercicio);
 
@@ -666,6 +712,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestre: t,
         total_escolas: escolasRows.length,
         aguardando_analise: 0,
+        conferidos_aguardando_chefe: 0,
         em_diligencia: 0,
         validados_sei: 0,
         em_elaboracao: 0,
@@ -691,6 +738,8 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
 
         if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE") {
           trimestresRede[t].aguardando_analise += 1;
+        } else if (st === "CONFERIDO_UNIAG") {
+          trimestresRede[t].conferidos_aguardando_chefe += 1;
         } else if (st === "EM_DILIGENCIA") {
           trimestresRede[t].em_diligencia += 1;
         } else if (st === "VALIDADO_SEI") {
@@ -746,6 +795,10 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
           (pack?.despesas?.length || 0) > 0,
         resumo_anual: pack?.calculado?.resumo || null,
         trimestres: trimestresResumoEscola,
+        situacao_pagamento: pagamentosMap.get(eid)?.situacao || "SEM_CONTRATO",
+        liberado_uniag: Boolean(pagamentosMap.get(eid)?.liberado_uniag),
+        responsavel_id: responsaveisMap.get(eid)?.servidor_id || null,
+        responsavel_nome: responsaveisMap.get(eid)?.servidor_nome || null,
       };
     });
 
@@ -756,6 +809,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestre: t,
         total_escolas: tr.total_escolas,
         aguardando_analise: tr.aguardando_analise,
+        conferidos_aguardando_chefe: tr.conferidos_aguardando_chefe,
         em_diligencia: tr.em_diligencia,
         validados_sei: tr.validados_sei,
         em_elaboracao: tr.em_elaboracao,
@@ -781,6 +835,13 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         estado: regional.estado || "DF",
       },
       trimestres_rede: trimestresRedeFormatados,
+      escopo: {
+        modo: escopo.modo,
+        usuario_id: Number(req.cre_usuario?.id || 0),
+        pode_validar_sei: isChefiaUniag(req),
+        total_carteira: escopo.totalCarteira,
+        ocultas_nao_pagas: escopo.ocultasNaoPagas,
+      },
       escolas,
     });
   } catch (err) {
@@ -981,23 +1042,37 @@ router.post(
       return res.status(400).json({ ok: false, message: "Escola ou trimestre inválido." });
     }
 
-    const ACOES_PERMITIDAS = new Set(["EM_ANALISE", "EM_DILIGENCIA", "VALIDADO_SEI"]);
-    if (!ACOES_PERMITIDAS.has(acao)) {
+    // Máquina de estados oficial (services/creUniagService.js → ACOES_UNIAG)
+    const regra = ACOES_UNIAG[acao];
+    if (!regra) {
       return res.status(400).json({
         ok: false,
-        message: "Ação inválida. Use EM_ANALISE, EM_DILIGENCIA ou VALIDADO_SEI.",
+        message: "Ação inválida. Use EM_ANALISE, CONFERIDO_UNIAG, EM_DILIGENCIA, VALIDADO_SEI ou REABRIR_ANALISE.",
       });
     }
 
-    if (acao === "EM_DILIGENCIA" && !parecerUniag) {
-      return res.status(400).json({
+    // D2 — Somente a Chefia da UNIAG assina o despacho no SEI (e reabre o que já foi validado)
+    if (regra.somenteChefe && !isChefiaUniag(req)) {
+      return res.status(403).json({
         ok: false,
-        message: "Informe no parecer técnico os ajustes que a direção da escola precisa realizar na diligência.",
+        message: "Somente a Chefe da UNIAG pode validar para o SEI ou reabrir uma análise concluída.",
       });
     }
 
+    if (regra.exigeParecer && !parecerUniag) {
+      return res.status(400).json({
+        ok: false,
+        message:
+          acao === "REABRIR_ANALISE"
+            ? "Informe a justificativa da reabertura (fica registrada no histórico da prestação)."
+            : "Informe no parecer técnico os ajustes que a direção da escola precisa realizar na diligência.",
+      });
+    }
+
+    let conn = null;
     try {
       await ensureFinanceiroTables(db);
+      await ensureCreUniagSchema(db);
 
       const [[escola]] = await db.query(
         "SELECT id, nome, apelido FROM escolas WHERE id = ? AND regional_id = ? LIMIT 1",
@@ -1023,48 +1098,129 @@ router.post(
         }
       }
 
-      const gestorLabel = getGestorCreLabel(req);
+      conn = typeof db.getConnection === "function" ? await db.getConnection() : db;
+      await conn.query("START TRANSACTION");
 
-      await db.query(
-        `INSERT INTO financeiro_pdaf_prestacoes (
-           escola_id, exercicio, trimestre, status,
-           processo_sei_prestacao, parecer_uniag,
-           analisado_por, analisado_em
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
-         ON DUPLICATE KEY UPDATE
-           status = VALUES(status),
-           processo_sei_prestacao = COALESCE(VALUES(processo_sei_prestacao), processo_sei_prestacao),
-           parecer_uniag = VALUES(parecer_uniag),
-           analisado_por = VALUES(analisado_por),
-           analisado_em = NOW()`,
+      // Trava a linha do trimestre: duas pessoas da UNIAG não decidem ao mesmo tempo
+      const [[atual]] = await conn.query(
+        `SELECT status FROM financeiro_pdaf_prestacoes
+          WHERE escola_id = ? AND exercicio = ? AND trimestre = ?
+          LIMIT 1 FOR UPDATE`,
+        [escolaId, exercicio, trimestre]
+      );
+      const statusAnterior = String(atual?.status || "EM_ELABORACAO").toUpperCase();
+
+      if (!regra.origens.includes(statusAnterior)) {
+        await conn.query("ROLLBACK");
+        return res.status(409).json({
+          ok: false,
+          code: "TRANSICAO_INVALIDA",
+          message: `Ação não permitida: o trimestre está "${STATUS_PRESTACAO_LABELS[statusAnterior] || statusAnterior}".`,
+        });
+      }
+
+      const gestorLabel = getGestorCreLabel(req);
+      await conn.query(
+        `UPDATE financeiro_pdaf_prestacoes
+            SET status = ?,
+                processo_sei_prestacao = COALESCE(?, processo_sei_prestacao),
+                parecer_uniag = CASE WHEN ? IS NULL THEN parecer_uniag ELSE ? END,
+                analisado_por = ?,
+                analisado_em = NOW()
+          WHERE escola_id = ? AND exercicio = ? AND trimestre = ?`,
         [
+          regra.statusNovo,
+          processoSei,
+          parecerUniag || null,
+          parecerUniag || null,
+          gestorLabel,
           escolaId,
           exercicio,
           trimestre,
-          acao,
-          processoSei,
-          parecerUniag || null,
-          gestorLabel,
         ]
       );
+      await conn.query("COMMIT");
+
+      await registrarHistoricoPrestacao(db, {
+        escolaId,
+        exercicio,
+        trimestre,
+        origem: "UNIAG",
+        acao,
+        statusAnterior,
+        statusNovo: regra.statusNovo,
+        parecer: parecerUniag || null,
+        processoSei,
+        usuarioId: req.cre_usuario?.id,
+        usuarioNome: req.cre_usuario?.nome,
+        perfil: req.cre_usuario?.perfil,
+        cargo: req.cargo_regional,
+        ip: getIpReq(req),
+      });
 
       const mensagens = {
         EM_ANALISE: `${trimestre}º Trimestre colocado em conferência técnica pela UNIAG.`,
+        CONFERIDO_UNIAG: `${trimestre}º Trimestre conferido. Encaminhado à Chefe da UNIAG para validação no SEI.`,
         EM_DILIGENCIA: `${trimestre}º Trimestre devolvido em diligência para ajustes da escola.`,
         VALIDADO_SEI: `${trimestre}º Trimestre validado pela UNIAG! Liberado para autuação no SEI.`,
+        REABRIR_ANALISE: `${trimestre}º Trimestre reaberto para nova conferência. Justificativa registrada.`,
       };
 
       return res.json({
         ok: true,
-        status: acao,
+        status: regra.statusNovo,
         message: mensagens[acao],
       });
     } catch (err) {
+      try { if (conn) await conn.query("ROLLBACK"); } catch {}
       console.error("[CRE][POST /uniag/avaliar] Erro:", err);
       return res.status(500).json({
         ok: false,
         message: "Erro ao registrar parecer da UNIAG sobre o trimestre.",
       });
+    } finally {
+      if (conn && conn !== db && typeof conn.release === "function") conn.release();
+    }
+  }
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 4.1) UNIAG — Histórico imutável da prestação trimestral (quem fez o quê e quando)
+// GET /api/cre/uniag/escolas/:escolaId/trimestres/:trimestre/historico?exercicio=YYYY
+// ══════════════════════════════════════════════════════════════════════════════
+router.get(
+  "/uniag/escolas/:escolaId/trimestres/:trimestre/historico",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const escolaId = Number(req.params.escolaId);
+    const trimestre = Number(req.params.trimestre);
+    const exercicio = parseExercicio(req.query?.exercicio);
+    if (![1, 2, 3, 4].includes(trimestre)) {
+      return res.status(400).json({ ok: false, message: "Trimestre inválido." });
+    }
+    try {
+      await ensureCreUniagSchema(db);
+      const [rows] = await db.query(
+        `SELECT id, origem, acao, status_anterior, status_novo, parecer, processo_sei,
+                usuario_nome, cargo, criado_em
+           FROM financeiro_pdaf_prestacoes_historico
+          WHERE escola_id = ? AND exercicio = ? AND trimestre = ?
+          ORDER BY criado_em DESC, id DESC
+          LIMIT 200`,
+        [escolaId, exercicio, trimestre]
+      );
+      return res.json({
+        ok: true,
+        historico: (rows || []).map((r) => ({
+          ...r,
+          status_novo_label: STATUS_PRESTACAO_LABELS[r.status_novo] || r.status_novo,
+          cargo_label: CARGOS_CRE_LABELS[r.cargo] || null,
+        })),
+      });
+    } catch (err) {
+      console.error("[CRE][GET historico prestacao]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao carregar o histórico da prestação." });
     }
   }
 );

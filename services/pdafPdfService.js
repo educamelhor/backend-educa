@@ -60,6 +60,7 @@ const STATUS_LABELS = Object.freeze({
   EM_ANALISE: "Em análise UNIAG",
   EM_DILIGENCIA: "Em diligência",
   VALIDADO_SEI: "Validado p/ SEI",
+  CONFERIDO_UNIAG: "Conferido UNIAG (aguardando Chefe)",
 });
 
 const PAGE_W = 841.89;

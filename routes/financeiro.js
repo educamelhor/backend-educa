@@ -29,6 +29,7 @@ import {
 } from "../services/pdafDocumentoExtractor.js";
 import { getEscolaLogos } from "../utils/logoHelper.js";
 import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
+import { registrarHistoricoPrestacao } from "../services/creUniagService.js";
 
 const router = express.Router();
 
@@ -82,7 +83,9 @@ function maybeMultipartDossie(req, res, next) {
 
 const FONTES_VALIDAS = new Set(["ORDINARIO", "EMENDA", "RENDIMENTO"]);
 const TIPOS_PORTARIA_VALIDOS = new Set(["ORDINARIO", "EMENDA"]);
-const STATUS_BLOQUEADOS_ESCOLA = new Set(["ENVIADO_UNIAG", "EM_ANALISE", "VALIDADO_SEI"]);
+const STATUS_BLOQUEADOS_ESCOLA = new Set(["ENVIADO_UNIAG", "EM_ANALISE", "CONFERIDO_UNIAG", "VALIDADO_SEI"]);
+// Escola só (re)envia trimestre que está com ela: em elaboração ou devolvido em diligência
+const STATUS_ESCOLA_PODE_ENVIAR = new Set(["EM_ELABORACAO", "EM_DILIGENCIA"]);
 export const ANO_MARCO_ZERO_PDAF = 2025;
 
 export const PERIODOS_TRIMESTRE_LABEL = Object.freeze({
@@ -274,7 +277,7 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         escola_id              INT NOT NULL,
         exercicio              INT NOT NULL,
         trimestre              TINYINT NOT NULL,
-        status                 ENUM('EM_ELABORACAO', 'ENVIADO_UNIAG', 'EM_ANALISE', 'EM_DILIGENCIA', 'VALIDADO_SEI') NOT NULL DEFAULT 'EM_ELABORACAO',
+        status                 ENUM('EM_ELABORACAO', 'ENVIADO_UNIAG', 'EM_ANALISE', 'EM_DILIGENCIA', 'VALIDADO_SEI', 'CONFERIDO_UNIAG') NOT NULL DEFAULT 'EM_ELABORACAO',
         processo_sei_prestacao VARCHAR(140) DEFAULT NULL,
         observacoes_escola     TEXT DEFAULT NULL,
         parecer_uniag          TEXT DEFAULT NULL,
@@ -288,6 +291,24 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         INDEX idx_fin_pdaf_prest_status (exercicio, trimestre, status)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    // 6.1) Novo estado CONFERIDO_UNIAG (servidor(a) conferiu; só a Chefe valida p/ SEI).
+    // Valor anexado ao FINAL do ENUM => alteração INSTANT no MySQL 8 (sem rebuild da tabela).
+    try {
+      const [[colStatus]] = await dbConn.query(
+        `SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'financeiro_pdaf_prestacoes' AND COLUMN_NAME = 'status'`
+      );
+      if (colStatus && !String(colStatus.COLUMN_TYPE || "").includes("CONFERIDO_UNIAG")) {
+        await dbConn.query(
+          `ALTER TABLE financeiro_pdaf_prestacoes
+             MODIFY COLUMN status ENUM('EM_ELABORACAO', 'ENVIADO_UNIAG', 'EM_ANALISE', 'EM_DILIGENCIA', 'VALIDADO_SEI', 'CONFERIDO_UNIAG')
+             NOT NULL DEFAULT 'EM_ELABORACAO'`
+        );
+      }
+    } catch (err) {
+      console.warn("[FINANCEIRO][MIGRATION] Aviso ao incluir CONFERIDO_UNIAG:", err?.message);
+    }
 
     // 7) Dossiê Comprobatório das Despesas PDAF (OS / 3 Orçamentos, NF c/ Carimbo, Comprovantes)
     await dbConn.query(`
@@ -674,7 +695,7 @@ async function verificarTrimestreBloqueado(db, escolaId, exercicio, trimestreAlv
           (exercicio = ? AND trimestre >= ?)
           OR (exercicio > ?)
         )
-        AND status IN ('ENVIADO_UNIAG', 'EM_ANALISE', 'VALIDADO_SEI')
+        AND status IN ('ENVIADO_UNIAG', 'EM_ANALISE', 'CONFERIDO_UNIAG', 'VALIDADO_SEI')
       ORDER BY exercicio ASC, trimestre ASC
       LIMIT 1`,
     [escolaId, exercicio, trimestreAlvo, exercicio]
@@ -5661,6 +5682,14 @@ router.post("/pdaf/trimestres/:trimestre/enviar", async (req, res) => {
       });
     }
 
+    const statusAnteriorEnvio = String(dadosTri.status || "EM_ELABORACAO").toUpperCase();
+    if (!STATUS_ESCOLA_PODE_ENVIAR.has(statusAnteriorEnvio)) {
+      return res.status(409).json({
+        ok: false,
+        message: "Este trimestre já está com a UNIAG (enviado, em conferência ou conferido). Aguarde a análise.",
+      });
+    }
+
     const errosBloqueantes = (dadosTri.pendencias || []).filter((p) => p.nivel === "ERRO");
     if (errosBloqueantes.length > 0) {
       return res.status(422).json({
@@ -5691,6 +5720,22 @@ router.post("/pdaf/trimestres/:trimestre/enviar", async (req, res) => {
          enviado_em = NOW()`,
       [escolaId, exercicio, trimestre, procSei, obsEscola, getUsuarioLabel(req)]
     );
+
+    await registrarHistoricoPrestacao(db, {
+      escolaId,
+      exercicio,
+      trimestre,
+      origem: "ESCOLA",
+      acao: statusAnteriorEnvio === "EM_DILIGENCIA" ? "REENVIO_POS_DILIGENCIA" : "ENVIO_UNIAG",
+      statusAnterior: statusAnteriorEnvio,
+      statusNovo: "ENVIADO_UNIAG",
+      parecer: obsEscola,
+      processoSei: procSei,
+      usuarioId: req.user?.usuario_id || req.user?.usuarioId || req.user?.id || null,
+      usuarioNome: req.user?.nome || getUsuarioLabel(req),
+      perfil: req.user?.perfil || req.user?.scope || null,
+      ip: String(req.headers?.["x-forwarded-for"] || req.ip || "").split(",")[0].trim(),
+    });
 
     return res.json({
       ok: true,
@@ -5731,6 +5776,20 @@ router.post("/pdaf/trimestres/:trimestre/reabrir", async (req, res) => {
       "UPDATE financeiro_pdaf_prestacoes SET status = 'EM_ELABORACAO' WHERE escola_id = ? AND exercicio = ? AND trimestre = ?",
       [escolaId, exercicio, trimestre]
     );
+
+    await registrarHistoricoPrestacao(db, {
+      escolaId,
+      exercicio,
+      trimestre,
+      origem: "ESCOLA",
+      acao: "RETOMADA_EDICAO",
+      statusAnterior: "ENVIADO_UNIAG",
+      statusNovo: "EM_ELABORACAO",
+      usuarioId: req.user?.usuario_id || req.user?.usuarioId || req.user?.id || null,
+      usuarioNome: req.user?.nome || getUsuarioLabel(req),
+      perfil: req.user?.perfil || req.user?.scope || null,
+      ip: String(req.headers?.["x-forwarded-for"] || req.ip || "").split(",")[0].trim(),
+    });
 
     return res.json({ ok: true, message: `Edição do ${trimestre}º Trimestre reaberta.` });
   } catch (err) {

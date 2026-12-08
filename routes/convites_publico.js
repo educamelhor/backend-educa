@@ -119,6 +119,7 @@ router.post("/:token/validar", async (req, res) => {
              COALESCE(ec.nome_exibicao, r.apelido, r.nome, e.nome) AS escola_nome,
              CASE
                WHEN u.perfil = 'contador' THEN 'Contador(a) Responsável • Prestação de Contas (PDAF)'
+               WHEN u.perfil = 'servidor_regional' THEN 'Servidor(a) UNIAG • Prestação de Contas'
                WHEN u.perfil IN ('chefe_regional', 'coordenador_regional') THEN
                  CASE COALESCE(u.cargo_regional, 'coordenador_regional')
                    WHEN 'chefe_unieb'   THEN 'Chefe de Educação Básica (UNIEB)'
