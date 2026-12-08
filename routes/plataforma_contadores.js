@@ -7,6 +7,7 @@
 import express from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
+import nodemailer from "nodemailer";
 import pool from "../db.js";
 import {
   ensureContabilidadeSchema,
@@ -29,6 +30,49 @@ function nowPlusHours(hours) {
   const d = new Date();
   d.setHours(d.getHours() + hours);
   return d;
+}
+
+async function enviarEmailConviteContador({ nome, escritorioNome, email, conviteToken }) {
+  const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS } = process.env;
+  if (!SMTP_HOST || !SMTP_PORT || !SMTP_USER || !SMTP_PASS) return false;
+
+  const basePortal = String(
+    process.env.FRONTEND_URL || "https://sistemaeducamelhor.com.br"
+  ).replace(/\/+$/, "");
+  const linkAtivacao = `${basePortal}/ativar-diretor?token=${encodeURIComponent(conviteToken)}`;
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: Number(SMTP_PORT),
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+    });
+    await transporter.sendMail({
+      from: `"Educa.Melhor" <${SMTP_USER}>`,
+      to: email,
+      subject: `Convite de Acesso Contábil (PDAF) — ${escritorioNome}`,
+      text: `Olá, ${nome}!\n\nSeu escritório (${escritorioNome}) foi pré-cadastrado no portal Educa.Melhor para gestão multi-unidade da Prestação de Contas PDAF.\n\nAtive sua conta em até 72h pelo link abaixo:\n${linkAtivacao}\n\nEquipe Educa.Melhor`,
+      html: `<div style="font-family:sans-serif;max-width:520px;margin:0 auto;padding:24px;background:#f8fafc;border-radius:14px;border:1px solid #e2e8f0">
+        <h2 style="color:#0f172a;margin:0 0 8px">Educa.Melhor • Portal Contábil PDAF</h2>
+        <p style="color:#334155;font-size:14px;line-height:1.5">Olá, <strong>${nome}</strong>!</p>
+        <p style="color:#475569;font-size:14px;line-height:1.5">
+          Seu escritório (<strong>${escritorioNome}</strong>) foi pré-cadastrado na plataforma <strong>Educa.Melhor</strong> para gestão multi-unidade da Prestação de Contas PDAF (Escolas Públicas UExL e Regionais UExR).
+        </p>
+        <div style="margin:20px 0;text-align:center">
+          <a href="${linkAtivacao}" style="display:inline-block;padding:12px 24px;background:#059669;color:#ffffff;text-decoration:none;font-weight:700;border-radius:10px;font-size:14px">
+            Ativar Minha Conta Contábil
+          </a>
+        </div>
+        <p style="color:#64748b;font-size:12px;line-height:1.4">
+          Este link é válido por 72 horas. Na ativação, um código de segurança (OTP) será enviado para este mesmo e-mail.
+        </p>
+      </div>`,
+    });
+    return true;
+  } catch (err) {
+    console.warn("[PLATAFORMA_CONTADORES][SMTP_CONVITE] Aviso:", err?.message);
+    return false;
+  }
 }
 
 async function registrarAuditoriaCeo(req, acao, alvoTipo, alvoId, detalhes = {}) {
@@ -435,6 +479,13 @@ router.post("/", async (req, res) => {
       unidades_iniciais: unidadesIniciais.length,
     });
 
+    const emailEnviado = await enviarEmailConviteContador({
+      nome: contadorNome,
+      escritorioNome: nomeExibicao,
+      email: contadorEmail,
+      conviteToken,
+    });
+
     return res.status(201).json({
       ok: true,
       escritorio_id: escritorioId,
@@ -445,7 +496,10 @@ router.post("/", async (req, res) => {
       papel_label: `Contador(a) Responsável (${nomeExibicao})`,
       convite_token: conviteToken,
       expira_em: expiraEm,
-      message: "Escritório contábil cadastrado e link de ativação gerado!",
+      email_convite_enviado: emailEnviado,
+      message: emailEnviado
+        ? "Escritório contábil pré-cadastrado e convite enviado por e-mail!"
+        : "Escritório contábil pré-cadastrado com sucesso!",
     });
   } catch (err) {
     try {
