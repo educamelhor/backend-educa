@@ -16,6 +16,15 @@ export const CARGOS_CRE_LABELS = Object.freeze({
   chefe_uniag: "Chefe de Administração Geral (UNIAG)",
 });
 
+// Cargos efetivamente pré-cadastrados pelo CEO (o Coordenador Geral não utiliza o portal)
+export const CARGOS_SETOR_CRE_SIGLA = Object.freeze({
+  chefe_unieb: "UNIEB",
+  chefe_uniplat: "UNIPLAT",
+  chefe_unigep: "UNIGEP",
+  chefe_uniae: "UNIAE",
+  chefe_uniag: "UNIAG",
+});
+
 export const MODULOS_CRE_VALIDOS = new Set([
   "cre",
   "cre.gabinete",
@@ -66,6 +75,22 @@ export async function resolveModulosCreDinamico(dbConn, regionalId, cargoRegiona
   try {
     const conn = dbConn || pool;
     await ensureRegionalModulosTable(conn);
+
+    // Fonte única da verdade: setor desabilitado na Regional => cargo sem acesso algum
+    const siglaCargo = CARGOS_SETOR_CRE_SIGLA[cargo];
+    if (siglaCargo) {
+      const [[reg]] = await conn.query("SELECT tipo FROM regionais WHERE id = ? LIMIT 1", [regIdNum]);
+      let setores = [];
+      try {
+        const parsed = typeof reg?.tipo === "string" ? JSON.parse(reg.tipo) : reg?.tipo;
+        if (Array.isArray(parsed)) setores = parsed.map((s) => String(s).toUpperCase());
+      } catch {}
+      const setoresValidos = setores.filter((s) => Object.values(CARGOS_SETOR_CRE_SIGLA).includes(s));
+      if (setoresValidos.length > 0 && !setoresValidos.includes(siglaCargo)) {
+        return [];
+      }
+    }
+
     const [rows] = await conn.query(
       "SELECT modulo, ativo FROM regional_cargo_modulos WHERE regional_id = ? AND cargo_regional = ?",
       [regIdNum, cargo]

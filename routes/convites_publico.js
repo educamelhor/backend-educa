@@ -2,14 +2,20 @@
  * routes/convites_publico.js
  *
  * ⚠️  ROTAS PÚBLICAS — sem autenticação
- * Usadas pelo fluxo de ativação de conta de novos diretores:
+ * Usadas pelo fluxo de ativação de conta de novos Diretores e Chefes de Setor das CREs:
  *   POST /api/convites-ativacao/:token/validar
  *   POST /api/convites-ativacao/:token/enviar-codigo
  *   POST /api/convites-ativacao/:token/ativar
  *
  * Motivo: /api/plataforma/* exige autenticarToken (escopo "plataforma"),
- * mas o novo diretor ainda não tem conta — ele não pode ter um token.
- * Estas 3 rotas precisam ser acessíveis SEM autenticação.
+ * mas o convidado ainda não tem conta — ele não pode ter um token.
+ *
+ * 🔒 Blindagem Zero-Trust (Auditoria CRE 12/2026):
+ *   1. Convite PRESO ao e-mail pré-cadastrado pelo CEO: o OTP é enviado SOMENTE para esse e-mail.
+ *      Quem apenas recebeu o link (ex.: encaminhado por WhatsApp) não consegue ativar a conta.
+ *   2. OTP com no máximo 5 tentativas (código destruído após a 5ª falha) e comparação em tempo constante.
+ *   3. Reenvio de código limitado a 1 por minuto.
+ *   4. Contas desligadas (desligado_em) jamais podem ser reativadas por convite.
  */
 import express from "express";
 import bcrypt from "bcryptjs";
@@ -18,9 +24,36 @@ import nodemailer from "nodemailer";
 
 const router = express.Router();
 
+const MAX_TENTATIVAS_OTP = 5;
+
 // ── Helper: SHA-256 (mesmo algoritmo do plataforma.js) ─────────────────────
 function sha256(input) {
   return crypto.createHash("sha256").update(String(input)).digest("hex");
+}
+
+function compararSeguro(a, b) {
+  const ba = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function mascararEmail(email) {
+  const e = String(email || "").trim().toLowerCase();
+  const [user, dominio] = e.split("@");
+  if (!user || !dominio) return "";
+  const visivel = user.length <= 2 ? user.slice(0, 1) : user.slice(0, 2);
+  return `${visivel}${"*".repeat(Math.max(3, user.length - visivel.length))}@${dominio}`;
+}
+
+let _schemaOk = false;
+async function garantirSchema(db) {
+  if (_schemaOk) return;
+  try { await db.query("ALTER TABLE usuarios ADD COLUMN regional_id INT DEFAULT NULL"); } catch {}
+  try { await db.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
+  try { await db.query("ALTER TABLE usuarios ADD COLUMN desligado_em DATETIME DEFAULT NULL"); } catch {}
+  try { await db.query("ALTER TABLE otp_codes ADD COLUMN tentativas INT NOT NULL DEFAULT 0"); } catch {}
+  _schemaOk = true;
 }
 
 // ── Helper: envio de e-mail com OTP ─────────────────────────────────────────
@@ -49,21 +82,39 @@ async function enviarCodigoEmail(email, codigo) {
   });
 }
 
+// Carrega convite + usuário e aplica todas as travas comuns
+async function carregarConviteValido(db, token) {
+  const tokenHash = sha256(token);
+  const [rows] = await db.query(
+    `SELECT c.id AS convite_id, c.usuario_id, c.usado_em, c.expira_em,
+            u.email, u.desligado_em
+       FROM usuarios_convites c
+       JOIN usuarios u ON u.id = c.usuario_id
+      WHERE c.token_hash = ? LIMIT 1`,
+    [tokenHash]
+  );
+  if (!rows.length) return { erro: { status: 404, message: "Convite inválido." } };
+  const c = rows[0];
+  if (c.desligado_em) return { erro: { status: 410, message: "Este cadastro foi encerrado pelo administrador." } };
+  if (c.usado_em) return { erro: { status: 409, message: "Convite já utilizado." } };
+  if (new Date(c.expira_em) < new Date()) return { erro: { status: 410, message: "Convite expirado." } };
+  return { convite: c };
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // 1) VALIDAR CONVITE
 // POST /api/convites-ativacao/:token/validar
-// Retorna dados do diretor para exibir na tela (nome, e-mail, escola)
+// Retorna dados do convidado (e-mail mascarado quando pré-cadastrado)
 // ══════════════════════════════════════════════════════════════════════════════
 router.post("/:token/validar", async (req, res) => {
   const db = req.db;
   const tokenHash = sha256(req.params.token);
   try {
-    try { await db.query("ALTER TABLE usuarios ADD COLUMN regional_id INT DEFAULT NULL"); } catch {}
-    try { await db.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
+    await garantirSchema(db);
     const [rows] = await db.query(`
       SELECT c.id AS convite_id, c.usuario_id, c.expira_em, c.usado_em,
-             u.nome, u.email, u.perfil, u.escola_id, u.regional_id, u.cargo_regional,
-             COALESCE(r.nome, e.nome) AS escola_nome,
+             u.nome, u.email, u.perfil, u.escola_id, u.regional_id, u.cargo_regional, u.desligado_em,
+             COALESCE(r.apelido, r.nome, e.nome) AS escola_nome,
              CASE
                WHEN u.perfil IN ('chefe_regional', 'coordenador_regional') THEN
                  CASE COALESCE(u.cargo_regional, 'coordenador_regional')
@@ -72,7 +123,7 @@ router.post("/:token/validar", async (req, res) => {
                    WHEN 'chefe_unigep'  THEN 'Chefe de Gestão de Pessoas (UNIGEP)'
                    WHEN 'chefe_uniae'   THEN 'Chefe de Infraestrutura e Apoio (UNIAE)'
                    WHEN 'chefe_uniag'   THEN 'Chefe de Administração Geral (UNIAG)'
-                   ELSE 'Coordenador(a) Geral da Regional'
+                   ELSE 'Gestor(a) Regional'
                  END
                WHEN u.perfil IN ('militar', 'diretor_disciplinar', 'comandante') THEN 'Comandante (Disciplinar)'
                WHEN u.perfil = 'diretor' AND e.tipo LIKE '%CCMDF%' THEN 'Diretor Pedagógico'
@@ -87,14 +138,19 @@ router.post("/:token/validar", async (req, res) => {
 
     if (!rows.length) return res.status(404).json({ ok: false, message: "Convite inválido ou não encontrado." });
     const c = rows[0];
+    if (c.desligado_em) return res.status(410).json({ ok: false, message: "Este cadastro foi encerrado pelo administrador." });
     if (c.usado_em) return res.status(409).json({ ok: false, message: "Este convite já foi utilizado. Faça login normalmente." });
     if (new Date(c.expira_em) < new Date()) return res.status(410).json({ ok: false, message: "Convite expirado. Solicite um novo código ao administrador." });
+
+    const emailVinculado = Boolean(c.email && String(c.email).includes("@"));
 
     return res.json({
       ok: true,
       usuario: {
         nome: c.nome,
-        email: c.email,
+        email: emailVinculado ? "" : (c.email || ""),
+        email_vinculado: emailVinculado,
+        email_mascarado: emailVinculado ? mascararEmail(c.email) : "",
         perfil: c.perfil,
         papel_label: c.papel_label,
         escola_nome: c.escola_nome,
@@ -107,48 +163,58 @@ router.post("/:token/validar", async (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 2) ENVIAR CÓDIGO OTP PARA E-MAIL
+// 2) ENVIAR CÓDIGO OTP
 // POST /api/convites-ativacao/:token/enviar-codigo
-// body: { email }
+// body: { email }  → ignorado quando o e-mail já foi pré-cadastrado pelo CEO
 // ══════════════════════════════════════════════════════════════════════════════
 router.post("/:token/enviar-codigo", async (req, res) => {
   const db = req.db;
-  const tokenHash = sha256(req.params.token);
-  const emailInformado = String(req.body?.email || "").trim().toLowerCase();
-
-  if (!emailInformado || !emailInformado.includes("@")) {
-    return res.status(400).json({ ok: false, message: "E-mail inválido." });
-  }
-
   try {
-    const [rows] = await db.query(
-      "SELECT id, usuario_id, usado_em, expira_em FROM usuarios_convites WHERE token_hash = ? LIMIT 1",
-      [tokenHash]
+    await garantirSchema(db);
+    const { convite, erro } = await carregarConviteValido(db, req.params.token);
+    if (erro) return res.status(erro.status).json({ ok: false, message: erro.message });
+
+    const emailCadastrado = String(convite.email || "").trim().toLowerCase();
+    const emailDestino = emailCadastrado.includes("@")
+      ? emailCadastrado
+      : String(req.body?.email || "").trim().toLowerCase();
+
+    if (!emailDestino || !emailDestino.includes("@")) {
+      return res.status(400).json({ ok: false, message: "E-mail inválido." });
+    }
+
+    // Anti-abuso: no máximo 1 código por minuto
+    const [[recente]] = await db.query(
+      "SELECT id FROM otp_codes WHERE usuario_id = ? AND expira_em > DATE_ADD(NOW(), INTERVAL 4 MINUTE) LIMIT 1",
+      [convite.usuario_id]
     );
-    if (!rows.length) return res.status(404).json({ ok: false, message: "Convite inválido." });
-    const c = rows[0];
-    if (c.usado_em) return res.status(409).json({ ok: false, message: "Convite já utilizado." });
-    if (new Date(c.expira_em) < new Date()) return res.status(410).json({ ok: false, message: "Convite expirado." });
+    if (recente) {
+      return res.status(429).json({ ok: false, message: "Aguarde 1 minuto antes de solicitar um novo código." });
+    }
 
     const codigo = String(randomInt(100000, 999999));
 
-    await db.query("DELETE FROM otp_codes WHERE usuario_id = ?", [c.usuario_id]);
+    await db.query("DELETE FROM otp_codes WHERE usuario_id = ?", [convite.usuario_id]);
     await db.query(
-      "INSERT INTO otp_codes (usuario_id, email, codigo, expira_em) VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))",
-      [c.usuario_id, emailInformado, codigo]
+      "INSERT INTO otp_codes (usuario_id, email, codigo, expira_em, tentativas) VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE), 0)",
+      [convite.usuario_id, emailDestino, codigo]
     );
 
     try {
-      await enviarCodigoEmail(emailInformado, codigo);
+      await enviarCodigoEmail(emailDestino, codigo);
     } catch (smtpErr) {
       console.error("[CONVITES-PUBLIC][ENVIAR OTP] SMTP falhou:", smtpErr.message);
       if (process.env.NODE_ENV === "development") {
         return res.json({ ok: true, message: `Código enviado (dev): ${codigo}`, _dev_codigo: codigo });
       }
-      return res.status(500).json({ ok: false, message: "Erro ao enviar e-mail. Verifique o endereço informado." });
+      return res.status(500).json({ ok: false, message: "Erro ao enviar e-mail. Contate o administrador." });
     }
 
-    return res.json({ ok: true, message: "Código de verificação enviado para o e-mail informado." });
+    return res.json({
+      ok: true,
+      email_mascarado: mascararEmail(emailDestino),
+      message: `Código de verificação enviado para ${mascararEmail(emailDestino)}.`,
+    });
   } catch (err) {
     console.error("[CONVITES-PUBLIC][ENVIAR CÓDIGO]", err);
     return res.status(500).json({ ok: false, message: "Erro ao enviar código." });
@@ -158,55 +224,81 @@ router.post("/:token/enviar-codigo", async (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 // 3) ATIVAR CONTA COM OTP
 // POST /api/convites-ativacao/:token/ativar
-// body: { codigo, email, senha }
+// body: { codigo, email?, senha }
 // ══════════════════════════════════════════════════════════════════════════════
 router.post("/:token/ativar", async (req, res) => {
   const db = req.db;
-  const tokenHash = sha256(req.params.token);
   const { codigo, email, senha } = req.body || {};
 
   if (!senha || senha.length < 6) return res.status(400).json({ ok: false, message: "Senha inválida (mínimo 6 caracteres)." });
   if (!codigo) return res.status(400).json({ ok: false, message: "Código de verificação é obrigatório." });
-  if (!email) return res.status(400).json({ ok: false, message: "E-mail é obrigatório." });
 
+  let conn = null;
   try {
-    // 1) Valida convite
-    const [rows] = await db.query(
-      "SELECT id AS convite_id, usuario_id, usado_em, expira_em FROM usuarios_convites WHERE token_hash = ? LIMIT 1",
-      [tokenHash]
-    );
-    if (!rows.length) return res.status(404).json({ ok: false, message: "Convite inválido." });
-    const convite = rows[0];
-    if (convite.usado_em) return res.status(409).json({ ok: false, message: "Convite já utilizado." });
-    if (new Date(convite.expira_em) < new Date()) return res.status(410).json({ ok: false, message: "Convite expirado." });
+    await garantirSchema(db);
+    const { convite, erro } = await carregarConviteValido(db, req.params.token);
+    if (erro) return res.status(erro.status).json({ ok: false, message: erro.message });
 
-    // 2) Valida OTP
+    const emailCadastrado = String(convite.email || "").trim().toLowerCase();
+    const emailFinal = emailCadastrado.includes("@")
+      ? emailCadastrado
+      : String(email || "").trim().toLowerCase();
+    if (!emailFinal || !emailFinal.includes("@")) {
+      return res.status(400).json({ ok: false, message: "E-mail é obrigatório." });
+    }
+
+    // Valida OTP com limite de tentativas
     const [otpRows] = await db.query(
-      "SELECT id, codigo, expira_em FROM otp_codes WHERE usuario_id = ? AND email = ? ORDER BY id DESC LIMIT 1",
-      [convite.usuario_id, email.trim().toLowerCase()]
+      "SELECT id, codigo, expira_em, tentativas FROM otp_codes WHERE usuario_id = ? AND email = ? ORDER BY id DESC LIMIT 1",
+      [convite.usuario_id, emailFinal]
     );
     if (!otpRows.length) return res.status(400).json({ ok: false, message: "Código de verificação não encontrado. Envie um novo código." });
     const otp = otpRows[0];
-    if (String(otp.codigo) !== String(codigo)) return res.status(400).json({ ok: false, message: "Código incorreto." });
-    if (new Date(otp.expira_em) < new Date()) return res.status(410).json({ ok: false, message: "Código expirado. Envie um novo." });
 
-    // 3) Ativa conta em transação
+    if (new Date(otp.expira_em) < new Date()) {
+      await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
+      return res.status(410).json({ ok: false, message: "Código expirado. Envie um novo." });
+    }
+
+    if (!compararSeguro(String(otp.codigo), String(codigo).trim())) {
+      const tentativas = Number(otp.tentativas || 0) + 1;
+      if (tentativas >= MAX_TENTATIVAS_OTP) {
+        await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
+        return res.status(429).json({
+          ok: false,
+          message: "Número máximo de tentativas atingido. Solicite um novo código.",
+        });
+      }
+      await db.query("UPDATE otp_codes SET tentativas = ? WHERE id = ?", [tentativas, otp.id]);
+      return res.status(400).json({
+        ok: false,
+        message: `Código incorreto. Restam ${MAX_TENTATIVAS_OTP - tentativas} tentativa(s).`,
+      });
+    }
+
+    // Ativa conta em transação real (mesma conexão)
     const senhaHash = await bcrypt.hash(senha, 10);
+    conn = typeof db.getConnection === "function" ? await db.getConnection() : db;
 
-    await db.query("START TRANSACTION");
-    await db.query(
-      "UPDATE usuarios SET senha_hash = ?, email = ?, ativo = 1 WHERE id = ?",
-      [senhaHash, email.trim().toLowerCase(), convite.usuario_id]
+    await conn.query("START TRANSACTION");
+    await conn.query(
+      "UPDATE usuarios SET senha_hash = ?, email = ?, ativo = 1 WHERE id = ? AND desligado_em IS NULL",
+      [senhaHash, emailFinal, convite.usuario_id]
     );
-    await db.query("UPDATE usuarios_convites SET usado_em = NOW() WHERE id = ?", [convite.convite_id]);
-    await db.query("DELETE FROM otp_codes WHERE usuario_id = ?", [convite.usuario_id]);
-    await db.query("COMMIT");
+    await conn.query("UPDATE usuarios_convites SET usado_em = NOW() WHERE id = ?", [convite.convite_id]);
+    await conn.query("DELETE FROM otp_codes WHERE usuario_id = ?", [convite.usuario_id]);
+    await conn.query("COMMIT");
 
     return res.json({ ok: true, message: "Conta ativada com sucesso! Faça login com seu e-mail e senha." });
   } catch (err) {
-    try { await db.query("ROLLBACK"); } catch {}
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
     console.error("[CONVITES-PUBLIC][ATIVAR]", err);
+    if (err?.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ ok: false, message: "Este e-mail já está em uso por outra conta." });
+    }
     return res.status(500).json({ ok: false, message: "Erro ao ativar convite." });
+  } finally {
+    if (conn && conn !== db && typeof conn.release === "function") conn.release();
   }
 });
 

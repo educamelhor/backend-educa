@@ -1847,6 +1847,7 @@ router.post("/reset-senha/enviar-codigo", async (req, res) => {
       SELECT id, email
       FROM usuarios
       WHERE email = ?
+        AND ativo = 1
         AND (senha_hash IS NOT NULL AND senha_hash <> '')
       LIMIT 1
       `,
@@ -1957,29 +1958,31 @@ router.post("/reset-senha/alterar", async (req, res) => {
       return res.status(400).json({ message: "Código inválido ou expirado." });
     }
 
-    // 2) valida se usuário existe (e tem senha cadastrada)
+    // 2) valida se usuário ativo existe (contas bloqueadas, desligadas ou aguardando convite não podem se auto-reativar via reset)
     const [[usuario]] = await pool.query(
       `
       SELECT id
       FROM usuarios
       WHERE email = ?
+        AND ativo = 1
       LIMIT 1
       `,
       [email]
     );
 
     if (!usuario?.id) {
-      return res.status(404).json({ message: "Usuário não encontrado." });
+      return res.status(403).json({ message: "Conta inativa ou aguardando ativação pelo link de convite." });
     }
 
-    // 3) atualiza senha (para TODAS as linhas com o mesmo e-mail — cobre multi-escola)
+    // 3) atualiza senha apenas das contas ativas com o mesmo e-mail (cobre multi-escola sem reativar vínculos encerrados)
     const senha_hash = await bcrypt.hash(senha, 10);
 
     await pool.query(
       `
       UPDATE usuarios
-      SET senha_hash = ?, ativo = 1
+      SET senha_hash = ?
       WHERE email = ?
+        AND ativo = 1
       `,
       [senha_hash, email]
     );

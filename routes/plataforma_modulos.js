@@ -9,6 +9,7 @@
 import express from 'express';
 import {
   CARGOS_CRE_LABELS,
+  CARGOS_SETOR_CRE_SIGLA,
   MODULOS_CRE_VALIDOS,
   ensureRegionalModulosTable,
   resolveModulosCre,
@@ -451,7 +452,7 @@ router.put('/cre/:regionalId/cargo/:cargo', async (req, res) => {
 });
 
 async function gravarTemplatePadraoCre(db, regionalId) {
-  const cargos = Object.keys(CARGOS_CRE_LABELS);
+  const cargos = Object.keys(CARGOS_SETOR_CRE_SIGLA);
   const todosModulosCre = Array.from(MODULOS_CRE_VALIDOS);
   const valores = [];
 

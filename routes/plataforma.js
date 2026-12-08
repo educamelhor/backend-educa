@@ -1163,64 +1163,334 @@ router.get("/dashboard", async (req, res) => {
 });
 
 // ======================================================
-// 4) REGIONAIS (COORDENAÇÕES REGIONAIS DE ENSINO - SEEDF)
-// Mesma estrutura de Escolas, adaptada para as CREs da SEEDF
+// 4) REGIONAIS (CREs) & CHEFES DE SETOR — Governança CEO
+// ------------------------------------------------------
+// Fluxo oficial (12/2026):
+//   1. O CEO cadastra cada CRE conforme ela adere ao sistema.
+//   2. Para cada CRE o CEO pré-cadastra SOMENTE os Chefes de Setor
+//      (UNIEB, UNIPLAT, UNIGEP, UNIAE, UNIAG). O Coordenador(a) Geral NÃO
+//      é cadastrado (não utiliza o portal).
+//   3. O convite (72h) fica PRESO ao e-mail informado pelo CEO.
+//   4. A conta nasce "pendente" (ativo = 0) e só vira "ativa" após a ativação.
+//   5. Desligamento é lógico (desligado_em) para preservar a trilha de auditoria.
 // ======================================================
 
-// 4.1) LISTAR REGIONAIS
+const CARGOS_SETOR_CRE = Object.freeze({
+  chefe_unieb:   { sigla: "UNIEB",   label: "Chefe de Educação Básica (UNIEB)" },
+  chefe_uniplat: { sigla: "UNIPLAT", label: "Chefe de Planejamento e Tecnologia (UNIPLAT)" },
+  chefe_unigep:  { sigla: "UNIGEP",  label: "Chefe de Gestão de Pessoas (UNIGEP)" },
+  chefe_uniae:   { sigla: "UNIAE",   label: "Chefe de Infraestrutura e Apoio (UNIAE)" },
+  chefe_uniag:   { sigla: "UNIAG",   label: "Chefe de Administração Geral (UNIAG)" },
+});
+const SIGLAS_SETORES_CRE = Object.values(CARGOS_SETOR_CRE).map((c) => c.sigla);
+
+function labelCargoRegional(cargo) {
+  return CARGOS_SETOR_CRE[cargo]?.label || PAPEIS_REGIONAIS_LABELS[cargo] || "Gestor(a) Regional";
+}
+
+function emailValido(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || "").trim());
+}
+
+function cpfValido(cpf) {
+  const n = String(cpf || "").replace(/\D/g, "");
+  if (n.length !== 11 || /^(\d)\1{10}$/.test(n)) return false;
+  let s = 0;
+  for (let i = 0; i < 9; i++) s += Number(n[i]) * (10 - i);
+  let r = (s * 10) % 11;
+  if (r === 10) r = 0;
+  if (r !== Number(n[9])) return false;
+  s = 0;
+  for (let i = 0; i < 10; i++) s += Number(n[i]) * (11 - i);
+  r = (s * 10) % 11;
+  if (r === 10) r = 0;
+  return r === Number(n[10]);
+}
+
+function normalizarSetores(lista) {
+  const arr = Array.isArray(lista) ? lista : [];
+  const filtrados = arr
+    .map((t) => String(t || "").trim().toUpperCase())
+    .filter((t) => SIGLAS_SETORES_CRE.includes(t));
+  return [...new Set(filtrados)];
+}
+
+function parseSetores(tipo) {
+  if (!tipo) return [];
+  try {
+    const parsed = typeof tipo === "string" ? JSON.parse(tipo) : tipo;
+    return normalizarSetores(parsed);
+  } catch {
+    return [];
+  }
+}
+
+let _creGovernancaReady = false;
+async function ensureCreGovernancaSchema(db) {
+  if (_creGovernancaReady) return;
+  await ensureRegionaisSchema(db);
+  try { await db.query("ALTER TABLE usuarios ADD COLUMN desligado_em DATETIME DEFAULT NULL"); } catch {}
+  try {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS plataforma_auditoria (
+        id          INT AUTO_INCREMENT PRIMARY KEY,
+        ator_id     INT DEFAULT NULL,
+        ator_nome   VARCHAR(200) DEFAULT NULL,
+        acao        VARCHAR(80) NOT NULL,
+        entidade    VARCHAR(60) NOT NULL,
+        entidade_id INT DEFAULT NULL,
+        detalhes    JSON DEFAULT NULL,
+        ip          VARCHAR(80) DEFAULT NULL,
+        criado_em   DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_pa_entidade (entidade, entidade_id),
+        INDEX idx_pa_criado (criado_em)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+  } catch (err) {
+    console.warn("[PLATAFORMA][AUDITORIA] aviso ao criar tabela:", err?.message);
+  }
+  // Higieniza legado: convites nunca utilizados não podem constar como contas ativas
+  try {
+    await db.query(`
+      UPDATE usuarios u
+         SET u.ativo = 0
+       WHERE u.perfil IN ('chefe_regional', 'coordenador_regional')
+         AND u.ativo = 1
+         AND u.desligado_em IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM usuarios_convites uc
+            WHERE uc.usuario_id = u.id AND uc.usado_em IS NOT NULL
+         )
+    `);
+  } catch (err) {
+    console.warn("[PLATAFORMA][CRE] aviso na higienização de pendentes:", err?.message);
+  }
+  _creGovernancaReady = true;
+}
+
+async function registrarAuditoriaCeo(req, acao, entidade, entidadeId, detalhes = {}) {
+  try {
+    const u = req.user || {};
+    await req.db.query(
+      `INSERT INTO plataforma_auditoria (ator_id, ator_nome, acao, entidade, entidade_id, detalhes, ip)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        Number(u.usuario_id || u.usuarioId || u.id) || null,
+        String(u.nome || u.email || u.perfil || "CEO").slice(0, 200),
+        acao,
+        entidade,
+        entidadeId ? Number(entidadeId) : null,
+        JSON.stringify(detalhes || {}),
+        String(req.ip || req.headers?.["x-forwarded-for"] || "").slice(0, 80),
+      ]
+    );
+  } catch (err) {
+    console.warn("[PLATAFORMA][AUDITORIA] falha ao registrar:", err?.message);
+  }
+}
+
+async function obterConexao(db) {
+  return typeof db.getConnection === "function" ? db.getConnection() : db;
+}
+function liberarConexao(db, conn) {
+  if (conn && conn !== db && typeof conn.release === "function") conn.release();
+}
+
+// SQL reutilizável da situação da conta do chefe
+const SQL_SITUACAO_CHEFE = `
+  CASE
+    WHEN u.desligado_em IS NOT NULL THEN 'desligado'
+    WHEN NOT EXISTS (
+      SELECT 1 FROM usuarios_convites ucx WHERE ucx.usuario_id = u.id AND ucx.usado_em IS NOT NULL
+    ) THEN 'pendente'
+    WHEN u.ativo = 1 THEN 'ativo'
+    ELSE 'bloqueado'
+  END
+`;
+
+async function gerarConviteChefe(conn, usuarioId) {
+  const conviteToken = crypto.randomBytes(32).toString("hex");
+  const expiraEm = nowPlusHours(72);
+  await conn.query(
+    "INSERT INTO usuarios_convites (usuario_id, token_hash, expira_em) VALUES (?, ?, ?)",
+    [usuarioId, sha256(conviteToken), expiraEm]
+  );
+  return { conviteToken, expiraEm };
+}
+
+// Valida e cria um Chefe de Setor dentro de uma conexão/transação já aberta
+async function criarChefeSetor(conn, { regionalId, nome, cpf, email, papel }) {
+  const papelNorm = String(papel || "").trim().toLowerCase();
+  const cargo = CARGOS_SETOR_CRE[papelNorm];
+  if (!cargo) {
+    return { erro: { status: 400, message: "Selecione um setor válido (UNIEB, UNIPLAT, UNIGEP, UNIAE ou UNIAG)." } };
+  }
+  const nomeNorm = String(nome || "").trim();
+  const cpfLimpo = String(cpf || "").replace(/\D/g, "");
+  const emailNorm = String(email || "").trim().toLowerCase();
+
+  if (!nomeNorm) return { erro: { status: 400, message: "Informe o nome completo do chefe." } };
+  if (!cpfValido(cpfLimpo)) return { erro: { status: 400, message: "CPF inválido. Verifique os dígitos informados." } };
+  if (!emailValido(emailNorm)) {
+    return { erro: { status: 400, message: "Informe o e-mail do chefe. O convite de ativação fica vinculado a ele." } };
+  }
+
+  const [[reg]] = await conn.query(
+    "SELECT id, nome, apelido, status, tipo FROM regionais WHERE id = ? LIMIT 1",
+    [regionalId]
+  );
+  if (!reg) return { erro: { status: 404, message: "Regional não encontrada." } };
+  if (String(reg.status || "ativa") === "cancelada") {
+    return { erro: { status: 400, message: "Esta Regional está cancelada." } };
+  }
+
+  const setores = parseSetores(reg.tipo);
+  if (setores.length > 0 && !setores.includes(cargo.sigla)) {
+    return {
+      erro: {
+        status: 400,
+        message: `O setor ${cargo.sigla} não está habilitado nesta Regional. Habilite-o em "Editar dados da Regional".`,
+      },
+    };
+  }
+
+  const [ocupado] = await conn.query(
+    `SELECT id, nome FROM usuarios
+      WHERE regional_id = ?
+        AND perfil IN ('chefe_regional', 'coordenador_regional')
+        AND cargo_regional = ?
+        AND desligado_em IS NULL
+      LIMIT 1`,
+    [regionalId, papelNorm]
+  );
+  if (ocupado.length) {
+    return {
+      erro: {
+        status: 409,
+        message: `O setor ${cargo.sigla} já possui chefe cadastrado: ${ocupado[0].nome}. Use "Substituir" para trocar o titular.`,
+      },
+    };
+  }
+
+  const [emailEmUso] = await conn.query(
+    `SELECT u.id, u.nome, r.apelido AS regional
+       FROM usuarios u
+       LEFT JOIN regionais r ON r.id = u.regional_id
+      WHERE LOWER(u.email) = ?
+        AND u.perfil IN ('chefe_regional', 'coordenador_regional')
+        AND u.desligado_em IS NULL
+      LIMIT 1`,
+    [emailNorm]
+  );
+  if (emailEmUso.length) {
+    return {
+      erro: {
+        status: 409,
+        message: `Este e-mail já pertence ao chefe ${emailEmUso[0].nome}${emailEmUso[0].regional ? ` (${emailEmUso[0].regional})` : ""}.`,
+      },
+    };
+  }
+
+  const [cpfEmUso] = await conn.query(
+    `SELECT u.id, u.nome, r.apelido AS regional
+       FROM usuarios u
+       LEFT JOIN regionais r ON r.id = u.regional_id
+      WHERE REPLACE(REPLACE(u.cpf, '.', ''), '-', '') = ?
+        AND u.perfil IN ('chefe_regional', 'coordenador_regional')
+        AND u.desligado_em IS NULL
+      LIMIT 1`,
+    [cpfLimpo]
+  );
+  if (cpfEmUso.length) {
+    return {
+      erro: {
+        status: 409,
+        message: `Este CPF já está cadastrado como chefe${cpfEmUso[0].regional ? ` na ${cpfEmUso[0].regional}` : ""}.`,
+      },
+    };
+  }
+
+  const senhaProvisoriaHash = await bcrypt.hash(crypto.randomUUID(), 10);
+  const [ins] = await conn.query(
+    `INSERT INTO usuarios (cpf, nome, email, senha_hash, ativo, perfil, escola_id, regional_id, cargo_regional)
+     VALUES (?, ?, ?, ?, 0, 'chefe_regional', 0, ?, ?)`,
+    [cpfLimpo, nomeNorm.toUpperCase(), emailNorm, senhaProvisoriaHash, regionalId, papelNorm]
+  );
+  const usuarioId = ins.insertId;
+  const { conviteToken, expiraEm } = await gerarConviteChefe(conn, usuarioId);
+
+  return {
+    ok: true,
+    dados: {
+      usuario_id: usuarioId,
+      regional_id: regionalId,
+      regional_nome: reg.apelido || reg.nome,
+      papel: papelNorm,
+      papel_label: cargo.label,
+      nome: nomeNorm.toUpperCase(),
+      email: emailNorm,
+      convite_token: conviteToken,
+      expira_em: expiraEm,
+    },
+  };
+}
+
+function mensagemErroDuplicidade(err, padrao) {
+  if (err?.code === "ER_DUP_ENTRY") {
+    const m = String(err.message || "").toLowerCase();
+    if (m.includes("cpf")) return "Este CPF já está cadastrado no sistema em outro vínculo. Contate o suporte.";
+    if (m.includes("email")) return "Este e-mail já está cadastrado no sistema em outro vínculo.";
+    return "Registro duplicado.";
+  }
+  return padrao;
+}
+
+// 4.1) LISTAR REGIONAIS (com resumo dos chefes de setor)
 // GET /api/plataforma/regionais
 router.get("/regionais", async (req, res) => {
   const db = req.db;
   try {
-    await ensureRegionaisSchema(db);
+    await ensureCreGovernancaSchema(db);
     const [rows] = await db.query(`
       SELECT
-        r.id,
-        r.nome,
-        r.apelido,
-        r.codigo_cre,
-        r.cnpj,
-        r.endereco,
-        r.cidade,
-        r.estado,
-        r.tipo,
-        r.origem,
-        r.status,
-        r.telefone,
-        r.email,
-        r.created_at,
-        (SELECT COUNT(*) FROM escolas e WHERE e.regional_id = r.id) AS total_escolas,
-        (SELECT u.nome FROM usuarios u
-         WHERE u.regional_id = r.id
-           AND u.perfil IN ('chefe_regional', 'coordenador_regional')
-           AND COALESCE(u.cargo_regional, 'coordenador_regional') = 'coordenador_regional'
-         ORDER BY (u.ativo = 1) DESC, u.id DESC
-         LIMIT 1) AS coordenador_regional
+        r.id, r.nome, r.apelido, r.codigo_cre, r.cnpj, r.endereco, r.cidade, r.estado,
+        r.tipo, r.origem, r.status, r.telefone, r.email, r.created_at,
+        (SELECT COUNT(*) FROM escolas e WHERE e.regional_id = r.id) AS total_escolas
       FROM regionais r
-      ORDER BY r.id DESC
-      LIMIT 200
+      ORDER BY (r.status = 'cancelada') ASC, COALESCE(r.apelido, r.nome) ASC
     `);
 
-    // Busca todos os chefes ativos vinculados às regionais para resumo por unidade (UNIEB, UNIPLAT, UNIGEP, UNIAE, UNIAG)
     const [chefesRows] = await db.query(`
-      SELECT id, nome, regional_id, COALESCE(cargo_regional, 'coordenador_regional') AS cargo_regional, ativo
-      FROM usuarios
-      WHERE regional_id IS NOT NULL
-        AND perfil IN ('chefe_regional', 'coordenador_regional')
-      ORDER BY (ativo = 1) DESC, id DESC
+      SELECT u.id, u.nome, u.regional_id, u.cargo_regional, u.ativo,
+             ${SQL_SITUACAO_CHEFE} AS situacao
+        FROM usuarios u
+       WHERE u.regional_id IS NOT NULL
+         AND u.perfil IN ('chefe_regional', 'coordenador_regional')
+         AND u.desligado_em IS NULL
+       ORDER BY u.id DESC
     `);
 
-    const chefesPorRegional = {};
+    const porRegional = {};
     for (const c of chefesRows || []) {
       const rid = Number(c.regional_id);
-      if (!chefesPorRegional[rid]) chefesPorRegional[rid] = [];
-      chefesPorRegional[rid].push(c);
+      if (!porRegional[rid]) porRegional[rid] = [];
+      porRegional[rid].push(c);
     }
 
-    const regionais = (rows || []).map(r => ({
-      ...r,
-      chefes: chefesPorRegional[Number(r.id)] || [],
-    }));
+    const regionais = (rows || []).map((r) => {
+      const chefes = porRegional[Number(r.id)] || [];
+      const setores = parseSetores(r.tipo);
+      return {
+        ...r,
+        setores: setores.length ? setores : SIGLAS_SETORES_CRE,
+        chefes,
+        resumo_chefes: {
+          ativos: chefes.filter((c) => c.situacao === "ativo").length,
+          pendentes: chefes.filter((c) => c.situacao === "pendente").length,
+          bloqueados: chefes.filter((c) => c.situacao === "bloqueado").length,
+        },
+      };
+    });
 
     return res.json({ ok: true, regionais });
   } catch (err) {
@@ -1228,6 +1498,26 @@ router.get("/regionais", async (req, res) => {
     return res.status(500).json({ ok: false, message: "Erro ao listar regionais." });
   }
 });
+
+async function validarUnicidadeRegional(db, { id = null, nome, codigoCre }) {
+  if (codigoCre) {
+    const [dupCod] = await db.query(
+      `SELECT id, COALESCE(apelido, nome) AS nome FROM regionais
+        WHERE UPPER(codigo_cre) = UPPER(?) AND status <> 'cancelada' AND (? IS NULL OR id <> ?)
+        LIMIT 1`,
+      [codigoCre, id, id]
+    );
+    if (dupCod.length) return `Esta CRE já está cadastrada (${dupCod[0].nome}).`;
+  }
+  const [dupNome] = await db.query(
+    `SELECT id FROM regionais
+      WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) AND status <> 'cancelada' AND (? IS NULL OR id <> ?)
+      LIMIT 1`,
+    [nome, id, id]
+  );
+  if (dupNome.length) return "Já existe uma Regional ativa com este nome.";
+  return null;
+}
 
 // 4.2) CRIAR REGIONAL (CRE)
 // POST /api/plataforma/regionais
@@ -1240,28 +1530,29 @@ router.post("/regionais", async (req, res) => {
     return res.status(400).json({ ok: false, message: "Nome da regional é obrigatório." });
   }
 
-  const apelido    = String(body.apelido || nome).trim();
-  const codigoCre  = body.codigo_cre ? String(body.codigo_cre).trim() : null;
-  const cnpj       = body.cnpj ? String(body.cnpj).trim() : null;
-  const cidade     = body.cidade ? String(body.cidade).trim() : null;
-  const estado     = body.estado ? String(body.estado).trim().toUpperCase().slice(0, 2) : "DF";
-  const endereco   = body.endereco ? String(body.endereco).trim() : null;
-  const origem     = body.origem ? String(body.origem).trim().toLowerCase() : "publica";
-
-  let tipoJson = null;
-  if (Array.isArray(body.tipo) && body.tipo.length > 0) {
-    tipoJson = JSON.stringify(body.tipo.map(t => String(t).trim()).filter(Boolean));
-  }
+  const apelido   = String(body.apelido || nome).trim();
+  const codigoCre = body.codigo_cre ? String(body.codigo_cre).trim().toUpperCase() : null;
+  const cnpj      = body.cnpj ? String(body.cnpj).trim() : null;
+  const cidade    = body.cidade ? String(body.cidade).trim() : null;
+  const estado    = body.estado ? String(body.estado).trim().toUpperCase().slice(0, 2) : "DF";
+  const endereco  = body.endereco ? String(body.endereco).trim() : null;
+  const setoresInformados = normalizarSetores(body.tipo);
+  const setores = setoresInformados.length ? setoresInformados : SIGLAS_SETORES_CRE;
 
   try {
-    await ensureRegionaisSchema(db);
+    await ensureCreGovernancaSchema(db);
+    const dup = await validarUnicidadeRegional(db, { nome, codigoCre });
+    if (dup) return res.status(409).json({ ok: false, message: dup });
+
     const [result] = await db.query(
-      `
-      INSERT INTO regionais (nome, apelido, codigo_cre, cnpj, endereco, cidade, estado, tipo, origem)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-      [nome, apelido, codigoCre, cnpj, endereco, cidade, estado, tipoJson, origem]
+      `INSERT INTO regionais (nome, apelido, codigo_cre, cnpj, endereco, cidade, estado, tipo, origem)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'publica')`,
+      [nome, apelido, codigoCre, cnpj, endereco, cidade, estado, JSON.stringify(setores)]
     );
+
+    await registrarAuditoriaCeo(req, "regional.criar", "regional", result.insertId, {
+      nome, apelido, codigo_cre: codigoCre, setores,
+    });
 
     return res.status(201).json({
       ok: true,
@@ -1286,42 +1577,62 @@ router.put("/regionais/:id", async (req, res) => {
   }
 
   try {
-    await ensureRegionaisSchema(db);
-    const [exists] = await db.query("SELECT id FROM regionais WHERE id = ? LIMIT 1", [id]);
-    if (!exists.length) {
+    await ensureCreGovernancaSchema(db);
+    const [[atual]] = await db.query("SELECT * FROM regionais WHERE id = ? LIMIT 1", [id]);
+    if (!atual) {
       return res.status(404).json({ ok: false, message: "Regional não encontrada." });
     }
 
     const sets = [];
     const vals = [];
+    const nomeFinal = body.nome !== undefined ? String(body.nome).trim() : atual.nome;
+    if (!nomeFinal) return res.status(400).json({ ok: false, message: "Nome não pode ser vazio." });
+    const codigoFinal = body.codigo_cre !== undefined
+      ? (body.codigo_cre ? String(body.codigo_cre).trim().toUpperCase() : null)
+      : atual.codigo_cre;
 
-    if (body.nome !== undefined) {
-      const nome = String(body.nome).trim();
-      if (!nome) return res.status(400).json({ ok: false, message: "Nome não pode ser vazio." });
-      sets.push("nome = ?"); vals.push(nome);
-    }
+    const dup = await validarUnicidadeRegional(db, { id, nome: nomeFinal, codigoCre: codigoFinal });
+    if (dup) return res.status(409).json({ ok: false, message: dup });
+
+    if (body.nome !== undefined)       { sets.push("nome = ?");       vals.push(nomeFinal); }
     if (body.apelido !== undefined)    { sets.push("apelido = ?");    vals.push(String(body.apelido).trim() || null); }
-    if (body.codigo_cre !== undefined) { sets.push("codigo_cre = ?"); vals.push(body.codigo_cre ? String(body.codigo_cre).trim() : null); }
+    if (body.codigo_cre !== undefined) { sets.push("codigo_cre = ?"); vals.push(codigoFinal); }
     if (body.endereco !== undefined)   { sets.push("endereco = ?");   vals.push(body.endereco ? String(body.endereco).trim() : null); }
     if (body.cidade !== undefined)     { sets.push("cidade = ?");     vals.push(body.cidade ? String(body.cidade).trim() : null); }
     if (body.estado !== undefined)     { sets.push("estado = ?");     vals.push(body.estado ? String(body.estado).trim().toUpperCase().slice(0, 2) : null); }
     if (body.cnpj !== undefined)       { sets.push("cnpj = ?");       vals.push(body.cnpj ? String(body.cnpj).trim() : null); }
-    if (body.origem !== undefined)     { sets.push("origem = ?");     vals.push(body.origem ? String(body.origem).trim().toLowerCase() : null); }
-    if (body.tipo !== undefined) {
-      let tipoJson = null;
-      if (Array.isArray(body.tipo) && body.tipo.length > 0) {
-        tipoJson = JSON.stringify(body.tipo.map(t => String(t).trim()).filter(Boolean));
-      }
-      sets.push("tipo = ?"); vals.push(tipoJson);
-    }
+    sets.push("origem = 'publica'");
 
-    if (!sets.length) {
-      return res.status(400).json({ ok: false, message: "Nenhum campo para atualizar." });
+    if (body.tipo !== undefined) {
+      const novos = normalizarSetores(body.tipo);
+      if (!novos.length) {
+        return res.status(400).json({ ok: false, message: "Mantenha ao menos um setor habilitado." });
+      }
+      // Bloqueia desabilitar setor que ainda possui chefe vinculado
+      const [chefes] = await db.query(
+        `SELECT nome, cargo_regional FROM usuarios
+          WHERE regional_id = ? AND perfil IN ('chefe_regional','coordenador_regional') AND desligado_em IS NULL`,
+        [id]
+      );
+      const conflito = (chefes || []).find((c) => {
+        const sigla = CARGOS_SETOR_CRE[c.cargo_regional]?.sigla;
+        return sigla && !novos.includes(sigla);
+      });
+      if (conflito) {
+        const sigla = CARGOS_SETOR_CRE[conflito.cargo_regional].sigla;
+        return res.status(409).json({
+          ok: false,
+          message: `O setor ${sigla} possui o chefe ${conflito.nome} vinculado. Desligue-o antes de desabilitar o setor.`,
+        });
+      }
+      sets.push("tipo = ?");
+      vals.push(JSON.stringify(novos));
     }
 
     vals.push(id);
     await db.query(`UPDATE regionais SET ${sets.join(", ")} WHERE id = ?`, vals);
 
+    await registrarAuditoriaCeo(req, "regional.editar", "regional", id, { alteracoes: body });
     return res.json({ ok: true, message: "Regional atualizada com sucesso." });
   } catch (err) {
     console.error("[PLATAFORMA][EDITAR REGIONAL] erro:", err);
@@ -1346,7 +1657,7 @@ router.patch("/regionais/:id/status", async (req, res) => {
   }
 
   try {
-    await ensureRegionaisSchema(db);
+    await ensureCreGovernancaSchema(db);
     const [rows] = await db.query("SELECT id, status FROM regionais WHERE id = ? LIMIT 1", [id]);
     if (!rows.length) {
       return res.status(404).json({ ok: false, message: "Regional não encontrada." });
@@ -1356,27 +1667,26 @@ router.patch("/regionais/:id/status", async (req, res) => {
     if (atual === novoStatus) {
       return res.json({ ok: true, message: `A regional já está com status '${novoStatus}'.` });
     }
-
     if (atual === "cancelada") {
       return res.status(400).json({ ok: false, message: "Regional cancelada não pode ser reativada. Crie uma nova regional." });
     }
 
     if (novoStatus === "cancelada") {
       const [chefes] = await db.query(
-        `SELECT id, nome FROM usuarios
-         WHERE regional_id = ? AND perfil IN ('chefe_regional','coordenador_regional') AND ativo = 1`,
+        `SELECT nome FROM usuarios
+          WHERE regional_id = ? AND perfil IN ('chefe_regional','coordenador_regional') AND desligado_em IS NULL`,
         [id]
       );
       if (chefes.length > 0) {
-        const nomes = chefes.map(c => c.nome).join(", ");
         return res.status(409).json({
           ok: false,
-          message: `Não é possível cancelar esta regional. Ainda há ${chefes.length} chefe(s) ativo(s) vinculado(s): ${nomes}. Cancele ou desvincule os chefes primeiro (menu Chefes).`,
+          message: `Não é possível cancelar esta regional. Ainda há ${chefes.length} chefe(s) vinculado(s): ${chefes.map((c) => c.nome).join(", ")}. Desligue-os primeiro.`,
         });
       }
     }
 
     await db.query("UPDATE regionais SET status = ? WHERE id = ?", [novoStatus, id]);
+    await registrarAuditoriaCeo(req, `regional.status.${novoStatus}`, "regional", id, { de: atual, para: novoStatus });
     return res.json({ ok: true, message: `Status alterado para '${novoStatus}'.` });
   } catch (err) {
     console.error("[PLATAFORMA][STATUS REGIONAL] erro:", err);
@@ -1384,256 +1694,169 @@ router.patch("/regionais/:id/status", async (req, res) => {
   }
 });
 
-// ======================================================
-// 4.5) VINCULAR CHEFE À REGIONAL + CONVITE (CEO)
+// 4.5) PRÉ-CADASTRAR CHEFE DE SETOR + CONVITE (CEO)
 // POST /api/plataforma/regionais/:regionalId/chefe
-// body: { nome, cpf, email, papel }
-//   papel: "coordenador_regional" | "chefe_unieb" | "chefe_uniplat" | "chefe_unigep" | "chefe_uniae" | "chefe_uniag"
-// ======================================================
+// body: { nome, cpf, email, papel }  — papel: chefe_unieb | chefe_uniplat | chefe_unigep | chefe_uniae | chefe_uniag
 router.post("/regionais/:regionalId/chefe", async (req, res) => {
   const db = req.db;
   const regionalId = Number(req.params.regionalId);
-  const { nome, email, cpf, papel } = req.body || {};
-
-  const cpfLimpo = String(cpf || "").replace(/\D/g, "");
-  const emailNorm = email ? String(email).trim().toLowerCase() : null;
-
   if (!regionalId || Number.isNaN(regionalId)) {
     return res.status(400).json({ ok: false, message: "regionalId inválido." });
   }
-  if (!nome || !cpfLimpo || cpfLimpo.length !== 11) {
-    return res.status(400).json({ ok: false, message: "Informe nome e CPF válido (11 dígitos)." });
-  }
 
-  const papelNorm = String(papel || "coordenador_regional").trim().toLowerCase();
-  const papeisValidos = Object.keys(PAPEIS_REGIONAIS_LABELS);
-  if (!papeisValidos.includes(papelNorm)) {
-    return res.status(400).json({ ok: false, message: `Cargo inválido. Use: ${papeisValidos.join(", ")}` });
-  }
-
+  let conn = null;
   try {
-    await ensureRegionaisSchema(db);
-    const [regRows] = await db.query(
-      "SELECT id, nome, apelido FROM regionais WHERE id = ? LIMIT 1",
-      [regionalId]
-    );
-    if (!regRows.length) {
-      return res.status(404).json({ ok: false, message: "Regional não encontrada." });
+    await ensureCreGovernancaSchema(db);
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+    const resultado = await criarChefeSetor(conn, { regionalId, ...(req.body || {}) });
+    if (resultado.erro) {
+      await conn.query("ROLLBACK");
+      return res.status(resultado.erro.status).json({ ok: false, message: resultado.erro.message });
     }
+    await conn.query("COMMIT");
 
-    // Verifica se já existe um chefe ativo no mesmo cargo nesta regional
-    const [existentes] = await db.query(
-      `SELECT id, nome FROM usuarios
-       WHERE regional_id = ?
-         AND perfil IN ('chefe_regional', 'coordenador_regional')
-         AND COALESCE(cargo_regional, 'coordenador_regional') = ?
-         AND ativo = 1
-       LIMIT 1`,
-      [regionalId, papelNorm]
-    );
-    if (existentes.length) {
-      const labelCargo = PAPEIS_REGIONAIS_LABELS[papelNorm] || "Chefe";
-      return res.status(409).json({
-        ok: false,
-        message: `Esta regional já possui ${labelCargo} ativo(a): ${existentes[0].nome}.`,
-      });
-    }
-
-    const conviteToken = crypto.randomBytes(32).toString("hex");
-    const conviteHash = sha256(conviteToken);
-    const expiraEm = nowPlusHours(72);
-    const senhaProvisoriaHash = await bcrypt.hash(crypto.randomUUID(), 10);
-
-    await db.query("START TRANSACTION");
-
-    const [userIns] = await db.query(
-      `
-      INSERT INTO usuarios (cpf, nome, email, senha_hash, ativo, perfil, escola_id, regional_id, cargo_regional)
-      VALUES (?, ?, ?, ?, 1, 'chefe_regional', 0, ?, ?)
-      `,
-      [
-        cpfLimpo,
-        String(nome).trim().toUpperCase(),
-        emailNorm,
-        senhaProvisoriaHash,
-        regionalId,
-        papelNorm,
-      ]
-    );
-
-    const usuarioId = userIns.insertId;
-
-    await db.query(
-      `
-      INSERT INTO usuarios_convites (usuario_id, token_hash, expira_em)
-      VALUES (?, ?, ?)
-      `,
-      [usuarioId, conviteHash, expiraEm]
-    );
-
-    await db.query("COMMIT");
-
-    const labelPapel = PAPEIS_REGIONAIS_LABELS[papelNorm] || "Chefe Regional";
-
-    return res.status(201).json({
-      ok: true,
-      usuario_id: usuarioId,
+    await registrarAuditoriaCeo(req, "chefe.pre_cadastrar", "usuario", resultado.dados.usuario_id, {
       regional_id: regionalId,
-      papel: papelNorm,
-      papel_label: labelPapel,
-      convite_token: conviteToken,
-      expira_em: expiraEm,
+      papel: resultado.dados.papel,
+      nome: resultado.dados.nome,
+      email: resultado.dados.email,
     });
+
+    return res.status(201).json({ ok: true, ...resultado.dados });
   } catch (err) {
-    try { await db.query("ROLLBACK"); } catch {}
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
     console.error("[PLATAFORMA][CRIAR CHEFE REGIONAL]", err);
-
-    if (err?.code === "ER_DUP_ENTRY") {
-      if (String(err.message).includes("cpf")) {
-        return res.status(409).json({ ok: false, message: "CPF já cadastrado no sistema." });
-      }
-      if (String(err.message).includes("email")) {
-        return res.status(409).json({ ok: false, message: "E-mail já cadastrado no sistema." });
-      }
-    }
-
-    return res.status(500).json({
+    return res.status(err?.code === "ER_DUP_ENTRY" ? 409 : 500).json({
       ok: false,
-      message: "Erro ao vincular chefe regional.",
-      detail: err.message,
+      message: mensagemErroDuplicidade(err, "Erro ao pré-cadastrar chefe de setor."),
     });
+  } finally {
+    liberarConexao(db, conn);
   }
 });
 
-// ======================================================
-// 4.6) LISTAR CHEFES DE REGIONAIS (CEO)
-// GET /api/plataforma/chefes
-// ======================================================
+// 4.6) LISTAR CHEFES DE SETOR (CEO)
+// GET /api/plataforma/chefes?regional_id=
 router.get("/chefes", async (req, res) => {
   const db = req.db;
+  const regionalFiltro = req.query?.regional_id ? Number(req.query.regional_id) : null;
   try {
-    await ensureRegionaisSchema(db);
+    await ensureCreGovernancaSchema(db);
     const [rows] = await db.query(`
       SELECT
-        u.id,
-        u.nome,
-        u.cpf,
-        u.email,
-        u.ativo,
-        u.perfil,
-        u.regional_id,
+        u.id, u.nome, u.cpf, u.email, u.ativo, u.perfil, u.regional_id, u.desligado_em,
         COALESCE(u.cargo_regional, 'coordenador_regional') AS papel,
+        ${SQL_SITUACAO_CHEFE} AS situacao,
         r.nome    AS regional_nome,
         r.apelido AS regional_apelido,
-        r.cidade,
-        r.estado,
-        r.tipo    AS regional_tipo,
+        r.cidade, r.estado,
         c.usado_em  AS convite_usado_em,
         c.expira_em AS convite_expira_em
       FROM usuarios u
       LEFT JOIN regionais r ON r.id = u.regional_id
       LEFT JOIN (
         SELECT uc.usuario_id, uc.usado_em, uc.expira_em
-        FROM usuarios_convites uc
-        INNER JOIN (
-          SELECT usuario_id, MAX(id) AS max_id
-          FROM usuarios_convites
-          GROUP BY usuario_id
-        ) latest ON uc.id = latest.max_id
+          FROM usuarios_convites uc
+          INNER JOIN (
+            SELECT usuario_id, MAX(id) AS max_id FROM usuarios_convites GROUP BY usuario_id
+          ) latest ON uc.id = latest.max_id
       ) c ON c.usuario_id = u.id
       WHERE u.perfil IN ('chefe_regional', 'coordenador_regional')
-      ORDER BY COALESCE(u.regional_id, 999999) DESC, u.id DESC
-      LIMIT 500
-    `);
-    return res.json({ ok: true, chefes: rows || [] });
+        AND (? IS NULL OR u.regional_id = ?)
+      ORDER BY (u.desligado_em IS NOT NULL) ASC, u.regional_id ASC, u.cargo_regional ASC, u.id DESC
+      LIMIT 1000
+    `, [regionalFiltro, regionalFiltro]);
+
+    const chefes = (rows || []).map((c) => ({
+      ...c,
+      papel_label: labelCargoRegional(c.papel),
+      setor_sigla: CARGOS_SETOR_CRE[c.papel]?.sigla || "GABINETE",
+      convite_expirado: c.situacao === "pendente" && c.convite_expira_em && new Date(c.convite_expira_em) < new Date(),
+    }));
+
+    return res.json({ ok: true, chefes });
   } catch (err) {
     console.error("[PLATAFORMA][LISTAR CHEFES] erro:", err);
     return res.status(500).json({ ok: false, message: "Erro ao listar chefes." });
   }
 });
 
-// ======================================================
-// 4.6.1) REGENERAR CÓDIGO DE ACESSO DO CHEFE (CEO)
+async function carregarChefe(db, id) {
+  const [[row]] = await db.query(
+    `SELECT u.id, u.nome, u.email, u.cpf, u.ativo, u.regional_id, u.cargo_regional, u.desligado_em,
+            ${SQL_SITUACAO_CHEFE} AS situacao
+       FROM usuarios u
+      WHERE u.id = ? AND u.perfil IN ('chefe_regional','coordenador_regional')
+      LIMIT 1`,
+    [id]
+  );
+  return row || null;
+}
+
+// 4.6.1) REGENERAR LINK DE ATIVAÇÃO (CEO)
 // POST /api/plataforma/chefes/:id/regenerar-codigo
-// ======================================================
 router.post("/chefes/:id/regenerar-codigo", async (req, res) => {
   const db = req.db;
   const id = Number(req.params.id);
-
   if (!id || Number.isNaN(id)) {
     return res.status(400).json({ ok: false, message: "ID inválido." });
   }
 
   try {
-    await ensureRegionaisSchema(db);
-    const [uRows] = await db.query(
-      "SELECT id, nome, perfil, ativo FROM usuarios WHERE id = ? AND perfil IN ('chefe_regional','coordenador_regional') LIMIT 1",
-      [id]
-    );
-    if (!uRows.length) {
-      return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
-    }
-
-    const [convUsado] = await db.query(
-      "SELECT id FROM usuarios_convites WHERE usuario_id = ? AND usado_em IS NOT NULL LIMIT 1",
-      [id]
-    );
-    if (convUsado.length) {
+    await ensureCreGovernancaSchema(db);
+    const chefe = await carregarChefe(db, id);
+    if (!chefe) return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    if (chefe.situacao !== "pendente") {
       return res.status(409).json({
         ok: false,
-        message: "Este chefe já finalizou o cadastro. Não é possível gerar novo código.",
+        message: chefe.situacao === "desligado"
+          ? "Este chefe foi desligado. Pré-cadastre um novo titular."
+          : "Este chefe já ativou a conta. Não é possível gerar novo link.",
       });
+    }
+    if (!emailValido(chefe.email)) {
+      return res.status(400).json({ ok: false, message: "Cadastre o e-mail do chefe (Editar) antes de gerar o link." });
     }
 
     await db.query(
       "UPDATE usuarios_convites SET expira_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL AND expira_em > NOW()",
       [id]
     );
+    const { conviteToken, expiraEm } = await gerarConviteChefe(db, id);
 
-    const conviteToken = crypto.randomBytes(32).toString("hex");
-    const conviteHash = sha256(conviteToken);
-    const expiraEm = nowPlusHours(72);
-
-    await db.query(
-      "INSERT INTO usuarios_convites (usuario_id, token_hash, expira_em) VALUES (?, ?, ?)",
-      [id, conviteHash, expiraEm]
-    );
+    await registrarAuditoriaCeo(req, "chefe.regenerar_link", "usuario", id, { regional_id: chefe.regional_id });
 
     return res.status(201).json({
       ok: true,
-      message: "Novo código de acesso gerado com sucesso.",
+      message: "Novo link de ativação gerado com sucesso.",
       convite_token: conviteToken,
       expira_em: expiraEm,
-      chefe_nome: uRows[0].nome,
+      chefe_nome: chefe.nome,
+      email: chefe.email,
     });
   } catch (err) {
     console.error("[PLATAFORMA][REGENERAR CÓDIGO CHEFE] erro:", err);
-    return res.status(500).json({ ok: false, message: "Erro ao regenerar código.", detail: err?.message });
+    return res.status(500).json({ ok: false, message: "Erro ao regenerar link.", detail: err?.message });
   }
 });
 
-// ======================================================
 // 4.7) EDITAR CHEFE (CEO)
-// PUT /api/plataforma/chefes/:id
-// body: { nome, email, papel }
-// ======================================================
+// PUT /api/plataforma/chefes/:id   body: { nome, email }
 router.put("/chefes/:id", async (req, res) => {
   const db = req.db;
   const id = Number(req.params.id);
   const body = req.body || {};
-
   if (!id || Number.isNaN(id)) {
     return res.status(400).json({ ok: false, message: "ID inválido." });
   }
 
   try {
-    await ensureRegionaisSchema(db);
-    const [exists] = await db.query(
-      "SELECT id, perfil FROM usuarios WHERE id = ? AND perfil IN ('chefe_regional','coordenador_regional') LIMIT 1",
-      [id]
-    );
-    if (!exists.length) {
-      return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    await ensureCreGovernancaSchema(db);
+    const chefe = await carregarChefe(db, id);
+    if (!chefe) return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    if (chefe.situacao === "desligado") {
+      return res.status(409).json({ ok: false, message: "Chefe desligado não pode ser editado." });
     }
 
     const sets = [];
@@ -1644,15 +1867,35 @@ router.put("/chefes/:id", async (req, res) => {
       if (!nome) return res.status(400).json({ ok: false, message: "Nome não pode ser vazio." });
       sets.push("nome = ?"); vals.push(nome.toUpperCase());
     }
+
     if (body.email !== undefined) {
-      sets.push("email = ?");
-      vals.push(body.email ? String(body.email).trim().toLowerCase() : null);
-    }
-    if (body.papel !== undefined) {
-      const papelNorm = String(body.papel).trim().toLowerCase();
-      if (PAPEIS_REGIONAIS_LABELS[papelNorm]) {
-        sets.push("cargo_regional = ?");
-        vals.push(papelNorm);
+      const emailNorm = String(body.email || "").trim().toLowerCase();
+      if (emailNorm !== String(chefe.email || "").toLowerCase()) {
+        if (chefe.situacao !== "pendente") {
+          return res.status(409).json({
+            ok: false,
+            message: "O e-mail é o login de uma conta já ativada e não pode ser alterado pelo CEO.",
+          });
+        }
+        if (!emailValido(emailNorm)) {
+          return res.status(400).json({ ok: false, message: "E-mail inválido." });
+        }
+        const [emailEmUso] = await db.query(
+          `SELECT id FROM usuarios
+            WHERE LOWER(email) = ? AND id <> ?
+              AND perfil IN ('chefe_regional','coordenador_regional') AND desligado_em IS NULL
+            LIMIT 1`,
+          [emailNorm, id]
+        );
+        if (emailEmUso.length) {
+          return res.status(409).json({ ok: false, message: "Este e-mail já pertence a outro chefe." });
+        }
+        sets.push("email = ?"); vals.push(emailNorm);
+        // O link anterior foi emitido para o e-mail antigo: invalida-o
+        await db.query(
+          "UPDATE usuarios_convites SET expira_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL AND expira_em > NOW()",
+          [id]
+        );
       }
     }
 
@@ -1662,112 +1905,225 @@ router.put("/chefes/:id", async (req, res) => {
 
     vals.push(id);
     await db.query(`UPDATE usuarios SET ${sets.join(", ")} WHERE id = ?`, vals);
-
-    return res.json({ ok: true, message: "Chefe atualizado com sucesso." });
-  } catch (err) {
-    console.error("[PLATAFORMA][EDITAR CHEFE] erro:", err);
-    if (err?.code === "ER_DUP_ENTRY" && String(err.message).includes("email")) {
-      return res.status(409).json({ ok: false, message: "E-mail já cadastrado." });
-    }
-    return res.status(500).json({ ok: false, message: "Erro ao editar chefe.", detail: err?.message });
-  }
-});
-
-// ======================================================
-// 4.8) ALTERAR STATUS DO CHEFE (CEO)
-// PATCH /api/plataforma/chefes/:id/status
-// body: { status: "ativo" | "bloqueado" | "cancelado" }
-// ======================================================
-router.patch("/chefes/:id/status", async (req, res) => {
-  const db = req.db;
-  const id = Number(req.params.id);
-  const novoStatus = String(req.body?.status || "").trim().toLowerCase();
-
-  if (!id || Number.isNaN(id)) {
-    return res.status(400).json({ ok: false, message: "ID inválido." });
-  }
-
-  const statusValidos = ["ativo", "bloqueado", "cancelado"];
-  if (!statusValidos.includes(novoStatus)) {
-    return res.status(400).json({ ok: false, message: `Status inválido. Use: ${statusValidos.join(", ")}` });
-  }
-
-  try {
-    await ensureRegionaisSchema(db);
-    const [rows] = await db.query(
-      "SELECT id, ativo FROM usuarios WHERE id = ? AND perfil IN ('chefe_regional','coordenador_regional') LIMIT 1",
-      [id]
-    );
-    if (!rows.length) {
-      return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
-    }
-
-    if (novoStatus === "ativo") {
-      await db.query("UPDATE usuarios SET ativo = 1 WHERE id = ?", [id]);
-      return res.json({ ok: true, message: "Chefe reativado." });
-    }
-
-    if (novoStatus === "bloqueado" || novoStatus === "cancelado") {
-      await db.query("UPDATE usuarios SET ativo = 0 WHERE id = ?", [id]);
-      return res.json({
-        ok: true,
-        message: novoStatus === "bloqueado" ? "Chefe bloqueado." : "Chefe cancelado com sucesso.",
-      });
-    }
-  } catch (err) {
-    console.error("[PLATAFORMA][STATUS CHEFE] erro:", err);
-    return res.status(500).json({ ok: false, message: "Erro ao alterar status.", detail: err?.message });
-  }
-});
-
-// ======================================================
-// 4.9) EXCLUIR CHEFE (CEO)
-// DELETE /api/plataforma/chefes/:id
-// ======================================================
-router.delete("/chefes/:id", async (req, res) => {
-  const db = req.db;
-  const id = Number(req.params.id);
-
-  if (!id || Number.isNaN(id)) {
-    return res.status(400).json({ ok: false, message: "ID inválido." });
-  }
-
-  try {
-    await ensureRegionaisSchema(db);
-    const [rows] = await db.query(
-      "SELECT id, nome, ativo FROM usuarios WHERE id = ? AND perfil IN ('chefe_regional','coordenador_regional') LIMIT 1",
-      [id]
-    );
-    if (!rows.length) {
-      return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
-    }
-
-    const chefe = rows[0];
-    if (Number(chefe.ativo) === 1) {
-      return res.status(409).json({
-        ok: false,
-        message: "Não é possível excluir um chefe ativo. Desative-o primeiro.",
-      });
-    }
-
-    await db.query("START TRANSACTION");
-    await db.query("DELETE FROM otp_codes WHERE usuario_id = ?", [id]);
-    await db.query("DELETE FROM usuarios_convites WHERE usuario_id = ?", [id]);
-    await db.query("DELETE FROM usuarios WHERE id = ?", [id]);
-    await db.query("COMMIT");
+    await registrarAuditoriaCeo(req, "chefe.editar", "usuario", id, { alteracoes: body });
 
     return res.json({
       ok: true,
-      message: `Chefe "${chefe.nome}" excluído permanentemente.`,
+      message: body.email !== undefined && chefe.situacao === "pendente"
+        ? "Chefe atualizado. Gere um novo link de ativação para o e-mail informado."
+        : "Chefe atualizado com sucesso.",
     });
   } catch (err) {
-    try { await db.query("ROLLBACK"); } catch {}
-    console.error("[PLATAFORMA][EXCLUIR CHEFE] erro:", err);
-    return res.status(500).json({
+    console.error("[PLATAFORMA][EDITAR CHEFE] erro:", err);
+    return res.status(err?.code === "ER_DUP_ENTRY" ? 409 : 500).json({
       ok: false,
-      message: "Erro ao excluir chefe.",
-      detail: err?.message,
+      message: mensagemErroDuplicidade(err, "Erro ao editar chefe."),
     });
+  }
+});
+
+async function desligarChefeNaConexao(conn, id) {
+  await conn.query("UPDATE usuarios SET ativo = 0, desligado_em = NOW() WHERE id = ?", [id]);
+  await conn.query(
+    "UPDATE usuarios_convites SET expira_em = NOW() WHERE usuario_id = ? AND usado_em IS NULL AND expira_em > NOW()",
+    [id]
+  );
+  try { await conn.query("DELETE FROM dispositivos_confiados WHERE usuario_id = ?", [id]); } catch {}
+  try { await conn.query("DELETE FROM otp_codes WHERE usuario_id = ?", [id]); } catch {}
+}
+
+// 4.8) ALTERAR SITUAÇÃO DO CHEFE (CEO)
+// PATCH /api/plataforma/chefes/:id/status
+// body: { status: "ativo" (reativar) | "bloqueado" | "desligado" }  — "cancelado" aceito como sinônimo de desligado
+router.patch("/chefes/:id/status", async (req, res) => {
+  const db = req.db;
+  const id = Number(req.params.id);
+  let novoStatus = String(req.body?.status || "").trim().toLowerCase();
+  if (novoStatus === "cancelado") novoStatus = "desligado";
+
+  if (!id || Number.isNaN(id)) {
+    return res.status(400).json({ ok: false, message: "ID inválido." });
+  }
+  if (!["ativo", "bloqueado", "desligado"].includes(novoStatus)) {
+    return res.status(400).json({ ok: false, message: "Status inválido. Use: ativo, bloqueado ou desligado." });
+  }
+
+  let conn = null;
+  try {
+    await ensureCreGovernancaSchema(db);
+    const chefe = await carregarChefe(db, id);
+    if (!chefe) return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    if (chefe.situacao === "desligado") {
+      return res.status(409).json({ ok: false, message: "Chefe desligado não pode ter a situação alterada." });
+    }
+
+    if (novoStatus === "ativo") {
+      if (chefe.situacao !== "bloqueado") {
+        return res.status(409).json({
+          ok: false,
+          message: chefe.situacao === "pendente"
+            ? "Este chefe ainda não ativou a conta pelo link de convite."
+            : "Este chefe já está ativo.",
+        });
+      }
+      await db.query("UPDATE usuarios SET ativo = 1 WHERE id = ?", [id]);
+      await registrarAuditoriaCeo(req, "chefe.reativar", "usuario", id, { regional_id: chefe.regional_id });
+      return res.json({ ok: true, message: "Chefe reativado." });
+    }
+
+    if (novoStatus === "bloqueado") {
+      if (chefe.situacao !== "ativo") {
+        return res.status(409).json({ ok: false, message: "Apenas chefes com conta ativa podem ser bloqueados." });
+      }
+      await db.query("UPDATE usuarios SET ativo = 0 WHERE id = ?", [id]);
+      try { await db.query("DELETE FROM dispositivos_confiados WHERE usuario_id = ?", [id]); } catch {}
+      await registrarAuditoriaCeo(req, "chefe.bloquear", "usuario", id, { regional_id: chefe.regional_id });
+      return res.json({ ok: true, message: "Chefe bloqueado temporariamente." });
+    }
+
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+    await desligarChefeNaConexao(conn, id);
+    await conn.query("COMMIT");
+    await registrarAuditoriaCeo(req, "chefe.desligar", "usuario", id, {
+      regional_id: chefe.regional_id, cargo: chefe.cargo_regional, situacao_anterior: chefe.situacao,
+    });
+    return res.json({ ok: true, message: "Chefe desligado. O setor está livre para um novo titular." });
+  } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
+    console.error("[PLATAFORMA][STATUS CHEFE] erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao alterar situação.", detail: err?.message });
+  } finally {
+    liberarConexao(db, conn);
+  }
+});
+
+// 4.8.1) SUBSTITUIR CHEFE (ATÔMICO) — desliga o titular e pré-cadastra o substituto na mesma transação
+// POST /api/plataforma/chefes/:id/substituir   body: { nome, cpf, email }
+router.post("/chefes/:id/substituir", async (req, res) => {
+  const db = req.db;
+  const id = Number(req.params.id);
+  if (!id || Number.isNaN(id)) {
+    return res.status(400).json({ ok: false, message: "ID inválido." });
+  }
+
+  let conn = null;
+  try {
+    await ensureCreGovernancaSchema(db);
+    const chefe = await carregarChefe(db, id);
+    if (!chefe) return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    if (chefe.situacao === "desligado") {
+      return res.status(409).json({ ok: false, message: "Este chefe já foi desligado." });
+    }
+    if (!CARGOS_SETOR_CRE[chefe.cargo_regional]) {
+      return res.status(400).json({
+        ok: false,
+        message: "Cargo legado (Coordenação Geral) não é mais cadastrado. Desligue este registro.",
+      });
+    }
+
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+    await desligarChefeNaConexao(conn, id);
+    const resultado = await criarChefeSetor(conn, {
+      regionalId: chefe.regional_id,
+      nome: req.body?.nome,
+      cpf: req.body?.cpf,
+      email: req.body?.email,
+      papel: chefe.cargo_regional,
+    });
+    if (resultado.erro) {
+      await conn.query("ROLLBACK");
+      return res.status(resultado.erro.status).json({ ok: false, message: resultado.erro.message });
+    }
+    await conn.query("COMMIT");
+
+    await registrarAuditoriaCeo(req, "chefe.substituir", "usuario", resultado.dados.usuario_id, {
+      substituido_id: id,
+      regional_id: chefe.regional_id,
+      papel: chefe.cargo_regional,
+      novo_nome: resultado.dados.nome,
+      novo_email: resultado.dados.email,
+    });
+
+    return res.status(201).json({ ok: true, substituido_id: id, ...resultado.dados });
+  } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
+    console.error("[PLATAFORMA][SUBSTITUIR CHEFE] erro:", err);
+    return res.status(err?.code === "ER_DUP_ENTRY" ? 409 : 500).json({
+      ok: false,
+      message: mensagemErroDuplicidade(err, "Erro ao substituir chefe."),
+    });
+  } finally {
+    liberarConexao(db, conn);
+  }
+});
+
+// 4.9) EXCLUIR PRÉ-CADASTRO (somente convites nunca ativados)
+// DELETE /api/plataforma/chefes/:id
+router.delete("/chefes/:id", async (req, res) => {
+  const db = req.db;
+  const id = Number(req.params.id);
+  if (!id || Number.isNaN(id)) {
+    return res.status(400).json({ ok: false, message: "ID inválido." });
+  }
+
+  let conn = null;
+  try {
+    await ensureCreGovernancaSchema(db);
+    const chefe = await carregarChefe(db, id);
+    if (!chefe) return res.status(404).json({ ok: false, message: "Chefe não encontrado." });
+    if (chefe.situacao !== "pendente") {
+      return res.status(409).json({
+        ok: false,
+        message: "Somente pré-cadastros que nunca foram ativados podem ser excluídos. Para os demais, use \"Desligar\" (preserva o histórico).",
+      });
+    }
+
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+    await conn.query("DELETE FROM otp_codes WHERE usuario_id = ?", [id]);
+    await conn.query("DELETE FROM usuarios_convites WHERE usuario_id = ?", [id]);
+    await conn.query("DELETE FROM usuarios WHERE id = ?", [id]);
+    await conn.query("COMMIT");
+
+    await registrarAuditoriaCeo(req, "chefe.excluir_pre_cadastro", "usuario", id, {
+      regional_id: chefe.regional_id, nome: chefe.nome, email: chefe.email, cargo: chefe.cargo_regional,
+    });
+
+    return res.json({ ok: true, message: `Pré-cadastro de "${chefe.nome}" excluído.` });
+  } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
+    console.error("[PLATAFORMA][EXCLUIR CHEFE] erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao excluir pré-cadastro.", detail: err?.message });
+  } finally {
+    liberarConexao(db, conn);
+  }
+});
+
+// 4.10) TRILHA DE AUDITORIA DA REGIONAL (CEO)
+// GET /api/plataforma/regionais/:id/auditoria
+router.get("/regionais/:id/auditoria", async (req, res) => {
+  const db = req.db;
+  const id = Number(req.params.id);
+  if (!id || Number.isNaN(id)) {
+    return res.status(400).json({ ok: false, message: "ID inválido." });
+  }
+  try {
+    await ensureCreGovernancaSchema(db);
+    const [rows] = await db.query(
+      `SELECT id, ator_nome, acao, entidade, entidade_id, detalhes, criado_em
+         FROM plataforma_auditoria
+        WHERE (entidade = 'regional' AND entidade_id = ?)
+           OR (entidade = 'usuario' AND JSON_EXTRACT(detalhes, '$.regional_id') = ?)
+        ORDER BY id DESC
+        LIMIT 100`,
+      [id, id]
+    );
+    return res.json({ ok: true, eventos: rows || [] });
+  } catch (err) {
+    console.error("[PLATAFORMA][AUDITORIA REGIONAL] erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar auditoria." });
   }
 });
 
