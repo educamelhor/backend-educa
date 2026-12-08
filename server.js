@@ -391,6 +391,7 @@ app.use(
       "x-perfil",
       "x-request-id",
       "x-worker-token",
+      "asaas-access-token",
     ],
     optionsSuccessStatus: 204,
   })
