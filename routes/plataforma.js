@@ -151,7 +151,7 @@ router.get("/escolas", async (req, res) => {
       FROM escolas e
       LEFT JOIN regionais r ON r.id = e.regional_id
       ORDER BY e.id DESC
-      LIMIT 200
+      LIMIT 1000
       `
     );
 
@@ -2124,6 +2124,102 @@ router.get("/regionais/:id/auditoria", async (req, res) => {
   } catch (err) {
     console.error("[PLATAFORMA][AUDITORIA REGIONAL] erro:", err);
     return res.status(500).json({ ok: false, message: "Erro ao carregar auditoria." });
+  }
+});
+
+
+// 4.11) VINCULAR / DESVINCULAR ESCOLAS PÚBLICAS EM LOTE A UMA REGIONAL (CEO)
+// PUT /api/plataforma/regionais/:id/escolas
+// body: { vincular_ids: number[], desvincular_ids: number[] }
+router.put("/regionais/:id/escolas", async (req, res) => {
+  const db = req.db;
+  const regionalId = Number(req.params.id);
+  if (!regionalId || Number.isNaN(regionalId)) {
+    return res.status(400).json({ ok: false, message: "ID da Regional inválido." });
+  }
+
+  const vincularIds = Array.isArray(req.body?.vincular_ids)
+    ? [...new Set(req.body.vincular_ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))]
+    : [];
+  const desvincularIds = Array.isArray(req.body?.desvincular_ids)
+    ? [...new Set(req.body.desvincular_ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))]
+    : [];
+
+  if (vincularIds.length === 0 && desvincularIds.length === 0) {
+    return res.status(400).json({ ok: false, message: "Nenhuma alteração de vínculo informada." });
+  }
+
+  let conn = null;
+  try {
+    await ensureCreGovernancaSchema(db);
+    const [[reg]] = await db.query(
+      "SELECT id, nome, apelido, status FROM regionais WHERE id = ? LIMIT 1",
+      [regionalId]
+    );
+    if (!reg) {
+      return res.status(404).json({ ok: false, message: "Regional não encontrada." });
+    }
+    if (String(reg.status || "ativa") === "cancelada") {
+      return res.status(400).json({ ok: false, message: "Não é possível vincular escolas a uma Regional cancelada." });
+    }
+
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+
+    let vinculadas = 0;
+    let desvinculadas = 0;
+
+    if (vincularIds.length > 0) {
+      const ph = vincularIds.map(() => "?").join(", ");
+      const [updVinc] = await conn.query(
+        `UPDATE escolas
+            SET regional_id = ?
+          WHERE id IN (${ph})
+            AND COALESCE(NULLIF(LOWER(TRIM(origem)), ''), 'publica') <> 'particular'`,
+        [regionalId, ...vincularIds]
+      );
+      vinculadas = Number(updVinc?.affectedRows || 0);
+    }
+
+    if (desvincularIds.length > 0) {
+      const ph = desvincularIds.map(() => "?").join(", ");
+      const [updDesv] = await conn.query(
+        `UPDATE escolas
+            SET regional_id = NULL
+          WHERE id IN (${ph})
+            AND regional_id = ?`,
+        [...desvincularIds, regionalId]
+      );
+      desvinculadas = Number(updDesv?.affectedRows || 0);
+    }
+
+    const [[cntRow]] = await conn.query(
+      "SELECT COUNT(*) AS total FROM escolas WHERE regional_id = ?",
+      [regionalId]
+    );
+    await conn.query("COMMIT");
+
+    await registrarAuditoriaCeo(req, "regional.vincular_escolas", "regional", regionalId, {
+      vincular_ids: vincularIds,
+      desvincular_ids: desvincularIds,
+      vinculadas,
+      desvinculadas,
+    });
+
+    return res.json({
+      ok: true,
+      regional_id: regionalId,
+      vinculadas,
+      desvinculadas,
+      total_escolas: Number(cntRow?.total || 0),
+      message: `Vínculos atualizados com sucesso na ${reg.apelido || reg.nome}.`,
+    });
+  } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
+    console.error("[PLATAFORMA][VINCULAR ESCOLAS REGIONAL] erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao atualizar vínculos de escolas.", detail: err?.message });
+  } finally {
+    liberarConexao(db, conn);
   }
 });
 
