@@ -429,10 +429,20 @@ router.put("/:id", async (req, res) => {
     const possuiVinculosOMR = totalArquivosExistentes > 0 || totalRespostasExistentes > 0;
     const temLoteLiberado = (Number(contagem?.lotes_liberados) || 0) > 0;
 
-    // Bloquear edição após exportação das notas (exceto ajuste de gabarito oficial quando turma foi liberada para re-correção)
-    if (atual.status === "notas_importadas" && !temLoteLiberado) {
+    const confirmarReabertura = Boolean(req.body?.confirmar_reabertura);
+    const exigirNovaCorrecao = req.body?.exigir_nova_correcao !== false;
+    const estornarDiario = req.body?.estornar_diario !== false;
+
+    // Bloquear edição após exportação das notas, EXCETO quando o gestor confirmar explicitamente a reabertura governada
+    // (ou quando uma turma específica foi liberada para re-correção)
+    if (atual.status === "notas_importadas" && !temLoteLiberado && !confirmarReabertura) {
       return res.status(409).json({
-        error: "As notas desta avaliação já foram exportadas para o Diário. Não é permitido editar configurações.",
+        error: "As notas desta avaliação já foram exportadas para o Diário dos Professores.",
+        codigo: "NOTAS_JA_EXPORTADAS",
+        detalhe: "Para alterar disciplinas, nota total ou gabarito oficial de uma avaliação já exportada, confirme a reabertura da avaliação (com estorno automático no Diário e novo ciclo de correção/exportação).",
+        total_arquivos: totalArquivosExistentes,
+        total_respostas: totalRespostasExistentes,
+        disciplinas_atuais: safeJson(atual.disciplinas_config) || [],
       });
     }
 
@@ -547,18 +557,26 @@ router.put("/:id", async (req, res) => {
       params.push(turmas_ids ? JSON.stringify(turmas_ids) : null);
     }
     if (turno !== undefined) { sets.push("turno = ?"); params.push(turno); }
-    if (status !== undefined) { sets.push("status = ?"); params.push(status); }
     if (req.body.data_aplicacao !== undefined) {
       sets.push("data_aplicacao = ?");
       params.push(req.body.data_aplicacao || null);
     }
 
-    // Auto-update status when gabarito_oficial is set (preservando 'em_correcao' se já estiver em andamento)
-    if (gabarito_oficial && !status && atual.status === "rascunho") {
-      if (Array.isArray(gabarito_oficial) && gabarito_oficial.length > 0) {
-        sets.push("status = ?");
-        params.push("publicada");
-      }
+    // Determinar se haverá gabarito oficial preenchido após esta edição
+    const gabFinalCheck = gabarito_oficial !== undefined ? gabarito_oficial : safeJson(atual.gabarito_oficial);
+    const temGabOficialFinal = Array.isArray(gabFinalCheck) && gabFinalCheck.length > 0;
+
+    if (confirmarReabertura && atual.status === "notas_importadas") {
+      // Ao reabrir uma avaliação exportada, retorna o status para 'publicada' (visível p/ correção e nova exportação)
+      sets.push("status = ?");
+      params.push(temGabOficialFinal ? "publicada" : "rascunho");
+    } else if (status !== undefined) {
+      sets.push("status = ?");
+      params.push(status);
+    } else if (gabarito_oficial && atual.status === "rascunho" && temGabOficialFinal) {
+      // Auto-update status when gabarito_oficial is set
+      sets.push("status = ?");
+      params.push("publicada");
     }
 
     if (sets.length === 0) {
@@ -572,17 +590,81 @@ router.put("/:id", async (req, res) => {
       gabarito_oficial !== undefined
     );
 
+    let resumoEstorno = null;
+    let totalArquivosReabertos = 0;
+
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+
+      // 1) Se estava com notas exportadas e o gestor confirmou reabertura, estornar/restaurar notas antigas no Diário ANTES de gravar a nova disciplina
+      if (atual.status === "notas_importadas" && confirmarReabertura && estornarDiario) {
+        resumoEstorno = await estornarNotasDiarioDaAvaliacao(conn, atual, escola_id);
+        console.log(
+          `[gabarito] PUT #${id} (reabertura): estorno no Diário concluído -> ` +
+          `${resumoEstorno.removidas} nota(s) removida(s), ${resumoEstorno.restauradas} restaurada(s) de outra avaliação.`
+        );
+      }
+
+      // 2) Atualizar dados da avaliação
       params.push(id, escola_id);
       await conn.query(
         `UPDATE gabarito_avaliacoes SET ${sets.join(", ")} WHERE id = ? AND escola_id = ?`,
         params
       );
 
-      if (precisaRecalcularNotas) {
+      // 3) Se o gestor optou por exigir nova correção (padrão na reabertura pós-erro), preserva 100% das folhas escaneadas
+      //    e alunos identificados, voltando folhas 'corrigido' -> 'identificado' e limpando gabarito_respostas p/ novo ciclo limpo
+      if (confirmarReabertura && exigirNovaCorrecao && possuiVinculosOMR) {
+        const [updArqs] = await conn.query(
+          `UPDATE gabarito_arquivos ga
+           JOIN gabarito_lotes gl ON gl.id = ga.lote_id
+           SET ga.status = 'identificado',
+               ga.acertos = NULL,
+               ga.nota = NULL,
+               ga.corrigido_em = NULL,
+               ga.corrigido_por = NULL
+           WHERE gl.avaliacao_id = ? AND gl.escola_id = ? AND ga.status = 'corrigido'`,
+          [id, escola_id]
+        );
+        totalArquivosReabertos = updArqs.affectedRows || 0;
+
+        // Remover respostas regulares antigas (mantendo apenas eventuais registros 'anulado' por cola com nota 0)
+        try {
+          await conn.query(
+            `DELETE FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ? AND (status IS NULL OR status != 'anulado')`,
+            [id, escola_id]
+          );
+        } catch {
+          await conn.query(
+            `DELETE FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ?`,
+            [id, escola_id]
+          );
+        }
+
+        // Sincronizar lotes para 'em_correcao' (ou 'finalizado' apenas se 100% anulados/ausentes) e limpar trava liberado_correcao
+        await conn.query(
+          `UPDATE gabarito_lotes gl
+           SET gl.total_corrigidos = 0,
+               gl.liberado_correcao = 0,
+               gl.status = CASE
+                 WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id) = 0 THEN 'pendente'
+                 WHEN (SELECT COUNT(*) FROM gabarito_arquivos ga WHERE ga.lote_id = gl.id AND ga.status NOT IN ('corrigido', 'anulado', 'ausente')) = 0 THEN 'finalizado'
+                 ELSE 'em_correcao'
+               END,
+               gl.updated_at = CURRENT_TIMESTAMP
+           WHERE gl.avaliacao_id = ? AND gl.escola_id = ?`,
+          [id, escola_id]
+        );
+        console.log(`[gabarito] PUT #${id}: ${totalArquivosReabertos} gabarito(s) reaberto(s) para nova correção e nova exportação.`);
+      } else if (precisaRecalcularNotas || (confirmarReabertura && !exigirNovaCorrecao && totalRespostasExistentes > 0)) {
         const rec = await recalcularRespostasEmLote(conn, id, escola_id);
+        if (confirmarReabertura) {
+          await conn.query(
+            `UPDATE gabarito_lotes SET liberado_correcao = 0 WHERE avaliacao_id = ? AND escola_id = ?`,
+            [id, escola_id]
+          );
+        }
         console.log(`[gabarito] PUT #${id}: recalculou ${rec.totalAtualizados} resposta(s) após edição.`);
       }
 
@@ -645,6 +727,14 @@ router.put("/:id", async (req, res) => {
       gabarito_oficial: safeJson(r.gabarito_oficial),
       disciplinas_config: safeJson(r.disciplinas_config),
       turmas_ids: safeJson(r.turmas_ids),
+      resumo_reabertura: confirmarReabertura
+        ? {
+            reaberta: true,
+            exigiu_nova_correcao: exigirNovaCorrecao,
+            arquivos_reabertos: totalArquivosReabertos,
+            estorno_diario: resumoEstorno,
+          }
+        : undefined,
     });
   } catch (err) {
     console.error("Erro ao atualizar avaliação:", err);
@@ -659,28 +749,79 @@ router.delete("/:id", async (req, res) => {
     await conn.beginTransaction();
     const { escola_id } = req.user;
     const { id } = req.params;
+    const confirmarEstorno =
+      req.query?.confirmar_estorno === "1" ||
+      req.query?.confirmar_estorno === "true" ||
+      Boolean(req.body?.confirmar_estorno);
 
-    // Verificar se a avaliação existe
+    // Verificar se a avaliação existe + obter status e disciplinas p/ governança
     const [existing] = await conn.query(
-      "SELECT id FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
+      "SELECT * FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
       [id, escola_id]
     );
     if (existing.length === 0) {
       await conn.rollback(); conn.release();
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
+    const av = existing[0];
 
-    // 1. Buscar lotes vinculados
+    // 1. Buscar lotes vinculados e contadores
     const [lotes] = await conn.query(
       "SELECT id FROM gabarito_lotes WHERE avaliacao_id = ? AND escola_id = ?",
       [id, escola_id]
     );
-    const loteIds = lotes.map(l => l.id);
+    const loteIds = lotes.map((l) => l.id);
 
-    // 2. Excluir arquivos dos lotes
+    let arquivosDoLote = [];
+    if (loteIds.length > 0) {
+      const [arqs] = await conn.query(
+        `SELECT id, arquivo_path FROM gabarito_arquivos WHERE lote_id IN (${loteIds.map(() => "?").join(",")})`,
+        loteIds
+      );
+      arquivosDoLote = arqs;
+    }
+
+    const [[{ total_respostas: totalRespostas }]] = await conn.query(
+      "SELECT COUNT(*) AS total_respostas FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ?",
+      [id, escola_id]
+    );
+
+    // Governança: se as notas já foram exportadas ao Diário, bloquear exclusão direta sem confirmação explícita de estorno
+    if (av.status === "notas_importadas" && !confirmarEstorno) {
+      await conn.rollback();
+      conn.release();
+      return res.status(409).json({
+        error: "Exclusão bloqueada: as notas desta avaliação já foram exportadas para o Diário dos Professores.",
+        codigo: "EXCLUSAO_BLOQUEADA_NOTAS_EXPORTADAS",
+        detalhe:
+          "Recomendado: clique em 'Carregar / Editar' para corrigir a disciplina ou configuração e reprocessar sem perder os gabaritos escaneados. Caso deseje realmente excluir tudo, confirme o estorno automático das notas no Diário.",
+        total_arquivos: arquivosDoLote.length,
+        total_respostas: Number(totalRespostas) || 0,
+        disciplinas_atuais: safeJson(av.disciplinas_config) || [],
+      });
+    }
+
+    // Se estava exportada e o gestor confirmou o estorno + exclusão, limpar/restaurar notas_diario antes de apagar
+    let resumoEstorno = null;
+    if (av.status === "notas_importadas" && confirmarEstorno) {
+      resumoEstorno = await estornarNotasDiarioDaAvaliacao(conn, av, escola_id);
+      console.log(
+        `[gabarito] DELETE #${id}: estorno pré-exclusão no Diário -> ` +
+        `${resumoEstorno.removidas} nota(s) removida(s), ${resumoEstorno.restauradas} restaurada(s).`
+      );
+    }
+
+    // 2. Excluir ajustes manuais e arquivos dos lotes (tabela real: gabarito_arquivos)
+    if (arquivosDoLote.length > 0) {
+      const arqIds = arquivosDoLote.map((a) => a.id);
+      await conn.query(
+        `DELETE FROM gabarito_ajustes_manuais WHERE arquivo_id IN (${arqIds.map(() => "?").join(",")})`,
+        arqIds
+      );
+    }
     if (loteIds.length > 0) {
       await conn.query(
-        `DELETE FROM gabarito_lote_arquivos WHERE lote_id IN (${loteIds.map(() => "?").join(",")})`,
+        `DELETE FROM gabarito_arquivos WHERE lote_id IN (${loteIds.map(() => "?").join(",")})`,
         loteIds
       );
     }
@@ -697,7 +838,7 @@ router.delete("/:id", async (req, res) => {
       [id, escola_id]
     );
 
-    // 5. Excluir a avaliação (qualquer status)
+    // 5. Excluir a avaliação
     await conn.query(
       "DELETE FROM gabarito_avaliacoes WHERE id = ? AND escola_id = ?",
       [id, escola_id]
@@ -706,12 +847,32 @@ router.delete("/:id", async (req, res) => {
     await conn.commit();
     conn.release();
 
-    res.json({ ok: true, message: "Avaliação excluída com sucesso." });
+    // 6. Limpeza assíncrona não-bloqueante dos objetos no DigitalOcean Spaces
+    if (arquivosDoLote.length > 0) {
+      (async () => {
+        try {
+          const { deleteObjectFromSpaces } = await import("../storage/spacesUpload.js");
+          for (const arq of arquivosDoLote) {
+            if (arq.arquivo_path && (arq.arquivo_path.startsWith("uploads/") || arq.arquivo_path.includes("/gabaritos/"))) {
+              await deleteObjectFromSpaces(arq.arquivo_path).catch(() => {});
+            }
+          }
+        } catch { /* limpeza best-effort */ }
+      })();
+    }
+
+    res.json({
+      ok: true,
+      message: resumoEstorno
+        ? `Avaliação excluída e ${resumoEstorno.removidas + resumoEstorno.restauradas} lançamento(s) estornado(s) do Diário.`
+        : "Avaliação excluída com sucesso.",
+      estorno_diario: resumoEstorno,
+    });
   } catch (err) {
     await conn.rollback();
     conn.release();
     console.error("Erro ao excluir avaliação:", err);
-    res.status(500).json({ error: "Erro ao excluir avaliação." });
+    res.status(500).json({ error: `Erro ao excluir avaliação: ${err?.message || "falha interna"}` });
   }
 });
 
@@ -1132,6 +1293,193 @@ function safeJson(val) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Estorna (ou restaura de outra avaliação ativa do mesmo bimestre, ex: 1º Dia do Provão)
+ * os lançamentos feitos em `notas_diario` (item_idx = 0, oportunidade_idx = 0) por uma avaliação
+ * que está sendo reaberta para edição de disciplinas/gabarito ou excluída.
+ */
+async function estornarNotasDiarioDaAvaliacao(conn, av, escola_id) {
+  const resumo = { removidas: 0, restauradas: 0, disciplinasAfetadas: [] };
+  if (!av || av.tipo !== "prova_padronizada") return resumo;
+
+  const bimestreNum = parseBimestre(av.bimestre);
+  if (!bimestreNum) return resumo;
+
+  const discConfigRaw = safeJson(av.disciplinas_config);
+  if (!Array.isArray(discConfigRaw) || discConfigRaw.length === 0) return resumo;
+
+  const discConfig = [];
+  for (const dc of discConfigRaw) {
+    if (!dc?.disciplina_id) continue;
+    const [[discRow]] = await conn.query(
+      "SELECT id, nome FROM disciplinas WHERE id = ? AND escola_id = ?",
+      [dc.disciplina_id, escola_id]
+    );
+    if (discRow) {
+      discConfig.push({ disciplinaId: Number(discRow.id), nome: discRow.nome });
+    }
+  }
+  if (discConfig.length === 0) return resumo;
+
+  const [respostas] = await conn.query(
+    "SELECT codigo_aluno, nota, turma_id, turma_nome FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ?",
+    [av.id, escola_id]
+  );
+  if (respostas.length === 0) return resumo;
+
+  // Verificar se existem OUTRAS avaliações já exportadas do mesmo bimestre (ex: outro dia do Provão que realmente continha Geografia)
+  const [outrasAvs] = await conn.query(
+    `SELECT id, nota_total, disciplinas_config
+     FROM gabarito_avaliacoes
+     WHERE escola_id = ? AND id != ? AND status = 'notas_importadas' AND tipo = 'prova_padronizada' AND bimestre = ?
+     ORDER BY id DESC`,
+    [escola_id, av.id, av.bimestre]
+  );
+  const outrasPorDiscId = new Map();
+  for (const oAv of outrasAvs) {
+    const oDiscs = safeJson(oAv.disciplinas_config) || [];
+    for (const odc of oDiscs) {
+      const did = Number(odc?.disciplina_id);
+      if (!did) continue;
+      if (!outrasPorDiscId.has(did)) outrasPorDiscId.set(did, []);
+      outrasPorDiscId.get(did).push(oAv);
+    }
+  }
+
+  const [todasTurmasEscola] = await conn.query(
+    "SELECT id, nome, turno, ano FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
+    [escola_id]
+  );
+  const turmaPorIdMap = new Map(todasTurmasEscola.map((t) => [Number(t.id), t]));
+  const turmasVinculadasSet = new Set((safeJson(av.turmas_ids) || []).map(Number).filter(Boolean));
+  const tituloAvUpper = String(av.titulo || "").toUpperCase();
+  const turnoPreferencial =
+    av.turno ||
+    (tituloAvUpper.includes("MATUTINO") ? "Matutino" :
+     tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
+     tituloAvUpper.includes("NOTURNO") ? "Noturno" :
+     tituloAvUpper.includes("INTEGRAL") ? "Integral" : null);
+  const anoCorrente = anoLetivoAtual();
+
+  const normTurma = (str) =>
+    String(str || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[º°ª]/g, "")
+      .replace(/[^a-zA-Z0-9]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toUpperCase();
+
+  const turmaIdCache = new Map();
+  function resolverTurmaIdLocal(resp) {
+    const numId = Number(resp.turma_id);
+    if (numId && numId > 0 && turmaPorIdMap.has(numId)) return numId;
+    const chaveNome = normTurma(resp.turma_nome);
+    if (!chaveNome) return null;
+    if (turmaIdCache.has(chaveNome)) return turmaIdCache.get(chaveNome);
+    const candidatas = todasTurmasEscola.filter((t) => normTurma(t.nome) === chaveNome);
+    candidatas.sort((a, b) => {
+      const vincA = turmasVinculadasSet.has(Number(a.id)) ? 100 : 0;
+      const vincB = turmasVinculadasSet.has(Number(b.id)) ? 100 : 0;
+      const anoA = Number(a.ano) === Number(anoCorrente) ? 20 : 0;
+      const anoB = Number(b.ano) === Number(anoCorrente) ? 20 : 0;
+      const turnoA = turnoPreferencial && String(a.turno || "").toLowerCase() === String(turnoPreferencial).toLowerCase() ? 10 : 0;
+      const turnoB = turnoPreferencial && String(b.turno || "").toLowerCase() === String(turnoPreferencial).toLowerCase() ? 10 : 0;
+      return (vincB + anoB + turnoB) - (vincA + anoA + turnoA);
+    });
+    const resolved = candidatas[0]?.id || null;
+    turmaIdCache.set(chaveNome, resolved);
+    return resolved;
+  }
+
+  const papCache = new Map();
+  async function resolverPAPLocal(discNome, turmaNome) {
+    const key = `${discNome}::${turmaNome}`;
+    if (papCache.has(key)) return papCache.get(key);
+    const turmaLike = "%" + String(turmaNome || "").replace(/[^a-zA-Z0-9]/g, "%") + "%";
+    const discLike = "%" + discNome.trim() + "%";
+    const [rows] = await conn.query(
+      `SELECT pa.id AS plano_id, ia.nota_total AS item_nota_total
+       FROM planos_avaliacao pa
+       JOIN itens_avaliacao ia ON ia.plano_id = pa.id AND ia.fixo_direcao = 1
+       WHERE pa.escola_id = ?
+         AND CONVERT(pa.disciplina USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         AND CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+         AND pa.bimestre LIKE ?
+         AND pa.status IN ('APROVADO', 'ENVIADO')
+       ORDER BY ia.id ASC
+       LIMIT 1`,
+      [escola_id, discLike, turmaLike, `${bimestreNum}%`]
+    );
+    const result = rows.length > 0 ? rows[0] : null;
+    papCache.set(key, result);
+    return result;
+  }
+
+  const discAfetadasSet = new Set();
+
+  for (const resp of respostas) {
+    if (!resp.codigo_aluno || String(resp.codigo_aluno).startsWith("ARQ_")) continue;
+    const [[alunoRow]] = await conn.query(
+      "SELECT id FROM alunos WHERE codigo = ? AND escola_id = ? LIMIT 1",
+      [resp.codigo_aluno, escola_id]
+    );
+    if (!alunoRow) continue;
+
+    const turmaNumericalId = resolverTurmaIdLocal(resp);
+    if (!turmaNumericalId) continue;
+    const nomeTurmaCanonicaPAP = turmaPorIdMap.get(Number(turmaNumericalId))?.nome || resp.turma_nome;
+
+    for (const dc of discConfig) {
+      const pap = await resolverPAPLocal(dc.nome, nomeTurmaCanonicaPAP);
+      if (!pap) continue;
+
+      // Checar se outra avaliação legítima do mesmo bimestre tem nota deste aluno para esta disciplina
+      let notaLegitimaOutra = null;
+      const candidatasOutras = outrasPorDiscId.get(dc.disciplinaId) || [];
+      for (const oAv of candidatasOutras) {
+        const [[oResp]] = await conn.query(
+          "SELECT nota FROM gabarito_respostas WHERE avaliacao_id = ? AND escola_id = ? AND codigo_aluno = ? LIMIT 1",
+          [oAv.id, escola_id, resp.codigo_aluno]
+        );
+        if (oResp && oResp.nota != null) {
+          const notaItemPAP = Number(pap.item_nota_total) || 5;
+          const notaMaxOutra = Number(oAv.nota_total) || 10;
+          notaLegitimaOutra = parseFloat(((Number(oResp.nota) / notaMaxOutra) * notaItemPAP).toFixed(2));
+          break;
+        }
+      }
+
+      if (notaLegitimaOutra !== null) {
+        const [upd] = await conn.query(
+          `UPDATE notas_diario
+           SET nota = ?, cor = NULL, updated_at = NOW()
+           WHERE escola_id = ? AND plano_id = ? AND turma_id = ? AND aluno_id = ? AND item_idx = 0 AND oportunidade_idx = 0`,
+          [notaLegitimaOutra, escola_id, pap.plano_id, turmaNumericalId, alunoRow.id]
+        );
+        if (upd.affectedRows > 0) {
+          resumo.restauradas++;
+          discAfetadasSet.add(dc.nome);
+        }
+      } else {
+        const [del] = await conn.query(
+          `DELETE FROM notas_diario
+           WHERE escola_id = ? AND plano_id = ? AND turma_id = ? AND aluno_id = ? AND item_idx = 0 AND oportunidade_idx = 0`,
+          [escola_id, pap.plano_id, turmaNumericalId, alunoRow.id]
+        );
+        if (del.affectedRows > 0) {
+          resumo.removidas++;
+          discAfetadasSet.add(dc.nome);
+        }
+      }
+    }
+  }
+
+  resumo.disciplinasAfetadas = [...discAfetadasSet];
+  return resumo;
 }
 
 /**
