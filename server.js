@@ -146,6 +146,11 @@ import aphRoutes from "./routes/aph.js"; // ✅ Módulo APH
 import administrativoRouter, { ensureAdministrativoTables } from "./routes/administrativo.js"; // ✅ Módulo ADMINISTRATIVO
 import financeiroRouter, { ensureFinanceiroTables } from "./routes/financeiro.js"; // ✅ Módulo FINANCEIRO (PDAF / PDDE)
 import creRouter from "./routes/cre.js"; // ✅ Módulo CRE — Coordenações Regionais de Ensino (Gabinete & UNIAG)
+import plataformaContadoresRouter from "./routes/plataforma_contadores.js"; // ✅ CEO — Gestão de Contadores & Escritórios (PDAF)
+import plataformaFaturamentoRouter from "./routes/plataforma_faturamento.js"; // ✅ CEO — Faturamento SaaS B2B & Lote Fundador
+import contabilidadeRouter from "./routes/contabilidade.js"; // ✅ Portal Multi-Unidade do Contador (Escolas UExL + Regionais UExR)
+import webhooksAsaasEducaRouter from "./routes/webhooks_asaas_educa.js"; // ✅ Webhook Zero-Trust Asaas SaaS Educa
+import { ensureContabilidadeSchema } from "./services/contabilidadeSchemaService.js";
 
 // ------------------------- ROTAS OPCIONAIS (blindadas por Feature Flags) -----
 // appPaisRouterModule: importado estaticamente acima (não usa safeImportDefault
@@ -1754,6 +1759,18 @@ async function bootstrap() {
   // Motivo: diretor novo não tem conta/token → precisa acessar sem autenticação
   app.use("/api/convites-ativacao", (req, _res, next) => { req.db = pool; next(); }, convitesPublicoRouter);
 
+  // ── Webhook Zero-Trust Asaas SaaS Educa (PÚBLICO — validado por token HMAC/timingSafeEqual + API Asaas ao vivo) ──
+  app.use(
+    "/api/webhooks/asaas-educa",
+    (req, _res, next) => {
+      req.db = pool;
+      next();
+    },
+    webhooksAsaasEducaRouter
+  );
+
+  app.use("/api/plataforma/contadores", autenticarToken, exigirEscopo("plataforma"), plataformaContadoresRouter);
+  app.use("/api/plataforma/faturamento", autenticarToken, exigirEscopo("plataforma"), plataformaFaturamentoRouter);
   app.use("/api/plataforma", autenticarToken, exigirEscopo("plataforma"), plataformaRouter);
   app.use("/api/plataforma/usage", autenticarToken, exigirEscopo("plataforma"), plataformaUsageRouter);
   app.use("/api/plataforma/suporte", autenticarToken, exigirEscopo("plataforma"), plataformaSuporteRouter);
@@ -1774,6 +1791,17 @@ async function bootstrap() {
       next();
     },
     creRouter
+  );
+
+  // ── PORTAL CONTABILIDADE MULTI-UNIDADE (PDAF: Escolas UExL + Regionais UExR) — Escopo isolado "contabilidade" ──
+  app.use(
+    "/api/contabilidade",
+    autenticarToken,
+    (req, _res, next) => {
+      req.db = pool;
+      next();
+    },
+    contabilidadeRouter
   );
 
 
@@ -2040,8 +2068,9 @@ async function bootstrap() {
     administrativoRouter
   );
 
-  // ✅ MÓDULO FINANCEIRO — Gestão de Recursos PDAF / PDDE por Escola
+  // ✅ MÓDULO FINANCEIRO — Gestão de Recursos PDAF / PDDE por Escola e Contabilidade Multi-Unidade
   await ensureFinanceiroTables(pool);
+  await ensureContabilidadeSchema(pool);
   app.use(
     "/api/financeiro",
     autenticarToken,
@@ -2163,10 +2192,12 @@ async function bootstrap() {
         // ✅ Monitoramento Embeddings: auth é decidida no próprio router (Worker OU Admin)
         if (p.startsWith("/monitoramento/embeddings")) return next();
 
-        // ✅ Rotas da Plataforma (CEO/Admin Global) e CRE — NÃO passam por verificarEscola
+        // ✅ Rotas da Plataforma (CEO/Admin Global), CRE, Contabilidade e Webhooks SaaS — NÃO passam por verificarEscola
         if (p.startsWith("/plataforma")) return next();
         if (p.startsWith("/auth-plataforma")) return next();
         if (p.startsWith("/cre")) return next();
+        if (p.startsWith("/contabilidade")) return next();
+        if (p.startsWith("/webhooks/asaas-educa")) return next();
 
         // ✅ Rotas públicas de Impressão de Boletins
         if (p.startsWith("/impressao")) return next();

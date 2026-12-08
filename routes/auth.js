@@ -16,6 +16,7 @@ import multer from "multer";
 import fs from "fs";
 import { registrarAcesso } from "../middleware/logAccess.js";
 import path from "path";
+import { ensureContabilidadeSchema } from "../services/contabilidadeSchemaService.js";
 
 
 const router = express.Router();
@@ -282,6 +283,106 @@ async function construirSessaoCre(usuarioRow) {
       cargo_label: cargoLabel,
       unidades_regional: unidadesRegional,
       perfis: [cargoRegional],
+      permissoes: [],
+      modulos_ativos: modulosAtivos,
+      escola_tipo: [],
+    },
+  };
+}
+
+/**
+ * Emite JWT e payload de sessão isolado para Contadores / Escritórios Contábeis Multi-Unidade (scope: "contabilidade")
+ */
+async function construirSessaoContabilidade(usuarioRow) {
+  await ensureContabilidadeSchema(pool);
+  const escritorioId = Number(usuarioRow?.escritorio_id || 0);
+  if (!escritorioId || Number.isNaN(escritorioId) || escritorioId <= 0) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Sua conta não possui vínculo ativo com um Escritório de Contabilidade.",
+    };
+  }
+
+  let escRow = null;
+  try {
+    const [[row]] = await pool.query(
+      `SELECT id, tipo_pessoa, nome_exibicao, razao_social, cpf_cnpj, crc_registro, crc_uf,
+              ciclo_preferido, cortesia_ceo, status
+         FROM escritorios_contabeis
+        WHERE id = ?
+        LIMIT 1`,
+      [escritorioId]
+    );
+    escRow = row || null;
+  } catch (err) {
+    console.error("[AUTH/CONTABILIDADE] Erro ao consultar escritório:", err?.message || err);
+  }
+
+  if (!escRow) {
+    return {
+      ok: false,
+      status: 404,
+      message: "Escritório de Contabilidade vinculado não foi localizado.",
+    };
+  }
+
+  if (String(escRow.status || "ativo").toLowerCase().trim() !== "ativo") {
+    return {
+      ok: false,
+      status: 403,
+      message: "Este Escritório de Contabilidade encontra-se bloqueado ou encerrado.",
+    };
+  }
+
+  const usuarioIdNum = Number(usuarioRow.id);
+  const cargoContabil = String(usuarioRow?.cargo_contabil || "titular").toLowerCase().trim();
+  const cargoLabel =
+    cargoContabil === "analista"
+      ? "Analista Contábil • PDAF"
+      : `Contador(a) Responsável${escRow.crc_registro ? ` • CRC ${escRow.crc_registro}` : ""}`;
+  const nomeEscritorio = escRow.nome_exibicao || escRow.razao_social || "Escritório Contábil";
+  const modulosAtivos = ["financeiro", "financeiro.pdaf"];
+
+  const token = jwt.sign(
+    {
+      scope: "contabilidade",
+      usuario_id: usuarioIdNum,
+      usuarioId: usuarioIdNum,
+      escola_id: null,
+      escritorio_id: Number(escRow.id),
+      nome_escritorio: nomeEscritorio,
+      nome_escola: nomeEscritorio,
+      perfil: "contador",
+      cargo_contabil: cargoContabil,
+      cargo_label: cargoLabel,
+      perfis: ["contador"],
+      permissoes: [],
+    },
+    getJwtSecret(),
+    { expiresIn: "8h" }
+  );
+
+  const fotoUrl = await buscarFotoUsuario(usuarioIdNum, 0);
+  const cpfLimpo = String(usuarioRow?.cpf || "").replace(/\D/g, "");
+
+  return {
+    ok: true,
+    session: {
+      scope: "contabilidade",
+      token,
+      nome: usuarioRow?.nome || "Contador",
+      cpf: cpfLimpo,
+      foto_url: fotoUrl,
+      escola_id: null,
+      escritorio_id: Number(escRow.id),
+      nome_escritorio: nomeEscritorio,
+      nome_escola: nomeEscritorio,
+      crc_registro: escRow.crc_registro || null,
+      perfil: "contador",
+      cargo_contabil: cargoContabil,
+      cargo_label: cargoLabel,
+      perfis: ["contador"],
       permissoes: [],
       modulos_ativos: modulosAtivos,
       escola_tipo: [],
@@ -762,6 +863,7 @@ router.post("/login", async (req, res) => {
   try {
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN regional_id INT DEFAULT NULL"); } catch {}
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
+    await ensureContabilidadeSchema(pool);
 
     const [[usuario]] = await pool.query(
       `
@@ -789,11 +891,15 @@ router.post("/login", async (req, res) => {
       return res.status(403).json({ message: "Conta inativa ou aguardando ativação pelo link de convite." });
     }
 
-    // Validação inteligente de esfera (Escola vs CREs)
-    const isChefeCre = ["chefe_regional", "coordenador_regional"].includes(String(usuario.perfil || "").toLowerCase());
+    // Validação inteligente de esfera (Escola / Contabilidade vs CREs)
+    const perfilUsuarioNorm = String(usuario.perfil || "").toLowerCase().trim();
+    const isChefeCre = ["chefe_regional", "coordenador_regional"].includes(perfilUsuarioNorm);
+    const isContador = perfilUsuarioNorm === "contador";
     if (contextoReq === "cre" && !isChefeCre) {
       return res.status(403).json({
-        message: "Este e-mail pertence a uma Unidade Escolar. Selecione a aba ESCOLA para entrar.",
+        message: isContador
+          ? "Este e-mail pertence a um Escritório de Contabilidade. Selecione o card ESCOLA para entrar na Carteira Contábil."
+          : "Este e-mail pertence a uma Unidade Escolar. Selecione a aba ESCOLA para entrar.",
       });
     }
     if (contextoReq === "escola" && isChefeCre && Number(usuario.escola_id || 0) === 0) {
@@ -804,6 +910,20 @@ router.post("/login", async (req, res) => {
 
     const senhaOk = await bcrypt.compare(senha, usuario.senha_hash);
     if (!senhaOk) return res.status(401).json({ message: "Senha incorreta." });
+
+    if (isContador) {
+      const escId = Number(usuario.escritorio_id || 0);
+      if (!escId || escId <= 0) {
+        return res.status(403).json({ message: "Conta contábil sem Escritório de Contabilidade vinculado." });
+      }
+      const [[escCheck]] = await pool.query(
+        "SELECT id, status FROM escritorios_contabeis WHERE id = ? LIMIT 1",
+        [escId]
+      ).catch(() => [[null]]);
+      if (!escCheck || String(escCheck.status || "ativo").toLowerCase() !== "ativo") {
+        return res.status(403).json({ message: "Este Escritório de Contabilidade encontra-se bloqueado ou inativo." });
+      }
+    }
 
     // Se for conta de CRE, valida previamente se a Regional vinculada está ativa
     if (isChefeCre) {
@@ -867,6 +987,29 @@ router.post("/login", async (req, res) => {
             ok: true,
             dispositivo_confiado: true,
             ...creResult.session,
+          });
+        }
+
+        // ── Isolamento nativo Contabilidade Multi-Unidade (scope: "contabilidade") ──
+        if (isContador) {
+          const contResult = await construirSessaoContabilidade(usuario);
+          if (!contResult.ok) {
+            return res.status(contResult.status || 403).json({ message: contResult.message });
+          }
+
+          registrarAcesso(pool, {
+            usuario_id: usuario.id,
+            escola_id: null,
+            perfil: "contador",
+            ip: req.ip || req.headers["x-forwarded-for"],
+            user_agent: req.headers["user-agent"],
+            action: "login_contabilidade_dispositivo_confiado",
+          });
+
+          return res.json({
+            ok: true,
+            dispositivo_confiado: true,
+            ...contResult.session,
           });
         }
 
@@ -1074,8 +1217,10 @@ router.post("/confirmar", async (req, res) => {
     // 1) Carrega o usuário base (linha atual)
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN regional_id INT DEFAULT NULL"); } catch {}
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
+    await ensureContabilidadeSchema(pool);
     const [[usuarioBase]] = await pool.query(
-      `SELECT u.id, u.nome, u.cpf, u.email, u.celular, u.escola_id, u.regional_id, u.cargo_regional, u.perfil
+      `SELECT u.id, u.nome, u.cpf, u.email, u.celular, u.escola_id, u.regional_id, u.cargo_regional,
+              u.escritorio_id, u.cargo_contabil, u.perfil
        FROM usuarios u
        WHERE u.id = ?
        LIMIT 1`,
@@ -1125,6 +1270,48 @@ router.post("/confirmar", async (req, res) => {
       return res.json({
         ...creResult.session,
         ...(deviceTokenCre ? { device_token: deviceTokenCre } : {}),
+      });
+    }
+
+    // ── Isolamento nativo Contabilidade Multi-Unidade (scope: "contabilidade") ──
+    const isContadorConfirmar =
+      String(usuarioBase.perfil || "").toLowerCase().trim() === "contador" &&
+      Number(usuarioBase.escritorio_id || 0) > 0;
+
+    if (isContadorConfirmar) {
+      const contResult = await construirSessaoContabilidade(usuarioBase);
+      if (!contResult.ok) {
+        return res.status(contResult.status || 403).json({ message: contResult.message });
+      }
+
+      registrarAcesso(pool, {
+        usuario_id: usuarioBase.id,
+        escola_id: null,
+        perfil: "contador",
+        ip: req.ip || req.headers["x-forwarded-for"],
+        user_agent: req.headers["user-agent"],
+        action: "login_contabilidade",
+      });
+
+      let deviceTokenCont = null;
+      if (confiar_dispositivo) {
+        const rawToken = randomBytes(32).toString("hex");
+        const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+        try {
+          await pool.query(
+            `INSERT INTO dispositivos_confiados (usuario_id, token_hash, descricao, expira_em)
+             VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL 90 DAY))`,
+            [usuarioBase.id, tokenHash, userAgent]
+          );
+          deviceTokenCont = rawToken;
+        } catch (e) {
+          console.error("[AUTH/confirmar][CONTABILIDADE] Falha ao registrar dispositivo confiado:", e.message);
+        }
+      }
+
+      return res.json({
+        ...contResult.session,
+        ...(deviceTokenCont ? { device_token: deviceTokenCont } : {}),
       });
     }
 
@@ -2216,6 +2403,14 @@ router.get('/modulos', async (req, res) => {
     ) {
       const modulosCre = await resolveModulosCreDinamico(pool, regional_id, cargo_regional);
       return res.json({ ok: true, modulos_ativos: modulosCre, escola_origem: null });
+    }
+
+    if (String(scope || '').toLowerCase() === 'contabilidade' || perfilJwtNorm === 'contador') {
+      return res.json({
+        ok: true,
+        modulos_ativos: ['financeiro', 'financeiro.pdaf'],
+        escola_origem: 'publica',
+      });
     }
 
     // Sem escola_id → acesso irrestrito apenas para contas globais (CEO, super_admin)

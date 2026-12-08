@@ -5,6 +5,7 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { randomInt } from "crypto";
+import { ensureContabilidadeSchema, sincronizarUexRegionais } from "../services/contabilidadeSchemaService.js";
 
 const router = express.Router();
 
@@ -122,6 +123,7 @@ router.get("/escolas", async (req, res) => {
 
   try {
     await ensureRegionaisSchema(db);
+    await ensureContabilidadeSchema(db);
     const [rows] = await db.query(
       `
       SELECT
@@ -147,9 +149,14 @@ router.get("/escolas", async (req, res) => {
         (SELECT cmd.nome FROM usuarios cmd
          WHERE cmd.escola_id = e.id AND cmd.perfil IN ('diretor_disciplinar', 'comandante', 'militar', 'disciplinar')
          ORDER BY (cmd.ativo = 1) DESC, cmd.id DESC
-         LIMIT 1) AS comandante
+         LIMIT 1) AS comandante,
+        (SELECT ec.nome_exibicao FROM contabilidade_vinculos cv
+         JOIN escritorios_contabeis ec ON ec.id = cv.escritorio_id
+         WHERE cv.escola_id = e.id AND cv.status_vinculo = 'ATIVO'
+         ORDER BY cv.id DESC LIMIT 1) AS escritorio_contabil
       FROM escolas e
       LEFT JOIN regionais r ON r.id = e.regional_id
+      WHERE COALESCE(e.eh_uex_regional, 0) = 0
       ORDER BY e.id DESC
       LIMIT 1000
       `
@@ -1046,11 +1053,12 @@ router.post("/convites/:token/ativar", async (req, res) => {
 router.get("/dashboard", async (req, res) => {
   const db = req.db;
   try {
-    // ── KPIs de Escolas ──
-    const [[{ total_escolas }]] = await db.query("SELECT COUNT(*) AS total_escolas FROM escolas");
-    const [[{ escolas_ativas }]] = await db.query("SELECT COUNT(*) AS escolas_ativas FROM escolas WHERE status = 'ativa'");
-    const [[{ escolas_bloqueadas }]] = await db.query("SELECT COUNT(*) AS escolas_bloqueadas FROM escolas WHERE status = 'bloqueada'");
-    const [[{ escolas_canceladas }]] = await db.query("SELECT COUNT(*) AS escolas_canceladas FROM escolas WHERE status = 'cancelada'");
+    await ensureContabilidadeSchema(db);
+    // ── KPIs de Escolas (exclui unidades espelho UExR de Regionais) ──
+    const [[{ total_escolas }]] = await db.query("SELECT COUNT(*) AS total_escolas FROM escolas WHERE COALESCE(eh_uex_regional, 0) = 0");
+    const [[{ escolas_ativas }]] = await db.query("SELECT COUNT(*) AS escolas_ativas FROM escolas WHERE status = 'ativa' AND COALESCE(eh_uex_regional, 0) = 0");
+    const [[{ escolas_bloqueadas }]] = await db.query("SELECT COUNT(*) AS escolas_bloqueadas FROM escolas WHERE status = 'bloqueada' AND COALESCE(eh_uex_regional, 0) = 0");
+    const [[{ escolas_canceladas }]] = await db.query("SELECT COUNT(*) AS escolas_canceladas FROM escolas WHERE status = 'cancelada' AND COALESCE(eh_uex_regional, 0) = 0");
 
     // ── KPIs de Diretores ──
     const [[{ total_diretores }]] = await db.query(
@@ -1451,11 +1459,12 @@ router.get("/regionais", async (req, res) => {
   const db = req.db;
   try {
     await ensureCreGovernancaSchema(db);
+    await sincronizarUexRegionais(db);
     const [rows] = await db.query(`
       SELECT
         r.id, r.nome, r.apelido, r.codigo_cre, r.cnpj, r.endereco, r.cidade, r.estado,
         r.tipo, r.origem, r.status, r.telefone, r.email, r.created_at,
-        (SELECT COUNT(*) FROM escolas e WHERE e.regional_id = r.id) AS total_escolas
+        (SELECT COUNT(*) FROM escolas e WHERE e.regional_id = r.id AND COALESCE(e.eh_uex_regional, 0) = 0) AS total_escolas
       FROM regionais r
       ORDER BY (r.status = 'cancelada') ASC, COALESCE(r.apelido, r.nome) ASC
     `);
@@ -1553,6 +1562,7 @@ router.post("/regionais", async (req, res) => {
     await registrarAuditoriaCeo(req, "regional.criar", "regional", result.insertId, {
       nome, apelido, codigo_cre: codigoCre, setores,
     });
+    await sincronizarUexRegionais(db);
 
     return res.status(201).json({
       ok: true,
@@ -1631,6 +1641,7 @@ router.put("/regionais/:id", async (req, res) => {
 
     vals.push(id);
     await db.query(`UPDATE regionais SET ${sets.join(", ")} WHERE id = ?`, vals);
+    await sincronizarUexRegionais(db);
 
     await registrarAuditoriaCeo(req, "regional.editar", "regional", id, { alteracoes: body });
     return res.json({ ok: true, message: "Regional atualizada com sucesso." });
@@ -2194,7 +2205,7 @@ router.put("/regionais/:id/escolas", async (req, res) => {
     }
 
     const [[cntRow]] = await conn.query(
-      "SELECT COUNT(*) AS total FROM escolas WHERE regional_id = ?",
+      "SELECT COUNT(*) AS total FROM escolas WHERE regional_id = ? AND COALESCE(eh_uex_regional, 0) = 0",
       [regionalId]
     );
     await conn.query("COMMIT");

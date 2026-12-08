@@ -21,6 +21,7 @@ import express from "express";
 import bcrypt from "bcryptjs";
 import crypto, { randomInt } from "crypto";
 import nodemailer from "nodemailer";
+import { ensureContabilidadeSchema } from "../services/contabilidadeSchemaService.js";
 
 const router = express.Router();
 
@@ -53,6 +54,7 @@ async function garantirSchema(db) {
   try { await db.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
   try { await db.query("ALTER TABLE usuarios ADD COLUMN desligado_em DATETIME DEFAULT NULL"); } catch {}
   try { await db.query("ALTER TABLE otp_codes ADD COLUMN tentativas INT NOT NULL DEFAULT 0"); } catch {}
+  await ensureContabilidadeSchema(db);
   _schemaOk = true;
 }
 
@@ -113,9 +115,10 @@ router.post("/:token/validar", async (req, res) => {
     await garantirSchema(db);
     const [rows] = await db.query(`
       SELECT c.id AS convite_id, c.usuario_id, c.expira_em, c.usado_em,
-             u.nome, u.email, u.perfil, u.escola_id, u.regional_id, u.cargo_regional, u.desligado_em,
-             COALESCE(r.apelido, r.nome, e.nome) AS escola_nome,
+             u.nome, u.email, u.perfil, u.escola_id, u.regional_id, u.cargo_regional, u.escritorio_id, u.desligado_em,
+             COALESCE(ec.nome_exibicao, r.apelido, r.nome, e.nome) AS escola_nome,
              CASE
+               WHEN u.perfil = 'contador' THEN 'Contador(a) Responsável • Prestação de Contas (PDAF)'
                WHEN u.perfil IN ('chefe_regional', 'coordenador_regional') THEN
                  CASE COALESCE(u.cargo_regional, 'coordenador_regional')
                    WHEN 'chefe_unieb'   THEN 'Chefe de Educação Básica (UNIEB)'
@@ -133,6 +136,7 @@ router.post("/:token/validar", async (req, res) => {
       JOIN usuarios u ON u.id = c.usuario_id
       LEFT JOIN escolas e ON e.id = u.escola_id
       LEFT JOIN regionais r ON r.id = u.regional_id
+      LEFT JOIN escritorios_contabeis ec ON ec.id = u.escritorio_id
       WHERE c.token_hash = ? LIMIT 1
     `, [tokenHash]);
 

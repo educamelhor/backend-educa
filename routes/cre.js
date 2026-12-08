@@ -17,6 +17,7 @@ import { fileURLToPath } from "url";
 import multer from "multer";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import pool from "../db.js";
+import { ensureContabilidadeSchema } from "../services/contabilidadeSchemaService.js";
 import {
   ensureFinanceiroTables,
   ANO_MARCO_ZERO_PDAF,
@@ -436,6 +437,7 @@ router.get("/gabinete", async (req, res) => {
       cargo_label: CARGOS_CRE_LABELS[c.cargo_regional] || "Gestor(a) Regional",
     }));
 
+    await ensureContabilidadeSchema(db);
     const [escolasRows] = await db.query(
       `SELECT
          e.id,
@@ -454,12 +456,23 @@ router.get("/gabinete", async (req, res) => {
           ORDER BY cmd.id DESC LIMIT 1) AS comandante,
          (SELECT COUNT(*) FROM alunos a WHERE a.escola_id = e.id) AS total_alunos,
          (SELECT COUNT(*) FROM turmas t WHERE t.escola_id = e.id AND t.ano = ?) AS total_turmas,
-         EXISTS(
-           SELECT 1 FROM escola_perfil_modulos epm
-           WHERE epm.escola_id = e.id AND epm.modulo LIKE 'financeiro%' AND epm.ativo = 1
+         (
+           EXISTS(
+             SELECT 1 FROM escola_perfil_modulos epm
+             WHERE epm.escola_id = e.id AND epm.modulo LIKE 'financeiro%' AND epm.ativo = 1
+           )
+           OR EXISTS(
+             SELECT 1 FROM escola_modulos em
+             WHERE em.escola_id = e.id AND em.modulo LIKE 'financeiro%' AND em.ativo = 1
+           )
+           OR EXISTS(
+             SELECT 1 FROM contabilidade_vinculos cv
+             WHERE cv.escola_id = e.id AND cv.status_vinculo = 'ATIVO'
+           )
          ) AS modulo_financeiro_ativo
        FROM escolas e
        WHERE e.regional_id = ?
+         AND COALESCE(e.eh_uex_regional, 0) = 0
        ORDER BY e.apelido ASC, e.nome ASC`,
       [exercicio, regionalId]
     );
@@ -622,12 +635,23 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
          (SELECT dir.nome FROM usuarios dir
           WHERE dir.escola_id = e.id AND dir.perfil = 'diretor' AND dir.ativo = 1
           ORDER BY dir.id DESC LIMIT 1) AS diretor,
-         EXISTS(
-           SELECT 1 FROM escola_perfil_modulos epm
-           WHERE epm.escola_id = e.id AND epm.modulo LIKE 'financeiro%' AND epm.ativo = 1
+         (
+           EXISTS(
+             SELECT 1 FROM escola_perfil_modulos epm
+             WHERE epm.escola_id = e.id AND epm.modulo LIKE 'financeiro%' AND epm.ativo = 1
+           )
+           OR EXISTS(
+             SELECT 1 FROM escola_modulos em
+             WHERE em.escola_id = e.id AND em.modulo LIKE 'financeiro%' AND em.ativo = 1
+           )
+           OR EXISTS(
+             SELECT 1 FROM contabilidade_vinculos cv
+             WHERE cv.escola_id = e.id AND cv.status_vinculo = 'ATIVO'
+           )
          ) AS modulo_financeiro_ativo
        FROM escolas e
        WHERE e.regional_id = ?
+         AND COALESCE(e.eh_uex_regional, 0) = 0
        ORDER BY e.apelido ASC, e.nome ASC`,
       [regionalId]
     );
