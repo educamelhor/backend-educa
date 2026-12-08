@@ -226,6 +226,87 @@ router.post("/:token/enviar-codigo", async (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
+// 2.5) PRÉ-VALIDAR CÓDIGO OTP (ANTES DE AVANÇAR PARA CRIAÇÃO DE SENHA)
+// POST /api/convites-ativacao/:token/verificar-codigo
+// body: { codigo, email? }
+// Confirma o código imediatamente na Etapa 3 e renova janela de 10 min p/ criar senha
+// ══════════════════════════════════════════════════════════════════════════════
+router.post("/:token/verificar-codigo", async (req, res) => {
+  const db = req.db;
+  const codigoLimpo = String(req.body?.codigo || "").replace(/\D/g, "").trim();
+  if (codigoLimpo.length !== 6) {
+    return res.status(400).json({ ok: false, message: "Digite os 6 dígitos do código de verificação." });
+  }
+
+  try {
+    await garantirSchema(db);
+    const { convite, erro } = await carregarConviteValido(db, req.params.token);
+    if (erro) return res.status(erro.status).json({ ok: false, message: erro.message });
+
+    const emailCadastrado = String(convite.email || "").trim().toLowerCase();
+    const emailFinal = emailCadastrado.includes("@")
+      ? emailCadastrado
+      : String(req.body?.email || "").trim().toLowerCase();
+
+    if (!emailFinal || !emailFinal.includes("@")) {
+      return res.status(400).json({ ok: false, message: "E-mail inválido." });
+    }
+
+    const [otpRows] = await db.query(
+      `SELECT id, codigo, tentativas, (expira_em < NOW()) AS expirado_db
+         FROM otp_codes
+        WHERE usuario_id = ? AND email = ?
+        ORDER BY id DESC LIMIT 1`,
+      [convite.usuario_id, emailFinal]
+    );
+    if (!otpRows.length) {
+      return res.status(400).json({
+        ok: false,
+        message: "Código de verificação não encontrado. Clique em Reenviar código.",
+      });
+    }
+    const otp = otpRows[0];
+
+    if (Number(otp.expirado_db) === 1) {
+      await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
+      return res.status(410).json({ ok: false, message: "Código expirado. Clique em Reenviar código." });
+    }
+
+    if (!compararSeguro(String(otp.codigo).trim(), codigoLimpo)) {
+      const tentativas = Number(otp.tentativas || 0) + 1;
+      if (tentativas >= MAX_TENTATIVAS_OTP) {
+        await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
+        return res.status(429).json({
+          ok: false,
+          codigo_destruido: true,
+          message: "Número máximo de tentativas atingido. Solicite um novo código.",
+        });
+      }
+      await db.query("UPDATE otp_codes SET tentativas = ? WHERE id = ?", [tentativas, otp.id]);
+      return res.status(400).json({
+        ok: false,
+        message: `Código incorreto. Confira o último e-mail recebido (restam ${MAX_TENTATIVAS_OTP - tentativas} tentativa(s)).`,
+      });
+    }
+
+    // Código válido: estende validade por 10 minutos para o usuário definir a senha com tranquilidade
+    await db.query(
+      "UPDATE otp_codes SET expira_em = DATE_ADD(NOW(), INTERVAL 10 MINUTE) WHERE id = ?",
+      [otp.id]
+    );
+
+    return res.json({
+      ok: true,
+      email_mascarado: mascararEmail(emailFinal),
+      message: "Código verificado com sucesso!",
+    });
+  } catch (err) {
+    console.error("[CONVITES-PUBLIC][VERIFICAR CÓDIGO]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao verificar código." });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
 // 3) ATIVAR CONTA COM OTP
 // POST /api/convites-ativacao/:token/ativar
 // body: { codigo, email?, senha }
@@ -251,20 +332,24 @@ router.post("/:token/ativar", async (req, res) => {
       return res.status(400).json({ ok: false, message: "E-mail é obrigatório." });
     }
 
-    // Valida OTP com limite de tentativas
+    // Valida OTP com limite de tentativas (comparando expiração no relógio oficial do MySQL)
+    const codigoAtivarLimpo = String(codigo || "").replace(/\D/g, "").trim();
     const [otpRows] = await db.query(
-      "SELECT id, codigo, expira_em, tentativas FROM otp_codes WHERE usuario_id = ? AND email = ? ORDER BY id DESC LIMIT 1",
+      `SELECT id, codigo, tentativas, (expira_em < NOW()) AS expirado_db
+         FROM otp_codes
+        WHERE usuario_id = ? AND email = ?
+        ORDER BY id DESC LIMIT 1`,
       [convite.usuario_id, emailFinal]
     );
     if (!otpRows.length) return res.status(400).json({ ok: false, message: "Código de verificação não encontrado. Envie um novo código." });
     const otp = otpRows[0];
 
-    if (new Date(otp.expira_em) < new Date()) {
+    if (Number(otp.expirado_db) === 1) {
       await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
       return res.status(410).json({ ok: false, message: "Código expirado. Envie um novo." });
     }
 
-    if (!compararSeguro(String(otp.codigo), String(codigo).trim())) {
+    if (!compararSeguro(String(otp.codigo).trim(), codigoAtivarLimpo)) {
       const tentativas = Number(otp.tentativas || 0) + 1;
       if (tentativas >= MAX_TENTATIVAS_OTP) {
         await db.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
