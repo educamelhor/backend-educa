@@ -509,6 +509,44 @@ async function verificarBimestreAtivo(page, bimNumStr) {
 // Agora: 25s → recarrega a página → +25s. Se nada aparecer, lança PORTAL_TIMEOUT
 // (elegível a retry automático) em vez de um falso "turma não encontrada".
 // ============================================================================
+// ============================================================================
+// HELPER: Diagnóstico do diário aberto quando as abas "Xº Bimestre" não aparecem.
+// Diferencia "portal lento" (nada carregou) de "estrutura diferente" (diário aberto,
+// mas com abas de Semestre/Etapa ou sem abas de período).
+// ============================================================================
+async function diagnosticarAbasDiario(page) {
+  return await page.evaluate(() => {
+    const root = document.querySelector('ngb-offcanvas-panel, .offcanvas.show') || document.body;
+    const abasTodas = [...root.querySelectorAll('.nav-link, [role="tab"]')]
+      .map(el => (el.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(t => t && t.length < 40);
+    const abasPeriodo = abasTodas.filter(t => /bimestre|semestre|etapa|trimestre|unidade|per[ií]odo/i.test(t));
+    const titulo = (root.querySelector('.dc-diario-titulo, h5')?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const diarioAberto = !!document.querySelector('ngb-offcanvas-panel') &&
+      abasTodas.some(t => /procedimentos avaliativos/i.test(t));
+    return { titulo, diarioAberto, abasPeriodo, abasTodas: [...new Set(abasTodas)] };
+  }).catch(() => ({ titulo: '', diarioAberto: false, abasPeriodo: [], abasTodas: [] }));
+}
+
+// ============================================================================
+// HELPER: Se a lista de professores da turma no EDUCADF foi lida e o professor
+// do plano NÃO está nela, a turma selecionada não é a dele (ex.: homônima de outro
+// turno). Prosseguir abriria o diário de outro docente → aborta com mensagem clara.
+// ============================================================================
+async function validarProfessorNaTurma(page, plano, tag) {
+  const opcoes = await page.evaluate(() => window.__ultimasOpcoesLombada?.['Professor'] || []).catch(() => []);
+  const validas = opcoes.filter(o => o && !/no items|nenhum/i.test(o));
+  if (validas.length === 0) return; // lombada inexistente/sem leitura → mantém comportamento antigo
+  console.warn(`[${tag}] Professor "${plano.professorNome}" não listado na turma. Professores no EDUCADF: ${validas.join(' | ')}`);
+  throw Object.assign(
+    new Error(
+      `PROFESSOR_NAO_VINCULADO: "${plano.professorNome}" não aparece como professor da turma "${plano.turmas}" no EDUCADF ` +
+      `(professores listados: ${validas.slice(0, 15).join(', ')}). Verifique o turno/turma no EDUCADF ou o Mapeamento de Turmas.`
+    ),
+    { errorCode: 'PROFESSOR_NAO_VINCULADO' }
+  );
+}
+
 async function aguardarBarraFiltros(page, session, tag = 'educadf') {
   const SEL_LOMBADA = 'button.dc-lombada-botao';
   const SEL_LEGADO  = 'ng-select[placeholder="Turma/Agrupamento"], ng-select[placeholder="Turma"]';
@@ -1881,7 +1919,10 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       // ── Professor (frequentemente auto-preenchido pelo login) ─────────
       if (plano.professorNome) {
         const profOk = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
-        if (!profOk) console.warn('[educadf.pap] ⚠️  Lombada Professor não encontrada — continuando');
+        if (!profOk) {
+          await validarProfessorNaTurma(page, plano, 'educadf.pap');
+          console.warn('[educadf.pap] ⚠️  Lombada Professor não encontrada — continuando');
+        }
         await page.waitForTimeout(800);
       }
 
@@ -2485,6 +2526,18 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
 
     if (!botaoBimestreClicado) {
       await session.screenshot('pap_10_bimestre_FALHA').catch(() => {});
+      const diag = await diagnosticarAbasDiario(page);
+      console.warn(`[educadf.pap] Diagnóstico do diário: ${JSON.stringify(diag)}`);
+      if (diag.abasPeriodo.length > 0 || diag.diarioAberto) {
+        // O diário abriu, mas não tem abas "Xº Bimestre" → estrutura diferente (ex.: EJA/semestral), NÃO é congestionamento
+        return {
+          ok: false,
+          message: `ESTRUTURA_DIARIO: O Diário de "${diag.titulo || plano.turmas}" no EDUCADF não possui a aba "${bimNumPAP}º Bimestre". ` +
+                   `Abas encontradas: ${diag.abasPeriodo.join(', ') || diag.abasTodas.slice(0, 12).join(', ') || 'nenhuma'}.`,
+          errorCode: 'ESTRUTURA_DIARIO',
+          durationMs: Date.now() - startedAt,
+        };
+      }
       return {
         ok: false,
         message: tabsNuncaApareceram
@@ -2987,7 +3040,10 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
 
       if (plano.professorNome) {
         const profOk = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
-        if (!profOk) console.warn('[educadf.notas] ⚠️ Lombada Professor não encontrada — continuando');
+        if (!profOk) {
+          await validarProfessorNaTurma(page, plano, 'educadf.notas');
+          console.warn('[educadf.notas] ⚠️ Lombada Professor não encontrada — continuando');
+        }
         await page.waitForTimeout(800);
       }
 
@@ -3427,8 +3483,21 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       await session.screenshot('notas_06b_bimestre_FALHA');
       return {
         ok: false,
-        message: `Não foi possível selecionar o ${bimNumNotas}º Bimestre no EDUCADF após 3 tentativas. Verifique se a aba de procedimentos está carregada corretamente.`,
-        errorCode: 'PORTAL_TIMEOUT',
+        ...(await (async () => {
+          const diag = await diagnosticarAbasDiario(page);
+          console.warn(`[educadf.notas] Diagnóstico do diário: ${JSON.stringify(diag)}`);
+          if (diag.abasPeriodo.length > 0 || diag.diarioAberto) {
+            return {
+              message: `ESTRUTURA_DIARIO: O Diário de "${diag.titulo || plano.turmas}" no EDUCADF não possui a aba "${bimNumNotas}º Bimestre". ` +
+                       `Abas encontradas: ${diag.abasPeriodo.join(', ') || diag.abasTodas.slice(0, 12).join(', ') || 'nenhuma'}.`,
+              errorCode: 'ESTRUTURA_DIARIO',
+            };
+          }
+          return {
+            message: `Não foi possível selecionar o ${bimNumNotas}º Bimestre no EDUCADF após 3 tentativas (portal lento).`,
+            errorCode: 'PORTAL_TIMEOUT',
+          };
+        })()),
         durationMs: 0,
       };
     }
