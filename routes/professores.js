@@ -37,6 +37,7 @@ import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
 import { decrypt } from "../modules/agente/agente.crypt.js";
 import { EducaDFBrowser } from "../modules/agente/educadf/educadf.browser.js";
 import { exportarFrequenciaEducaDF } from "../modules/agente/educadf/educadf.frequencia.js";
+import { resolverIdentidadeCorretorLogado } from "../utils/gabaritoCorretorHelper.js";
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1036,51 +1037,25 @@ router.get("/me/turmas", autenticarToken, verificarEscola, async (req, res) => {
 
 // ────────────────────────────────────────────────
 // GET: Professor IDs do professor logado (para módulo Gabarito)
-// Retorna: { ok: true, professor_ids: [5, 12, …] }
-// Resolve via CPF do token → tabela professores (pode ter múltiplos registros)
+// Retorna: { ok: true, professor_ids: [5, 12, …], usuario_id, related_usuario_ids, perfil, is_gestao, nome }
+// Resolve via helper unificado (CPF + contas irmãs + cura segura de nome único na escola)
 // ────────────────────────────────────────────────
 router.get("/me/id", autenticarToken, verificarEscola, async (req, res) => {
   try {
-    const escolaId =
-      req.escola_id ||
-      req.user?.escola_id ||
-      (req.headers?.["x-escola-id"] ? Number(req.headers["x-escola-id"]) : null);
-
-    let cpf = req.user?.cpf;
-    const userId =
-      req.user?.id ||
-      req.user?.usuario_id ||
-      req.user?.userId ||
-      req.user?.usuarioId ||
-      req.user?.user_id ||
-      req.user?.id_usuario;
-
-    if (!cpf && userId) {
-      const [urows] = await pool.query("SELECT cpf FROM usuarios WHERE id = ? LIMIT 1", [userId]);
-      cpf = urows?.[0]?.cpf ? String(urows[0].cpf) : null;
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+    if (!ident.escolaId || (!ident.usuarioId && !ident.cleanCpf)) {
+      return res.status(400).json({ ok: false, message: "Token inválido: usuário/escola ausentes." });
     }
 
-    if (!escolaId || !cpf) {
-      return res.status(400).json({ ok: false, message: "Token inválido: cpf/escola ausentes." });
-    }
-
-    const cleanCpf = String(cpf).replace(/\D/g, "");
-
-    // Retorna TODOS os IDs do professor (incluindo inativo), pois o que importa aqui é
-    // identificar quais gabarito_lotes estão vinculados a este CPF — independente de status.
-    // O filtro status='ativo' fica em corretores-disponiveis (quem pode RECEBER novos lotes).
-    const [rows] = await pool.query(
-      `SELECT id FROM professores
-       WHERE escola_id = ? AND REPLACE(REPLACE(REPLACE(REPLACE(cpf, '.', ''), '-', ''), ' ', ''), '/', '') = ?
-       ORDER BY id`,
-      [escolaId, cleanCpf]
-    );
-
-    const ids = rows.map(r => r.id);
-
-    // Retorna usuario_id para que não-professores (coord, supervisor, apoio, etc.)
-    // possam localizar lotes que foram atribuídos pelo usuario_id (não pelo professor_id)
-    return res.json({ ok: true, professor_ids: ids, usuario_id: userId });
+    return res.json({
+      ok: true,
+      professor_ids: ident.professorIds,
+      usuario_id: ident.usuarioId,
+      related_usuario_ids: ident.relatedUsuarioIds,
+      perfil: ident.perfil,
+      is_gestao: ident.isGestao,
+      nome: ident.nome,
+    });
   } catch (err) {
     console.error("Erro ao buscar professor_id (me/id):", err);
     return res.status(500).json({ ok: false, message: "Erro ao resolver professor." });

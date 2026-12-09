@@ -21,8 +21,16 @@ import sharp from "sharp";
 import pool from "../db.js";
 import { uploadFileBufferToSpaces, downloadBufferFromSpaces } from "../storage/spacesUpload.js";
 import { normalizarConfigFormato, calcularCorrecaoGabarito } from "../utils/gabaritoScoring.js";
+import {
+  ensureGabaritoCorretorSchema,
+  resolverIdentidadeCorretorLogado,
+  loteVinculadoAoUsuario,
+  PERFIS_ELEGIVEIS_CORRETOR,
+  limparCpf,
+} from "../utils/gabaritoCorretorHelper.js";
 
 const router = Router();
+ensureGabaritoCorretorSchema(pool);
 
 /**
  * Executa tarefas assíncronas com limite estrito de concorrência (ex: 4 folhas em paralelo).
@@ -559,7 +567,7 @@ function verificarEscola(req, res, next) {
 // Cria o lote + registra cada arquivo
 router.post("/upload", verificarEscola, upload.array("files", 100), async (req, res) => {
   const { escola_id } = req.user;
-  const userId = req.user.id || req.user.userId;
+  const userId = req.user.usuario_id || req.user.usuarioId || req.user.id;
   const { avaliacao_id, turma_nome } = req.body;
 
   if (!avaliacao_id || !turma_nome) {
@@ -1185,23 +1193,25 @@ router.post("/:id/reprocessar-omr", verificarEscola, async (req, res) => {
 });
 
 // ─── PUT /api/gabarito-lotes/:id/vincular-professor ──────────────────────────
-// Vincula um corretor (professor ou outro usuário) ao lote (turma)
-// Aceita professor_id (tabela professores) — busca nome em professores
-// Se o professor_id não for encontrado na tabela professores, tenta em usuarios
-// BLOQUEADO se a avaliação já teve notas importadas (status = notas_importadas)
+// Vincula ou TROCA o corretor (professor ou gestor/coordenador) do lote (turma).
+// Grava de forma desambiguada `professor_id` + `corretor_usuario_id` na mesma escola,
+// preservando todas as correções parciais já realizadas caso o professor anterior tenha se afastado.
 router.put("/:id/vincular-professor", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
   const loteId = req.params.id;
-  const { professor_id } = req.body;
+  const { professor_id, usuario_id, assumir_eu } = req.body || {};
 
-  if (!professor_id) {
-    return res.status(400).json({ error: "professor_id é obrigatório." });
+  if (!assumir_eu && !professor_id && !usuario_id) {
+    return res.status(400).json({ error: "Informe professor_id, usuario_id ou assumir_eu." });
   }
 
   try {
-    // Verificar se a avaliação vinculada já teve notas importadas
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+
+    // Verificar se o lote existe e se a avaliação vinculada já teve notas importadas
     const [[loteRow]] = await pool.query(
-      `SELECT l.id, l.liberado_correcao, a.status AS avaliacao_status, a.id AS avaliacao_id
+      `SELECT l.id, l.turma_nome, l.professor_id, l.corretor_usuario_id, l.liberado_correcao,
+              a.status AS avaliacao_status, a.id AS avaliacao_id
        FROM gabarito_lotes l
        JOIN gabarito_avaliacoes a ON a.id = l.avaliacao_id
        WHERE l.id = ? AND l.escola_id = ?`,
@@ -1214,12 +1224,15 @@ router.put("/:id/vincular-professor", verificarEscola, async (req, res) => {
 
     if (loteRow.avaliacao_status === "notas_importadas" && !loteRow.liberado_correcao) {
       return res.status(409).json({
-        error: "Não é possível vincular um corretor após a importação das notas. As notas desta avaliação já foram enviadas ao diário dos professores.",
+        error: "Não é possível vincular ou trocar o corretor após a importação das notas sem liberar a turma para re-correção.",
         codigo: "NOTAS_JA_IMPORTADAS",
       });
     }
 
-    // Governança Zero-Trust: bloquear vinculação de corretor se houver qualquer gabarito sem aluno identificado
+    // Governança Zero-Trust: no primeiro vínculo, exigir todos os alunos identificados.
+    // Em TROCA de professor (substituição por afastamento), permite transferir o lote imediatamente
+    // (a rota /corrigir continua bloqueando individualmente qualquer folha sem aluno identificado).
+    const jaTinhaCorretor = Boolean(loteRow.professor_id || loteRow.corretor_usuario_id);
     const [arqsLote] = await pool.query(
       `SELECT id, status, codigo_aluno, nome_aluno
        FROM gabarito_arquivos
@@ -1229,7 +1242,7 @@ router.put("/:id/vincular-professor", verificarEscola, async (req, res) => {
     const pendentesVinculo = arqsLote.filter(
       (a) => a.status === "pendente" || a.status === "erro" || !temAlunoIdentificadoValido(a.codigo_aluno, a.nome_aluno)
     );
-    if (pendentesVinculo.length > 0) {
+    if (pendentesVinculo.length > 0 && !jaTinhaCorretor) {
       return res.status(409).json({
         error: `Existem ${pendentesVinculo.length} gabarito(s) sem estudante identificado nesta turma. Identifique todos os alunos antes de vincular o professor.`,
         codigo: "ALUNOS_NAO_IDENTIFICADOS",
@@ -1237,25 +1250,133 @@ router.put("/:id/vincular-professor", verificarEscola, async (req, res) => {
       });
     }
 
+    let finalProfessorId = null;
+    let finalCorretorUsuarioId = null;
+    let nome = "";
+    let perfilCorretor = "professor";
+
+    if (assumir_eu) {
+      if (!ident.usuarioId) {
+        return res.status(400).json({ error: "Não foi possível identificar sua conta de usuário atual." });
+      }
+      finalCorretorUsuarioId = Number(ident.usuarioId);
+      finalProfessorId = ident.professorIds?.[0] ? Number(ident.professorIds[0]) : Number(ident.usuarioId);
+      nome = ident.nome || "Corretor";
+      perfilCorretor = ident.perfil || "gestao";
+    } else {
+      const candProfId = professor_id ? Number(professor_id) : null;
+      const candUserId = usuario_id ? Number(usuario_id) : null;
+
+      // 1) Se enviou usuario_id explícito SEM professor_id (ex.: coordenador/diretor/supervisor)
+      let userRowExplicit = null;
+      if (candUserId) {
+        const [uRows] = await pool.query(
+          "SELECT id, nome, cpf, perfil FROM usuarios WHERE id = ? AND escola_id = ? LIMIT 1",
+          [candUserId, escola_id]
+        );
+        userRowExplicit = uRows?.[0] || null;
+      }
+
+      // 2) Tentar localizar registro em `professores` da MESMA escola
+      let profRow = null;
+      if (candProfId) {
+        const [pRows] = await pool.query(
+          "SELECT id, nome, cpf FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
+          [candProfId, escola_id]
+        );
+        profRow = pRows?.[0] || null;
+      }
+
+      if (profRow && (!userRowExplicit || !candUserId || candProfId !== candUserId)) {
+        finalProfessorId = Number(profRow.id);
+        nome = profRow.nome;
+        perfilCorretor = userRowExplicit?.perfil || "professor";
+
+        if (userRowExplicit && limparCpf(userRowExplicit.cpf) === limparCpf(profRow.cpf)) {
+          finalCorretorUsuarioId = Number(userRowExplicit.id);
+        } else {
+          const cpfProf = limparCpf(profRow.cpf);
+          if (cpfProf) {
+            const [uMatch] = await pool.query(
+              `SELECT id FROM usuarios
+                WHERE escola_id = ?
+                  AND REPLACE(REPLACE(REPLACE(REPLACE(cpf, '.', ''), '-', ''), ' ', ''), '/', '') = ?
+                ORDER BY ativo DESC, (perfil = 'professor') DESC, id ASC
+                LIMIT 1`,
+              [escola_id, cpfProf]
+            );
+            finalCorretorUsuarioId = uMatch?.[0]?.id ? Number(uMatch[0].id) : null;
+          }
+        }
+      } else {
+        // 3) Tratar como usuário da escola (coordenador, diretor, vice, supervisor, apoio, etc.)
+        const targetUserId = candUserId || candProfId;
+        const [uRows] = userRowExplicit
+          ? [[userRowExplicit]]
+          : await pool.query(
+              "SELECT id, nome, cpf, perfil FROM usuarios WHERE id = ? AND escola_id = ? LIMIT 1",
+              [targetUserId, escola_id]
+            );
+        const uRow = uRows?.[0];
+        if (!uRow) {
+          return res.status(404).json({ error: "Corretor selecionado não encontrado nesta escola." });
+        }
+
+        finalCorretorUsuarioId = Number(uRow.id);
+        nome = uRow.nome;
+        perfilCorretor = uRow.perfil || "gestao";
+
+        const cpfUser = limparCpf(uRow.cpf);
+        if (cpfUser) {
+          const [pMatch] = await pool.query(
+            `SELECT id, nome FROM professores
+              WHERE escola_id = ?
+                AND REPLACE(REPLACE(REPLACE(REPLACE(cpf, '.', ''), '-', ''), ' ', ''), '/', '') = ?
+              ORDER BY (status = 'ativo') DESC, id ASC
+              LIMIT 1`,
+            [escola_id, cpfUser]
+          );
+          // Só usa pMatch.id se o registro em professores for da mesma pessoa (evita CPF trocado entre servidores)
+          if (pMatch?.[0]?.id && (!pMatch[0].nome || pMatch[0].nome.trim().toUpperCase() === uRow.nome.trim().toUpperCase())) {
+            finalProfessorId = Number(pMatch[0].id);
+          }
+        }
+        if (!finalProfessorId) {
+          finalProfessorId = Number(uRow.id);
+        }
+      }
+    }
+
     const [result] = await pool.query(
-      "UPDATE gabarito_lotes SET professor_id = ? WHERE id = ? AND escola_id = ?",
-      [professor_id, loteId, escola_id]
+      `UPDATE gabarito_lotes
+          SET professor_id = ?,
+              corretor_usuario_id = ?,
+              updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND escola_id = ?`,
+      [finalProfessorId, finalCorretorUsuarioId, loteId, escola_id]
     );
     if (result.affectedRows === 0) {
       return res.status(404).json({ error: "Lote não encontrado." });
     }
 
-    // Buscar nome: primeiro tenta na tabela professores, depois em usuarios
-    let nome = "";
-    const [profRows] = await pool.query("SELECT nome FROM professores WHERE id = ?", [professor_id]);
-    if (profRows[0]?.nome) {
-      nome = profRows[0].nome;
-    } else {
-      const [userRows] = await pool.query("SELECT nome FROM usuarios WHERE id = ?", [professor_id]);
-      nome = userRows[0]?.nome || "";
-    }
+    const vinculadoAMim = loteVinculadoAoUsuario(
+      {
+        professor_id: finalProfessorId,
+        corretor_usuario_id: finalCorretorUsuarioId,
+        prof_table_id: finalProfessorId !== finalCorretorUsuarioId ? finalProfessorId : null,
+      },
+      ident
+    );
 
-    res.json({ ok: true, professor_id, professor_nome: nome });
+    res.json({
+      ok: true,
+      professor_id: finalProfessorId,
+      corretor_usuario_id: finalCorretorUsuarioId,
+      professor_nome: nome,
+      professor_perfil: perfilCorretor,
+      vinculado_a_mim: vinculadoAMim,
+      avisos_pendentes: pendentesVinculo.length,
+    });
   } catch (err) {
     console.error("Erro ao vincular professor:", err);
     res.status(500).json({ error: "Erro ao vincular professor." });
@@ -1303,15 +1424,14 @@ router.get("/meu-lote", verificarEscola, async (req, res) => {
 // Coordenador/diretor libera uma turma específica para re-correção após importação
 router.post("/:id/liberar-correcao", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
-  const perfil = req.user.perfil || req.user.role;
   const loteId = req.params.id;
 
-  const perfisPermitidos = ["coordenador", "diretor", "supervisor", "admin"];
-  if (!perfisPermitidos.includes(perfil)) {
-    return res.status(403).json({ error: "Apenas coordenador ou direção podem liberar turmas para re-correção." });
-  }
-
   try {
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+    if (!ident.isGestao) {
+      return res.status(403).json({ error: "Apenas coordenação ou direção podem liberar turmas para re-correção." });
+    }
+
     const [[lote]] = await pool.query(
       `SELECT l.id, l.turma_nome, l.avaliacao_id, av.status AS avaliacao_status
        FROM gabarito_lotes l
@@ -1336,7 +1456,7 @@ router.post("/:id/liberar-correcao", verificarEscola, async (req, res) => {
       [loteId, escola_id]
     );
 
-    console.log(`[liberar-correcao] Lote #${loteId} (${lote.turma_nome}) liberado por ${perfil}`);
+    console.log(`[liberar-correcao] Lote #${loteId} (${lote.turma_nome}) liberado por ${ident.perfil}`);
     res.json({ ok: true, lote_id: loteId, turma_nome: lote.turma_nome, liberado_correcao: true });
   } catch (err) {
     console.error("Erro ao liberar turma:", err);
@@ -1348,15 +1468,14 @@ router.post("/:id/liberar-correcao", verificarEscola, async (req, res) => {
 // Coordenador/diretor re-bloqueia manualmente uma turma
 router.post("/:id/bloquear-correcao", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
-  const perfil = req.user.perfil || req.user.role;
   const loteId = req.params.id;
 
-  const perfisPermitidos = ["coordenador", "diretor", "supervisor", "admin"];
-  if (!perfisPermitidos.includes(perfil)) {
-    return res.status(403).json({ error: "Apenas coordenador ou direção podem bloquear turmas." });
-  }
-
   try {
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+    if (!ident.isGestao) {
+      return res.status(403).json({ error: "Apenas coordenação ou direção podem bloquear turmas." });
+    }
+
     const [result] = await pool.query(
       "UPDATE gabarito_lotes SET liberado_correcao = 0 WHERE id = ? AND escola_id = ?",
       [loteId, escola_id]
@@ -1374,17 +1493,26 @@ router.post("/:id/bloquear-correcao", verificarEscola, async (req, res) => {
 });
 
 // ─── GET /api/gabarito-lotes?avaliacao_id=X ──────────────────────────────────
-// Lista todos os lotes de uma avaliação (inclui professor vinculado)
+// Lista todos os lotes de uma avaliação (inclui professor vinculado e flag server-side vinculado_a_mim)
 router.get("/", verificarEscola, async (req, res) => {
-
   const { escola_id } = req.user;
   const { avaliacao_id } = req.query;
 
   try {
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+
     let sql = `
       SELECT l.*,
         l.professor_id,
-        COALESCE(p.nome, u.nome) AS professor_nome,
+        l.corretor_usuario_id,
+        p.id AS prof_table_id,
+        p.cpf AS prof_cpf,
+        COALESCE(u_corr.nome, p.nome, u_leg.nome) AS professor_nome,
+        COALESCE(
+          CASE WHEN p.id IS NOT NULL AND u_corr.id IS NULL THEN 'professor' ELSE NULL END,
+          u_corr.perfil,
+          u_leg.perfil
+        ) AS professor_perfil,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id) as total_arquivos_real,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'corrigido') as total_corrigidos_real,
         (SELECT COUNT(*) FROM gabarito_arquivos a WHERE a.lote_id = l.id AND a.status = 'anulado') as total_anulados,
@@ -1407,8 +1535,9 @@ router.get("/", verificarEscola, async (req, res) => {
          JOIN gabarito_arquivos a2 ON a2.id = m.arquivo_id
          WHERE a2.lote_id = l.id AND m.status = 'pendente') as ajustes_pendentes
       FROM gabarito_lotes l
-      LEFT JOIN professores p ON p.id = l.professor_id
-      LEFT JOIN usuarios u ON u.id = l.professor_id
+      LEFT JOIN professores p ON p.id = l.professor_id AND p.escola_id = l.escola_id
+      LEFT JOIN usuarios u_corr ON u_corr.id = l.corretor_usuario_id AND u_corr.escola_id = l.escola_id
+      LEFT JOIN usuarios u_leg ON p.id IS NULL AND l.corretor_usuario_id IS NULL AND u_leg.id = l.professor_id AND u_leg.escola_id = l.escola_id
       WHERE l.escola_id = ?
     `;
     const params = [escola_id];
@@ -1420,7 +1549,17 @@ router.get("/", verificarEscola, async (req, res) => {
 
     sql += " ORDER BY l.created_at DESC";
     const [rows] = await pool.query(sql, params);
-    res.json(rows);
+
+    const enriched = rows.map((r) => {
+      const { prof_cpf, ...rest } = r;
+      return {
+        ...rest,
+        vinculado_a_mim: loteVinculadoAoUsuario(r, ident),
+        pode_gerenciar_lote: ident.isGestao,
+      };
+    });
+
+    res.json(enriched);
   } catch (err) {
     console.error("Erro ao listar lotes:", err);
     res.status(500).json({ error: "Erro ao listar lotes." });
@@ -1485,7 +1624,7 @@ router.get("/:id/arquivos", verificarEscola, async (req, res) => {
 // Corrige um arquivo específico (compara com gabarito oficial) e salva resultado
 router.post("/arquivos/:id/corrigir", verificarEscola, async (req, res) => {
   const { escola_id } = req.user;
-  const userId = req.user.id || req.user.userId;
+  const userId = req.user.usuario_id || req.user.usuarioId || req.user.id;
   const arquivoId = req.params.id;
 
   try {
@@ -2569,92 +2708,116 @@ router.get("/corretores-disponiveis", verificarEscola, async (req, res) => {
   };
 
   try {
-    // 1) Professores ativos (tabela professores)
-    //    Agrupados por CPF para evitar duplicatas (um professor pode ter múltiplos
-    //    registros por disciplina/turno). Usa MIN(p.id) como ID canônico.
-    //    Retorna disciplinas concatenadas para exibição no modal.
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
+
+    // 1) Professores ativos (tabela professores), deduplicados por CPF limpo
     const [profs] = await pool.query(
       `SELECT
          MIN(p.id) AS id,
          p.nome,
+         REPLACE(REPLACE(REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), ' ', ''), '/', '') AS clean_cpf,
+         MIN(u.id) AS usuario_id,
          COALESCE(MIN(p.foto), MIN(u.foto)) AS foto,
          'professor' AS perfil,
          'ativo' AS status,
-         GROUP_CONCAT(DISTINCT d.nome ORDER BY d.nome SEPARATOR ', ') AS disciplina_nome,
-         MIN(p.turno) AS turno
+         GROUP_CONCAT(DISTINCT COALESCE(d_pv.nome, d.nome) ORDER BY COALESCE(d_pv.nome, d.nome) SEPARATOR ', ') AS disciplina_nome,
+         COALESCE(MIN(pv.turno), MIN(p.turno)) AS turno
        FROM professores p
        LEFT JOIN usuarios u
-         ON REPLACE(REPLACE(u.cpf, '.', ''), '-', '') = REPLACE(REPLACE(p.cpf, '.', ''), '-', '')
+         ON REPLACE(REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), ' ', ''), '/', '') =
+            REPLACE(REPLACE(REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), ' ', ''), '/', '')
          AND u.escola_id = p.escola_id
+         AND u.ativo = 1
        LEFT JOIN disciplinas d ON d.id = p.disciplina_id
+       LEFT JOIN professor_vinculos pv ON pv.professor_id = p.id AND pv.escola_id = p.escola_id
+       LEFT JOIN disciplinas d_pv ON d_pv.id = pv.disciplina_id
        WHERE p.escola_id = ? AND p.status = 'ativo'
-       GROUP BY REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), p.nome
+       GROUP BY REPLACE(REPLACE(REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), ' ', ''), '/', ''), p.nome
        ORDER BY p.nome`,
       [escola_id]
     );
 
-    // 2) Outros usuários pedagógicos elegíveis (tabela usuarios)
-    //    Pedagogicos: diretor, vice_diretor, coordenador, supervisor, apoio
-    //    NÃO incluir: secretaria, militar, comandante
-    //    NÃO incluir 'professor' aqui — já vem da tabela professores (acima)
-    const perfisElegiveis = ['diretor', 'vice_diretor', 'coordenador', 'supervisor', 'apoio'];
+    // 2) Outros usuários pedagógicos elegíveis (coordenacao, coordenador, diretor, vice_diretor, supervisor_pedagogico, orientador, apoio...)
+    const perfisElegiveis = PERFIS_ELEGIVEIS_CORRETOR;
     const [usuarios] = await pool.query(
-      `SELECT u.id AS usuario_id, u.nome, u.perfil, u.foto
+      `SELECT u.id AS usuario_id, u.nome, u.perfil, u.foto,
+              REPLACE(REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), ' ', ''), '/', '') AS clean_cpf
        FROM usuarios u
        WHERE u.escola_id = ?
          AND u.ativo = 1
-         AND u.perfil IN (${perfisElegiveis.map(() => '?').join(',')})
+         AND LOWER(TRIM(u.perfil)) IN (${perfisElegiveis.map(() => '?').join(',')})
        ORDER BY u.nome`,
       [escola_id, ...perfisElegiveis]
     );
 
-    // 3) Combinar: professores com "id" (para vincular ao lote) + outros com "usuario_id"
-    //    O frontend usa professor.id para vincular-professor. Para outros usuários,
-    //    verificamos se eles também têm registro na tabela professores (mesmo CPF).
+    // 3) Combinar deduplicando APENAS por mesmo CPF limpo ou mesmo usuario_id
+    //    (NUNCA descartar uma conta de Diretor/Coordenador apenas porque o nome coincide com um registro de CPF distinto!)
     const resultado = [];
+    const cpfsAdicionados = new Set();
+    const userIdsAdicionados = new Set();
 
-    // Adicionar professores da tabela professores (já deduplicados via GROUP BY)
-    const nomesAdicionados = new Set();
     for (const p of profs) {
+      const uid = p.usuario_id ? Number(p.usuario_id) : null;
+      const isCurrent = Boolean(
+        (uid && ident.usuarioId && uid === Number(ident.usuarioId)) ||
+        (p.clean_cpf && ident.cleanCpf && p.clean_cpf === ident.cleanCpf)
+      );
       resultado.push({
-        id: p.id,
+        id: Number(p.id),
+        usuario_id: uid,
         nome: p.nome,
         foto: spacesUrl(p.foto),
         perfil: "professor",
         status: p.status,
         disciplina_nome: p.disciplina_nome || null,
         turno: p.turno || null,
+        is_current_user: isCurrent,
       });
-      nomesAdicionados.add((p.nome || "").toUpperCase().trim());
+      if (p.clean_cpf) cpfsAdicionados.add(p.clean_cpf);
+      if (uid) userIdsAdicionados.add(uid);
     }
 
-    // Adicionar outros usuários (evitar duplicatas — se o usuário já está como professor)
     for (const u of usuarios) {
-      const nomeUpper = (u.nome || "").toUpperCase().trim();
-      if (nomesAdicionados.has(nomeUpper)) continue; // evitar duplicata
-      // Tentar encontrar um professor_id correspondente (mesmo CPF)
-      const [profMatch] = await pool.query(
-        `SELECT p.id FROM professores p
-         JOIN usuarios u2 ON REPLACE(REPLACE(u2.cpf, '.', ''), '-', '') = REPLACE(REPLACE(p.cpf, '.', ''), '-', '')
-         WHERE u2.id = ? AND p.escola_id = ? AND p.status = 'ativo'
-         LIMIT 1`,
-        [u.usuario_id, escola_id]
-      );
+      const uid = Number(u.usuario_id);
+      if (userIdsAdicionados.has(uid)) continue;
+      if (u.clean_cpf && cpfsAdicionados.has(u.clean_cpf)) continue;
+
+      let profMatchId = null;
+      if (u.clean_cpf) {
+        const [profMatch] = await pool.query(
+          `SELECT p.id, p.nome FROM professores p
+            WHERE p.escola_id = ? AND p.status = 'ativo'
+              AND REPLACE(REPLACE(REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), ' ', ''), '/', '') = ?
+            LIMIT 1`,
+          [escola_id, u.clean_cpf]
+        );
+        if (profMatch?.[0]?.id && (!profMatch[0].nome || profMatch[0].nome.trim().toUpperCase() === (u.nome || "").trim().toUpperCase())) {
+          profMatchId = Number(profMatch[0].id);
+        }
+      }
+
+      const isCurrent = Boolean(ident.usuarioId && uid === Number(ident.usuarioId));
       resultado.push({
-        id: profMatch[0]?.id || null, // professor_id (se existe na tabela professores)
-        usuario_id: u.usuario_id,
+        id: profMatchId,
+        usuario_id: uid,
         nome: u.nome,
         foto: spacesUrl(u.foto),
         perfil: u.perfil,
         status: "ativo",
         disciplina_nome: null,
         turno: null,
+        is_current_user: isCurrent,
       });
-      nomesAdicionados.add(nomeUpper);
+      if (u.clean_cpf) cpfsAdicionados.add(u.clean_cpf);
+      userIdsAdicionados.add(uid);
     }
 
-    // Ordenar por nome
-    resultado.sort((a, b) => (a.nome || "").localeCompare(b.nome || ""));
+    // Ordenar: conta atual primeiro (para facilitar assumir correção), depois ordem alfabética
+    resultado.sort((a, b) => {
+      if (a.is_current_user && !b.is_current_user) return -1;
+      if (!a.is_current_user && b.is_current_user) return 1;
+      return (a.nome || "").localeCompare(b.nome || "");
+    });
 
     res.json(resultado);
   } catch (err) {
@@ -3383,9 +3546,12 @@ router.get("/scan-mobile/sessao-info", verificarEscola, async (req, res) => {
 
     // 3. Buscar ou criar lote para essa avaliação+turma (compatível com lotes criados na Web apenas por turma_nome)
     let [loteRows] = await pool.query(
-      `SELECT id, status, professor_id, turma_id FROM gabarito_lotes
-       WHERE avaliacao_id = ? AND escola_id = ? AND (turma_id = ? OR turma_nome = ?)
-       ORDER BY (turma_id = ?) DESC, id ASC
+      `SELECT l.id, l.status, l.professor_id, l.corretor_usuario_id, l.turma_id,
+              p.id AS prof_table_id, p.cpf AS prof_cpf
+       FROM gabarito_lotes l
+       LEFT JOIN professores p ON p.id = l.professor_id AND p.escola_id = l.escola_id
+       WHERE l.avaliacao_id = ? AND l.escola_id = ? AND (l.turma_id = ? OR l.turma_nome = ?)
+       ORDER BY (l.turma_id = ?) DESC, l.id ASC
        LIMIT 1`,
       [avaliacao_id, escola_id, turma.id, turma.nome, turma.id]
     );
@@ -3409,8 +3575,10 @@ router.get("/scan-mobile/sessao-info", verificarEscola, async (req, res) => {
         loteId = relook[0]?.id;
       }
     } else {
-      // Regra de Blindagem (Professor Aplicador)
-      if (loteRows[0].professor_id && loteRows[0].professor_id !== req.user.id) {
+      // Regra de Blindagem (Professor Aplicador / Substituto / Gestão)
+      const identMobile = await resolverIdentidadeCorretorLogado(pool, req);
+      const temCorretorDefinido = Boolean(loteRows[0].professor_id || loteRows[0].corretor_usuario_id);
+      if (temCorretorDefinido && !identMobile.isGestao && !loteVinculadoAoUsuario(loteRows[0], identMobile)) {
         return res.status(403).json({
           error: "Acesso Negado: A correção desta turma foi atribuída a outro professor aplicador.",
         });

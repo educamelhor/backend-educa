@@ -13,6 +13,10 @@
 import { Router } from "express";
 import pool from "../db.js";
 import { normalizarConfigFormato, calcularCorrecaoGabarito } from "../utils/gabaritoScoring.js";
+import {
+  resolverIdentidadeCorretorLogado,
+  loteVinculadoAoUsuario,
+} from "../utils/gabaritoCorretorHelper.js";
 
 const router = Router();
 
@@ -26,18 +30,23 @@ function anoLetivoAtual() {
 
 // ─── GET /api/gabarito-avaliacoes ────────────────────────────────────────────
 // Lista todas as avaliações da escola (opcionalmente filtradas por status)
+// Inclui contadores agregados de lotes e vínculo server-side com o corretor logado
 router.get("/", async (req, res) => {
   try {
     const { escola_id } = req.user;
     const { status, bimestre, limit } = req.query;
+    const ident = await resolverIdentidadeCorretorLogado(pool, req);
 
     let sql = `
       SELECT ga.*,
         COALESCE(arq_agg.total_arquivos_lotes, 0) AS total_arquivos_lotes,
+        COALESCE(arq_agg.total_corrigidos_lotes, 0) AS total_corrigidos_lotes,
         COALESCE(resp_agg.total_respostas, 0) AS total_respostas
       FROM gabarito_avaliacoes ga
       LEFT JOIN (
-        SELECT gl.avaliacao_id, COUNT(garq.id) AS total_arquivos_lotes
+        SELECT gl.avaliacao_id,
+               COUNT(garq.id) AS total_arquivos_lotes,
+               SUM(CASE WHEN garq.status IN ('corrigido', 'anulado', 'ausente') THEN 1 ELSE 0 END) AS total_corrigidos_lotes
         FROM gabarito_lotes gl
         JOIN gabarito_arquivos garq ON garq.lote_id = gl.id
         WHERE gl.escola_id = ?
@@ -72,18 +81,108 @@ router.get("/", async (req, res) => {
 
     const [rows] = await pool.query(sql, params);
 
+    // Agregar metadados de lotes em 1 única query para eliminar N+1 chamadas na tela Corrigir
+    const avIds = rows.map((r) => Number(r.id)).filter(Boolean);
+    const lotesStatsByAv = new Map();
+    if (avIds.length > 0) {
+      const ph = avIds.map(() => "?").join(",");
+      const [lotesRows] = await pool.query(
+        `SELECT l.id, l.avaliacao_id, l.turma_nome, l.status, l.professor_id, l.corretor_usuario_id,
+                l.liberado_correcao,
+                p.id AS prof_table_id, p.cpf AS prof_cpf,
+                COUNT(ga.id) AS arqs_total,
+                SUM(CASE WHEN ga.status IN ('corrigido', 'anulado', 'ausente') THEN 1 ELSE 0 END) AS arqs_resolvidos,
+                SUM(CASE WHEN ga.status = 'corrigido' THEN 1 ELSE 0 END) AS arqs_corrigidos
+           FROM gabarito_lotes l
+           LEFT JOIN professores p ON p.id = l.professor_id AND p.escola_id = l.escola_id
+           LEFT JOIN gabarito_arquivos ga ON ga.lote_id = l.id
+          WHERE l.escola_id = ? AND l.avaliacao_id IN (${ph})
+          GROUP BY l.id`,
+        [escola_id, ...avIds]
+      );
+
+      for (const lr of lotesRows) {
+        const avId = Number(lr.avaliacao_id);
+        if (!lotesStatsByAv.has(avId)) {
+          lotesStatsByAv.set(avId, {
+            total_lotes: 0,
+            lotes_sem_professor: 0,
+            lotes_em_aberto: 0,
+            meus_lotes_count: 0,
+            meus_lotes_pendentes_count: 0,
+            meus_arquivos_total: 0,
+            meus_arquivos_corrigidos: 0,
+            tem_lote_liberado_meu: false,
+            tem_lote_liberado_qualquer: false,
+            turma_liberada_nome: null,
+          });
+        }
+        const st = lotesStatsByAv.get(avId);
+        const totalArqs = Number(lr.arqs_total) || 0;
+        const resolvidos = Number(lr.arqs_resolvidos) || 0;
+        const corrigidos = Number(lr.arqs_corrigidos) || 0;
+        const emAberto = totalArqs > 0 && resolvidos < totalArqs;
+        const ehMeu = loteVinculadoAoUsuario(lr, ident);
+
+        st.total_lotes += 1;
+        if (!lr.professor_id && !lr.corretor_usuario_id) st.lotes_sem_professor += 1;
+        if (emAberto) st.lotes_em_aberto += 1;
+        if (lr.liberado_correcao) {
+          st.tem_lote_liberado_qualquer = true;
+          if (!st.turma_liberada_nome) st.turma_liberada_nome = lr.turma_nome;
+        }
+        if (ehMeu) {
+          st.meus_lotes_count += 1;
+          if (emAberto) st.meus_lotes_pendentes_count += 1;
+          st.meus_arquivos_total += totalArqs;
+          st.meus_arquivos_corrigidos += corrigidos;
+          if (lr.liberado_correcao) {
+            st.tem_lote_liberado_meu = true;
+            st.turma_liberada_nome = lr.turma_nome;
+          }
+        }
+      }
+    }
+
     // Parse JSON fields
-    const parsed = rows.map((r) => ({
-      ...r,
-      total_arquivos_lotes: Number(r.total_arquivos_lotes) || 0,
-      total_respostas: Number(r.total_respostas) || 0,
-      formato_questoes: r.formato_questoes || "multipla_escolha",
-      questoes_ce: safeJson(r.questoes_ce),
-      penalidade_ce: Number(r.penalidade_ce) ? 1 : 0,
-      gabarito_oficial: safeJson(r.gabarito_oficial),
-      disciplinas_config: safeJson(r.disciplinas_config),
-      turmas_ids: safeJson(r.turmas_ids),
-    }));
+    const parsed = rows.map((r) => {
+      const st = lotesStatsByAv.get(Number(r.id)) || {
+        total_lotes: 0,
+        lotes_sem_professor: 0,
+        lotes_em_aberto: 0,
+        meus_lotes_count: 0,
+        meus_lotes_pendentes_count: 0,
+        meus_arquivos_total: 0,
+        meus_arquivos_corrigidos: 0,
+        tem_lote_liberado_meu: false,
+        tem_lote_liberado_qualquer: false,
+        turma_liberada_nome: null,
+      };
+      return {
+        ...r,
+        total_arquivos_lotes: Number(r.total_arquivos_lotes) || 0,
+        total_corrigidos_lotes: Number(r.total_corrigidos_lotes) || 0,
+        total_respostas: Number(r.total_respostas) || 0,
+        total_lotes: st.total_lotes,
+        lotes_sem_professor: st.lotes_sem_professor,
+        lotes_em_aberto: st.lotes_em_aberto,
+        meus_lotes_count: st.meus_lotes_count,
+        meus_lotes_pendentes_count: st.meus_lotes_pendentes_count,
+        meus_arquivos_total: st.meus_arquivos_total,
+        meus_arquivos_corrigidos: st.meus_arquivos_corrigidos,
+        liberado_correcao_usuario: ident.isGestao
+          ? st.tem_lote_liberado_qualquer
+          : st.tem_lote_liberado_meu,
+        turma_liberada_nome: st.turma_liberada_nome,
+        usuario_is_gestao: ident.isGestao,
+        formato_questoes: r.formato_questoes || "multipla_escolha",
+        questoes_ce: safeJson(r.questoes_ce),
+        penalidade_ce: Number(r.penalidade_ce) ? 1 : 0,
+        gabarito_oficial: safeJson(r.gabarito_oficial),
+        disciplinas_config: safeJson(r.disciplinas_config),
+        turmas_ids: safeJson(r.turmas_ids),
+      };
+    });
 
     res.json(parsed);
   } catch (err) {
