@@ -173,6 +173,73 @@ const TIPOS_PORTARIA_VALIDOS = new Set(["ORDINARIO", "EMENDA"]);
 const STATUS_BLOQUEADOS_ESCOLA = new Set(["ENVIADO_UNIAG", "EM_ANALISE", "CONFERIDO_UNIAG", "VALIDADO_SEI"]);
 // Escola só (re)envia trimestre que está com ela: em elaboração ou devolvido em diligência
 const STATUS_ESCOLA_PODE_ENVIAR = new Set(["EM_ELABORACAO", "EM_DILIGENCIA"]);
+
+/**
+ * Avalia (Regra 1 + Regra 2 + Trava Anti-Cascata) se a escola/contabilidade pode retomar
+ * unilateralmente a edição de um trimestre enviado:
+ *  - REGRA 1: status === 'ENVIADO_UNIAG' (servidora ainda não clicou em receber/iniciar análise)
+ *             E nenhum trimestre posterior está enviado/em análise/validado na UNIAG -> PERMITIDO.
+ *  - REGRA 2: status === 'EM_ANALISE' | 'CONFERIDO_UNIAG' | 'VALIDADO_SEI' -> BLOQUEADO.
+ */
+export function avaliarPermissaoRetomadaEdicaoTrimestre({
+  exercicio,
+  trimestre,
+  statusAtual,
+  todasPrestacoesEscola = [],
+}) {
+  const st = String(statusAtual || "EM_ELABORACAO").toUpperCase().trim();
+  const anoNum = Number(exercicio);
+  const triNum = Number(trimestre);
+
+  if (st === "EM_ANALISE" || st === "CONFERIDO_UNIAG") {
+    return {
+      podeRetomar: false,
+      code: "UNIAG_JA_INICIOU_ANALISE",
+      motivo:
+        "A UNIAG já recebeu oficialmente este trimestre e iniciou a conferência técnica. A edição permanece bloqueada até a conclusão da análise ou eventual devolução em diligência.",
+    };
+  }
+  if (st === "VALIDADO_SEI") {
+    return {
+      podeRetomar: false,
+      code: "TRIMESTRE_JA_VALIDADO_SEI",
+      motivo:
+        "Este trimestre já foi validado pela Chefia da UNIAG para o SEI-GDF e não pode ser reaberto pela unidade.",
+    };
+  }
+  if (st !== "ENVIADO_UNIAG") {
+    return {
+      podeRetomar: false,
+      code: "STATUS_NAO_REABRIVEL",
+      motivo: "Este trimestre não está aguardando recebimento inicial da UNIAG.",
+    };
+  }
+
+  const posterioresBloqueados = (todasPrestacoesEscola || [])
+    .filter((p) => {
+      const pAno = Number(p?.exercicio);
+      const pTri = Number(p?.trimestre);
+      const pSt = String(p?.status || "").toUpperCase().trim();
+      if (!STATUS_BLOQUEADOS_ESCOLA.has(pSt)) return false;
+      return pAno > anoNum || (pAno === anoNum && pTri > triNum);
+    })
+    .sort((a, b) => Number(a.exercicio) - Number(b.exercicio) || Number(a.trimestre) - Number(b.trimestre));
+
+  if (posterioresBloqueados.length > 0) {
+    const prox = posterioresBloqueados[0];
+    return {
+      podeRetomar: false,
+      code: "CASCATA_TRIMESTRE_POSTERIOR_BLOQUEADO",
+      motivo: `Não é possível retomar a edição do ${triNum}º Trimestre/${anoNum} porque o ${prox.trimestre}º Trimestre/${prox.exercicio} já foi enviado ou está em conferência na UNIAG (proteção do saldo reprogramado).`,
+    };
+  }
+
+  return {
+    podeRetomar: true,
+    code: "OK",
+    motivo: null,
+  };
+}
 export const ANO_MARCO_ZERO_PDAF = 2025;
 
 export const PERIODOS_TRIMESTRE_LABEL = Object.freeze({
@@ -1494,12 +1561,26 @@ export function calcularExercicioCompletoPdaf({
     const prestInfo = prestacoesMap[tri] || null;
     const statusTri = prestInfo?.status || "EM_ELABORACAO";
 
+    const prestacoesNoMesmoAno = Object.entries(prestacoesMap || {}).map(([tKey, row]) => ({
+      exercicio,
+      trimestre: Number(tKey),
+      status: row?.status || "EM_ELABORACAO",
+    }));
+    const avalRetomada = avaliarPermissaoRetomadaEdicaoTrimestre({
+      exercicio,
+      trimestre: tri,
+      statusAtual: statusTri,
+      todasPrestacoesEscola: prestacoesNoMesmoAno,
+    });
+
     trimestres[tri] = {
       trimestre: tri,
       titulo: `${tri}º TRIMESTRE / ${exercicio}`,
       periodo: `${PERIODOS_TRIMESTRE_LABEL[tri]} de ${exercicio}`,
       status: statusTri,
       bloqueado_edicao: STATUS_BLOQUEADOS_ESCOLA.has(statusTri),
+      pode_retomar_edicao: avalRetomada.podeRetomar,
+      motivo_bloqueio_retomada: avalRetomada.motivo,
       prestacao: prestInfo
         ? {
             status: prestInfo.status,
@@ -2386,6 +2467,20 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     recursosPropriosHistoricos,
     prestacoesMapAlvo: prestacoesMap,
   });
+
+  // Recalcula `pode_retomar_edicao` considerando TODOS os exercícios da escola (ex.: 1º Tri/2026 enviado trava reabrir 4º Tri/2025)
+  for (let t = 1; t <= 4; t++) {
+    const td = resolvido.calculado?.trimestres?.[t];
+    if (!td) continue;
+    const avalCompleta = avaliarPermissaoRetomadaEdicaoTrimestre({
+      exercicio,
+      trimestre: t,
+      statusAtual: td.status,
+      todasPrestacoesEscola: prestRows || [],
+    });
+    td.pode_retomar_edicao = avalCompleta.podeRetomar;
+    td.motivo_bloqueio_retomada = avalCompleta.motivo;
+  }
 
   return {
     ok: true,
@@ -6114,7 +6209,11 @@ router.post("/pdaf/trimestres/:trimestre/enviar", async (req, res) => {
   }
 });
 
-// 11) POST /api/financeiro/pdaf/trimestres/:trimestre/reabrir — Retomar edição antes da validação UNIAG
+// 11) POST /api/financeiro/pdaf/trimestres/:trimestre/reabrir — Retomar edição antes do recebimento oficial UNIAG
+//     Blindagem Transacional (FOR UPDATE):
+//       - REGRA 1: permitido somente enquanto status === 'ENVIADO_UNIAG'
+//       - REGRA 2: bloqueado imediatamente após a servidora/chefe clicar em Receber/Iniciar Análise ('EM_ANALISE'+)
+//       - ANTI-CASCATA: bloqueado se qualquer trimestre posterior já estiver enviado/em análise/validado na UNIAG
 router.post("/pdaf/trimestres/:trimestre/reabrir", async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
@@ -6125,24 +6224,47 @@ router.post("/pdaf/trimestres/:trimestre/reabrir", async (req, res) => {
     return res.status(400).json({ ok: false, message: "Trimestre inválido." });
   }
 
+  let conn = null;
   try {
     await ensureFinanceiroTables(db);
-    const [[atual]] = await db.query(
-      "SELECT status FROM financeiro_pdaf_prestacoes WHERE escola_id = ? AND exercicio = ? AND trimestre = ? LIMIT 1",
-      [escolaId, exercicio, trimestre]
+    conn = typeof db.getConnection === "function" ? await db.getConnection() : db;
+    await conn.query("START TRANSACTION");
+
+    const [prestacoesRows] = await conn.query(
+      `SELECT exercicio, trimestre, status
+         FROM financeiro_pdaf_prestacoes
+        WHERE escola_id = ?
+          AND (exercicio > ? OR (exercicio = ? AND trimestre >= ?))
+        FOR UPDATE`,
+      [escolaId, exercicio, exercicio, trimestre]
     );
 
-    if (!atual || atual.status !== "ENVIADO_UNIAG") {
+    const linhaAlvo = (prestacoesRows || []).find(
+      (r) => Number(r.exercicio) === Number(exercicio) && Number(r.trimestre) === Number(trimestre)
+    );
+    const aval = avaliarPermissaoRetomadaEdicaoTrimestre({
+      exercicio,
+      trimestre,
+      statusAtual: linhaAlvo?.status || "EM_ELABORACAO",
+      todasPrestacoesEscola: prestacoesRows || [],
+    });
+
+    if (!aval.podeRetomar) {
+      await conn.query("ROLLBACK");
       return res.status(409).json({
         ok: false,
-        message: "Apenas trimestres aguardando conferência inicial podem ser retomados pela escola.",
+        code: aval.code,
+        message:
+          aval.motivo ||
+          "Apenas trimestres aguardando recebimento inicial da UNIAG podem ser retomados pela escola.",
       });
     }
 
-    await db.query(
+    await conn.query(
       "UPDATE financeiro_pdaf_prestacoes SET status = 'EM_ELABORACAO' WHERE escola_id = ? AND exercicio = ? AND trimestre = ?",
       [escolaId, exercicio, trimestre]
     );
+    await conn.query("COMMIT");
 
     await registrarHistoricoPrestacao(db, {
       escolaId,
@@ -6158,10 +6280,16 @@ router.post("/pdaf/trimestres/:trimestre/reabrir", async (req, res) => {
       ip: String(req.headers?.["x-forwarded-for"] || req.ip || "").split(",")[0].trim(),
     });
 
-    return res.json({ ok: true, message: `Edição do ${trimestre}º Trimestre reaberta.` });
+    return res.json({
+      ok: true,
+      message: `Edição do ${trimestre}º Trimestre/${exercicio} retomada com sucesso.`,
+    });
   } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
     console.error("[FINANCEIRO][REABRIR TRIMESTRE]", err);
-    return res.status(500).json({ ok: false, message: "Erro ao reabrir trimestre." });
+    return res.status(500).json({ ok: false, message: "Erro ao retomar a edição do trimestre." });
+  } finally {
+    if (conn && conn !== db && typeof conn.release === "function") conn.release();
   }
 });
 

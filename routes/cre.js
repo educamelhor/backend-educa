@@ -94,6 +94,55 @@ function getGestorCreLabel(req) {
   return nome || cargo;
 }
 
+/**
+ * Blindagem de Custódia (Regra 1 -> Regra 2):
+ * Se um trimestre está 'ENVIADO_UNIAG' e qualquer servidora/chefe da UNIAG abre anexo
+ * comprobatório ou gera o PDF oficial daquele trimestre, assume oficialmente a custódia
+ * ('EM_ANALISE'), travando imediatamente o botão 'Retomar Edição' da escola/contador.
+ */
+async function assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, exercicio, trimestre) {
+  const eid = Number(escolaId);
+  const ano = Number(exercicio);
+  const tri = Number(trimestre);
+  if (!eid || !ano || ![1, 2, 3, 4].includes(tri)) return false;
+
+  try {
+    const gestorLabel = getGestorCreLabel(req);
+    const [upd] = await db.query(
+      `UPDATE financeiro_pdaf_prestacoes
+          SET status = 'EM_ANALISE',
+              analisado_por = ?,
+              analisado_em = NOW()
+        WHERE escola_id = ?
+          AND exercicio = ?
+          AND trimestre = ?
+          AND status = 'ENVIADO_UNIAG'`,
+      [gestorLabel, eid, ano, tri]
+    );
+    if (upd?.affectedRows > 0) {
+      await registrarHistoricoPrestacao(db, {
+        escolaId: eid,
+        exercicio: ano,
+        trimestre: tri,
+        origem: "UNIAG",
+        acao: "EM_ANALISE",
+        statusAnterior: "ENVIADO_UNIAG",
+        statusNovo: "EM_ANALISE",
+        parecer: "Custódia técnica iniciada oficialmente pela UNIAG.",
+        usuarioId: req.cre_usuario?.id,
+        usuarioNome: req.cre_usuario?.nome,
+        perfil: req.cre_usuario?.perfil,
+        cargo: req.cargo_regional,
+        ip: getIpReq(req),
+      });
+      return true;
+    }
+  } catch (err) {
+    console.warn("[CRE][CUSTODIA_AUTO]", err?.message);
+  }
+  return false;
+}
+
 // ── Carregador em lote dos dados PDAF de todas as escolas de uma Regional ──
 async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRaw) {
   const exercicio = parseExercicio(exercicioRaw);
@@ -1110,7 +1159,7 @@ router.get(
       }
 
       const [[docRow]] = await db.query(
-        `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+        `SELECT id, escola_id, exercicio, trimestre, nome_original, mime_type, storage_provider, storage_key
            FROM financeiro_pdaf_documentos
           WHERE id = ? AND escola_id = ?
           LIMIT 1`,
@@ -1120,6 +1169,7 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
+      await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
       const acesso = await gerarAcessoDocumentoPdaf(docRow, 900);
       return res.json(acesso);
     } catch (err) {
@@ -1149,6 +1199,25 @@ router.get(
           ok: false,
           message: "Unidade escolar fora da jurisdição desta Coordenação Regional.",
         });
+      }
+      const idsNum = String(req.query.ids || "")
+        .split(",")
+        .map((s) => Number(String(s).trim()))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (idsNum.length > 0) {
+        const [[primeiroDoc]] = await db.query(
+          "SELECT exercicio, trimestre FROM financeiro_pdaf_documentos WHERE id = ? AND escola_id = ? LIMIT 1",
+          [idsNum[0], escolaId]
+        );
+        if (primeiroDoc) {
+          await assumirCustodiaAnaliseAutomaticaUniag(
+            db,
+            req,
+            escolaId,
+            primeiroDoc.exercicio,
+            primeiroDoc.trimestre
+          );
+        }
       }
       return await responderDossieMescladoPdaf(db, res, escolaId, req.query.ids);
     } catch (err) {
@@ -1185,7 +1254,7 @@ router.get(
       }
 
       const [[docRow]] = await db.query(
-        `SELECT id, escola_id, nome_original, mime_type, storage_provider, storage_key
+        `SELECT id, escola_id, exercicio, trimestre, nome_original, mime_type, storage_provider, storage_key
            FROM financeiro_pdaf_documentos
           WHERE id = ? AND escola_id = ?
           LIMIT 1`,
@@ -1195,6 +1264,7 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
+      await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
       const buffer = await lerBufferDocumentoPdaf(docRow);
       const safeName = String(docRow.nome_original || "documento.pdf").replace(/[^\x20-\x7E]/g, "_");
       res.setHeader("Content-Type", docRow.mime_type || "application/pdf");
@@ -1510,6 +1580,10 @@ router.get(
           ok: false,
           message: "Unidade escolar não encontrada ou não vinculada a esta Coordenação Regional.",
         });
+      }
+
+      if (modo === "trimestre") {
+        await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, exercicio, trimestre);
       }
 
       const [dadosPdaf, logos] = await Promise.all([
