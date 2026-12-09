@@ -29,6 +29,7 @@ import {
 } from "../services/pdafDocumentoExtractor.js";
 import { getEscolaLogos } from "../utils/logoHelper.js";
 import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
+import { mesclarArquivosDossiePdaf } from "../services/pdafMergeService.js";
 import { registrarHistoricoPrestacao } from "../services/creUniagService.js";
 
 const router = express.Router();
@@ -4940,6 +4941,68 @@ router.delete("/pdaf/despesas/:id", async (req, res) => {
   } catch (err) {
     console.error("[FINANCEIRO][DELETE /pdaf/despesas/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao remover compra/despesa." });
+  }
+});
+
+// Helper compartilhado (Escola + UNIAG): lê e mescla em 1 PDF os anexos informados por ID,
+// restritos estritamente à escola informada (anti-IDOR) e ao mesmo card (tipo_doc).
+export async function responderDossieMescladoPdaf(db, res, escolaId, idsRaw) {
+  const ids = Array.from(
+    new Set(
+      String(idsRaw || "")
+        .split(",")
+        .map((s) => Number(String(s).trim()))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    )
+  ).slice(0, 30);
+  if (!escolaId || ids.length === 0) {
+    return res.status(400).json({ ok: false, message: "Informe os documentos a mesclar." });
+  }
+
+  await ensureFinanceiroTables(db);
+  const [rows] = await db.query(
+    `SELECT id, escola_id, tipo_doc, nome_original, mime_type, storage_provider, storage_key
+       FROM financeiro_pdaf_documentos
+      WHERE escola_id = ? AND id IN (?)
+      ORDER BY id ASC`,
+    [escolaId, ids]
+  );
+  if (!rows || rows.length !== ids.length) {
+    return res.status(404).json({ ok: false, message: "Um ou mais documentos não pertencem a esta unidade escolar." });
+  }
+  const tipos = new Set(rows.map((r) => r.tipo_doc));
+  if (tipos.size > 1) {
+    return res.status(400).json({ ok: false, message: "Só é possível mesclar arquivos do mesmo card do dossiê." });
+  }
+
+  const arquivos = [];
+  for (const r of rows) {
+    let buffer = null;
+    try {
+      buffer = await lerBufferDocumentoPdaf(r);
+    } catch (e) {
+      console.error("[PDAF][mesclar] falha ao ler doc", r.id, e?.message);
+    }
+    arquivos.push({ nome_original: r.nome_original, mime_type: r.mime_type, buffer });
+  }
+
+  const { buffer, paginas, avisos } = await mesclarArquivosDossiePdaf(arquivos);
+  const rotulo = { OS_ORCAMENTOS: "OS_Orcamentos", NOTA_FISCAL: "Notas_Fiscais", COMPROVANTE: "Comprovantes" }[rows[0].tipo_doc] || "Dossie";
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="${rotulo}_mesclado_${rows.length}_arquivos.pdf"`);
+  res.setHeader("X-Dossie-Paginas", String(paginas));
+  res.setHeader("X-Dossie-Avisos", String(avisos.length));
+  return res.send(buffer);
+}
+
+// 9.0) GET /api/financeiro/pdaf/documentos-mesclados?ids=1,2,3 — Vários arquivos do mesmo card em 1 PDF
+router.get("/pdaf/documentos-mesclados", async (req, res) => {
+  const db = req.db || pool;
+  try {
+    return await responderDossieMescladoPdaf(db, res, getEscolaId(req), req.query.ids);
+  } catch (err) {
+    console.error("[FINANCEIRO][GET /pdaf/documentos-mesclados]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao mesclar os documentos do dossiê." });
   }
 });
 

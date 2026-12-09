@@ -29,6 +29,7 @@ import {
   resolverCadeiaMultiAnualPdaf,
   carregarDadosCompletosPdafEscola,
   gerarBufferPlanilhaPdaf,
+  responderDossieMescladoPdaf,
 } from "./financeiro.js";
 import {
   CARGOS_CRE_LABELS,
@@ -965,6 +966,32 @@ router.get(
         ok: false,
         message: err?.message || "Erro ao gerar acesso ao documento comprobatório.",
       });
+    }
+  }
+);
+
+router.get(
+  "/uniag/escolas/:escolaId/documentos-mesclados",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const escolaId = Number(req.params.escolaId);
+    try {
+      const [[escola]] = await db.query(
+        "SELECT id FROM escolas WHERE id = ? AND regional_id = ? LIMIT 1",
+        [escolaId, regionalId]
+      );
+      if (!escola) {
+        return res.status(404).json({
+          ok: false,
+          message: "Unidade escolar fora da jurisdição desta Coordenação Regional.",
+        });
+      }
+      return await responderDossieMescladoPdaf(db, res, escolaId, req.query.ids);
+    } catch (err) {
+      console.error("[CRE][GET /uniag/escolas/:escolaId/documentos-mesclados]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao mesclar documentos do dossiê." });
     }
   }
 );
