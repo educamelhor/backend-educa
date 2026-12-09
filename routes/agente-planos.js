@@ -675,6 +675,7 @@ router.post('/:id/exportar-notas', async (req, res) => {
     // ── 4. Busca alunos com notas (agrega sub-colunas via SUM por atividade) ──
     let notasRaw = [];
     try {
+      const turnoFiltro = String(plano.turno || '').trim();
       const [rows] = await db.query(`
         SELECT
           nd.item_idx,
@@ -686,10 +687,17 @@ router.post('/:id/exportar-notas', async (req, res) => {
           nd.cor
         FROM notas_diario nd
         JOIN alunos a ON a.id = nd.aluno_id
+        LEFT JOIN turmas t_nd ON t_nd.id = nd.turma_id
         WHERE nd.plano_id = ?
           AND nd.nota IS NOT NULL
           AND (a.status = 'ativo' OR a.status IS NULL)
-      `, [planoId]);
+          AND (
+            ? = ''
+            OR t_nd.id IS NULL
+            OR LOWER(TRIM(CONVERT(COALESCE(t_nd.turno, '') USING utf8mb4))) COLLATE utf8mb4_unicode_ci
+               = LOWER(TRIM(CONVERT(? USING utf8mb4))) COLLATE utf8mb4_unicode_ci
+          )
+      `, [planoId, turnoFiltro, turnoFiltro]);
       notasRaw = rows || [];
     } catch (e) {
       console.warn('[agente-planos] Erro ao buscar notas_diario:', e.message);

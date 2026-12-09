@@ -898,7 +898,7 @@ router.get('/diarios', async (req, res) => {
          = CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci
        AND t.escola_id = pa.escola_id
        AND t.ano       = pa.ano
-       AND (pa.turno IS NULL OR
+       AND (pa.turno IS NULL OR TRIM(pa.turno) = '' OR
             CONVERT(t.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
             = CONVERT(pa.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci)
       -- Obtém o professor via subquery consolidada por NOME da disciplina, evitando duplicatas de tabela disciplina
@@ -1145,7 +1145,7 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
           AND (pa.bimestre = ? OR pa.bimestre LIKE ?)
           AND CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci
               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-          AND (pa.turno IS NULL OR
+          AND (pa.turno IS NULL OR TRIM(pa.turno) = '' OR
                CONVERT(pa.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
                = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci)`,
       [escola_id, anoEfetivo, String(bimNum), `${bimNum}%`, turmaRow.nome, turmaRow.turno]

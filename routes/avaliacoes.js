@@ -149,8 +149,10 @@ router.get("/me", async (req, res) => {
 
     // ── Passo 2: planos da escola que cruzam as turmas e disciplinas acima ───────────────
     // Usamos pares exatos (turma + disciplina + turno) para evitar "data leakage"
-    // turno: se o plano tem turno gravado (novo), filtra exato; se NULL (legado), inclui normalmente
-    const conditions = vinculos.map(() => "(turmas = ? AND disciplina = ? AND (turno IS NULL OR turno = ?))").join(" OR ");
+    // turno: se o plano tem turno gravado (novo), filtra exato (case-insensitive); se vazio/NULL (legado), inclui normalmente
+    const conditions = vinculos
+      .map(() => "(turmas = ? AND disciplina = ? AND (turno IS NULL OR TRIM(turno) = '' OR LOWER(TRIM(turno)) = LOWER(TRIM(?))))")
+      .join(" OR ");
     
     let sql = `
       SELECT * FROM planos_avaliacao
@@ -226,7 +228,7 @@ async function enriquecerPlanosComDisciplinaOficial(pool, escolaId, planos) {
 router.get("/", async (req, res) => {
   try {
     const { escola_id } = req.user;
-    const { ano, disciplina, bimestre, semestre } = req.query;
+    const { ano, disciplina, bimestre, semestre, turno } = req.query;
 
     let sql = `SELECT * FROM planos_avaliacao WHERE escola_id = ?`;
     const params = [escola_id];
@@ -242,6 +244,10 @@ router.get("/", async (req, res) => {
     if (bimestre) {
       sql += ` AND bimestre = ?`;
       params.push(bimestre);
+    }
+    if (turno && String(turno).trim()) {
+      sql += ` AND (turno IS NULL OR TRIM(turno) = '' OR LOWER(TRIM(turno)) = LOWER(TRIM(?)))`;
+      params.push(String(turno).trim());
     }
 
     // Filtro por semestre (NULL = anual, 1 ou 2 = semestral)
@@ -275,6 +281,7 @@ router.get("/solicitacoes/pendentes", async (req, res) => {
          pa.disciplina,
          pa.bimestre,
          pa.turmas,
+         pa.turno,
          pa.ano,
          pa.status,
          pa.nome_codigo,
@@ -748,6 +755,7 @@ router.post("/", async (req, res) => {
       disciplina,
       bimestre,
       turmas,
+      turmas_detalhes = null,
       turno = null,
       ano = anoLetivoPadrao(),
       nome_codigo,
@@ -760,26 +768,74 @@ router.post("/", async (req, res) => {
     // NULL indica regime anual (compatível com dados existentes).
     const semestreNorm = [1, 2].includes(Number(semestre)) ? Number(semestre) : null;
 
-    // Vai desmembrar as turmas em planos individuais
-    const turmasArray = Array.isArray(turmas) ? turmas : turmas.split("-");
+    // Vai desmembrar as turmas em planos individuais preservando o turno individual de cada turma
+    const alvosTurmas = Array.isArray(turmas_detalhes) && turmas_detalhes.length > 0
+      ? turmas_detalhes.map((td) => ({
+          nome: String(td?.nome || td || "").trim(),
+          turno: td?.turno ? String(td.turno).trim() : "",
+        })).filter((td) => td.nome)
+      : (Array.isArray(turmas) ? turmas : String(turmas || "").split("-"))
+          .map((nm) => String(nm || "").trim())
+          .filter(Boolean)
+          .map((nm, _, arr) => ({
+            nome: nm,
+            // Em lote sem turmas_detalhes, resolve o turno por turma no banco para não contaminar turnos distintos
+            turno: arr.length === 1 && turno ? String(turno).trim() : "",
+          }));
+
     const planoIds = [];
 
-    for (const turmaUnica of turmasArray) {
+    for (const alvoTurma of alvosTurmas) {
+      const turmaUnica = alvoTurma.nome;
       let planoId;
 
-      // Busca se já existe o plano para essa escola+ano+bimestre+disciplina+turma (chave de unicidade da tabela)
-      // NOTA: A chave única da tabela no banco (uni_plano) é (escola_id, ano, bimestre, disciplina, turmas(200)).
-      // Não devemos restringir por turno ou semestre estrito com <=>, pois se o plano já existia com turno/semestre NULL
-      // ou atualizado, a restrição faria o SELECT não encontrar o plano e tentar um INSERT que falha por Duplicate Entry.
+      // Resolve turno efetivo da turma (caso não enviado, infere da modulação do professor ou cadastro da turma)
+      let turnoEfetivo = alvoTurma.turno || "";
+      if (!turnoEfetivo) {
+        const turnoHint = turno ? String(turno).trim() : "";
+        const [tCand] = await conn.query(
+          `SELECT t.turno,
+                  EXISTS(
+                    SELECT 1
+                    FROM usuarios u
+                    JOIN professores pr
+                      ON pr.escola_id = u.escola_id
+                     AND REPLACE(REPLACE(COALESCE(pr.cpf,''),'.',''),'-','') = REPLACE(REPLACE(COALESCE(u.cpf,''),'.',''),'-','')
+                    JOIN modulacao mo ON mo.professor_id = pr.id AND mo.turma_id = t.id
+                    WHERE u.id = ?
+                  ) AS eh_minha
+           FROM turmas t
+           WHERE t.escola_id = ? AND t.ano = ?
+             AND CONVERT(t.nome USING utf8mb4) COLLATE utf8mb4_unicode_ci
+                 = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
+           ORDER BY eh_minha DESC,
+                    (LOWER(TRIM(CONVERT(COALESCE(t.turno,'') USING utf8mb4))) COLLATE utf8mb4_unicode_ci
+                     = LOWER(TRIM(CONVERT(? USING utf8mb4))) COLLATE utf8mb4_unicode_ci) DESC,
+                    t.id ASC`,
+          [usuario_id || 0, escola_id, ano, turmaUnica, turnoHint]
+        );
+        if (tCand.length > 0 && tCand[0].turno) {
+          turnoEfetivo = String(tCand[0].turno).trim();
+        } else if (turnoHint) {
+          turnoEfetivo = turnoHint;
+        }
+      }
+
+      // Chave única uni_plano: (escola_id, ano, bimestre, disciplina, turmas(190), turno).
+      // Se existir plano legado com turno vazio (''), adota-o; caso contrário, isola estritamente por turnoEfetivo.
       const [[existente]] = await conn.query(
-        `SELECT id FROM planos_avaliacao 
+        `SELECT id, turno FROM planos_avaliacao 
          WHERE escola_id = ? AND ano = ? AND bimestre = ? AND disciplina = ? AND turmas = ?
+           AND (LOWER(TRIM(COALESCE(turno, ''))) = LOWER(TRIM(?)) OR TRIM(COALESCE(turno, '')) = '')
+         ORDER BY (LOWER(TRIM(COALESCE(turno, ''))) = LOWER(TRIM(?))) DESC, id ASC
          LIMIT 1`,
-        [escola_id, ano, bimestre, disciplina, turmaUnica]
+        [escola_id, ano, bimestre, disciplina, turmaUnica, turnoEfetivo, turnoEfetivo]
       );
 
       // Cada turma recebe um nome de código individual
-      const nomeCodigoIndividual = nome_codigo.replace(/-[UP]-/, `-U-`).replace("-BIM-P-", "-BIM-U-") + "-" + turmaUnica;
+      const sufixoTurnoCod = turnoEfetivo ? `-${turnoEfetivo.slice(0, 3).toUpperCase()}` : "";
+      const nomeCodigoIndividual =
+        nome_codigo.replace(/-[UP]-/, `-U-`).replace("-BIM-P-", "-BIM-U-") + "-" + turmaUnica + sufixoTurnoCod;
 
       if (existente) {
         planoId = existente.id;
@@ -792,8 +848,8 @@ router.post("/", async (req, res) => {
               WHERE escola_id = ? AND ano = ?
                 AND CONVERT(nome USING utf8mb4) COLLATE utf8mb4_unicode_ci
                     = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-                AND (? IS NULL OR CONVERT(turno USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci)`,
-            [escola_id, ano, turmaUnica, turno || null, turno || null]
+                AND (? = '' OR CONVERT(turno USING utf8mb4) COLLATE utf8mb4_unicode_ci = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci)`,
+            [escola_id, ano, turmaUnica, turnoEfetivo, turnoEfetivo]
           );
           for (const tc of turmasCheck) {
             const estBloq = await verificarEstadoBloqueioDiario(conn, {
@@ -820,11 +876,11 @@ router.post("/", async (req, res) => {
            SET status = ?, 
                nome_codigo = ?, 
                usuario_id = ?, 
-               turno = COALESCE(?, turno), 
+               turno = CASE WHEN ? <> '' THEN ? ELSE COALESCE(turno, '') END, 
                semestre = COALESCE(?, semestre), 
                updated_at = NOW() 
            WHERE id = ?`,
-          [status, nomeCodigoIndividual, usuario_id, turno || null, semestreNorm, planoId]
+          [status, nomeCodigoIndividual, usuario_id, turnoEfetivo, turnoEfetivo, semestreNorm, planoId]
         );
       } else {
         const [result] = await conn.query(
@@ -835,17 +891,19 @@ router.post("/", async (req, res) => {
              status = VALUES(status),
              nome_codigo = VALUES(nome_codigo),
              usuario_id = VALUES(usuario_id),
-             turno = COALESCE(VALUES(turno), turno),
+             turno = CASE WHEN VALUES(turno) <> '' THEN VALUES(turno) ELSE turno END,
              semestre = COALESCE(VALUES(semestre), semestre),
              updated_at = NOW()`,
-          [escola_id, disciplina, bimestre, semestreNorm, turmaUnica, turno || null, ano, status, nomeCodigoIndividual, usuario_id]
+          [escola_id, disciplina, bimestre, semestreNorm, turmaUnica, turnoEfetivo, ano, status, nomeCodigoIndividual, usuario_id]
         );
         planoId = result.insertId;
         if (!planoId) {
           const [[recuperado]] = await conn.query(
             `SELECT id FROM planos_avaliacao 
-             WHERE escola_id = ? AND ano = ? AND bimestre = ? AND disciplina = ? AND turmas = ? LIMIT 1`,
-            [escola_id, ano, bimestre, disciplina, turmaUnica]
+             WHERE escola_id = ? AND ano = ? AND bimestre = ? AND disciplina = ? AND turmas = ?
+               AND LOWER(TRIM(COALESCE(turno, ''))) = LOWER(TRIM(?))
+             LIMIT 1`,
+            [escola_id, ano, bimestre, disciplina, turmaUnica, turnoEfetivo]
           );
           planoId = recuperado?.id;
         }

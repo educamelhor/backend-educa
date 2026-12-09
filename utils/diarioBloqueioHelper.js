@@ -352,6 +352,7 @@ export async function resolverPlanoEBloqueioDisciplinaTurma(
           )
           AND (
             turno IS NULL
+            OR TRIM(turno) = ''
             OR CONVERT(turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
                = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
           )
@@ -475,6 +476,7 @@ export async function mapearBloqueiosDisciplinasTurma(
          )
          AND (
            pa.turno IS NULL
+           OR TRIM(pa.turno) = ''
            OR CONVERT(pa.turno USING utf8mb4) COLLATE utf8mb4_unicode_ci
               = CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
          )
