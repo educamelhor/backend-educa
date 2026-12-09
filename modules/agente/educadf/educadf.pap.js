@@ -533,10 +533,44 @@ async function diagnosticarAbasDiario(page) {
 // do plano NÃO está nela, a turma selecionada não é a dele (ex.: homônima de outro
 // turno). Prosseguir abriria o diário de outro docente → aborta com mensagem clara.
 // ============================================================================
-async function validarProfessorNaTurma(page, plano, tag) {
+async function validarProfessorNaTurma(page, plano, tag, candidatosTurma = []) {
   const opcoes = await page.evaluate(() => window.__ultimasOpcoesLombada?.['Professor'] || []).catch(() => []);
   const validas = opcoes.filter(o => o && !/no items|nenhum/i.test(o));
-  if (validas.length === 0) return; // lombada inexistente/sem leitura → mantém comportamento antigo
+  if (validas.length === 0) return false; // lombada inexistente/sem leitura → mantém comportamento antigo
+
+  // ── Turmas HOMÔNIMAS: o EDUCADF pode listar duas "7º Ano - A" (ex.: POMPS diurno + noturno).
+  //    Testa cada ocorrência e fica com a que tem o professor do plano.
+  if (candidatosTurma.length) {
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(400);
+    for (let idx = 0; idx < 4; idx++) {
+      await page.evaluate(() => {
+        const b = [...document.querySelectorAll('button.dc-lombada-botao')]
+          .find(x => ((x.getAttribute('aria-label') || '') + ' ' + (x.textContent || '')).toLowerCase().includes('turma'));
+        if (b) b.click();
+      }).catch(() => {});
+      await page.waitForSelector('.ng-option:not(.ng-option-disabled)', { timeout: 10000 }).catch(() => null);
+      await page.waitForTimeout(500);
+      const handles = await page.$$('.ng-option:not(.ng-option-disabled)');
+      const iguais = [];
+      for (const h of handles) {
+        const t = ((await h.textContent().catch(() => '')) || '').trim();
+        if (candidatosTurma.some(c => turmasCorrespondemEducaDF(c, t))) iguais.push(h);
+      }
+      if (iguais.length <= 1 || idx >= iguais.length) {
+        await page.keyboard.press('Escape').catch(() => {});
+        break;
+      }
+      console.log(`[${tag}] 🔁 Turma homônima: testando ocorrência ${idx + 1}/${iguais.length}...`);
+      await iguais[idx].click();
+      await page.waitForTimeout(1500);
+      const ok = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
+      if (ok) {
+        console.log(`[${tag}] ✅ Professor encontrado na ocorrência ${idx + 1} da turma homônima.`);
+        return true;
+      }
+    }
+  }
   console.warn(`[${tag}] Professor "${plano.professorNome}" não listado na turma. Professores no EDUCADF: ${validas.join(' | ')}`);
   throw Object.assign(
     new Error(
@@ -1920,8 +1954,8 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       if (plano.professorNome) {
         const profOk = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
         if (!profOk) {
-          await validarProfessorNaTurma(page, plano, 'educadf.pap');
-          console.warn('[educadf.pap] ⚠️  Lombada Professor não encontrada — continuando');
+          const resolvido = await validarProfessorNaTurma(page, plano, 'educadf.pap', candidatosTurma);
+          if (!resolvido) console.warn('[educadf.pap] ⚠️  Lombada Professor não encontrada — continuando');
         }
         await page.waitForTimeout(800);
       }
@@ -2455,6 +2489,7 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
     let botaoBimestreClicado = false;
     let bimNumEfetivoPAP = bimNumPAP;
     let tabsNuncaApareceram = true;
+    let semAbasBimestre = false;
     for (let tentativa = 1; tentativa <= 6 && !botaoBimestreClicado; tentativa++) {
       console.log(`[educadf.pap] 10a Tentativa ${tentativa}/6...`);
 
@@ -2480,6 +2515,21 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       }, bimNumPAP).catch(() => null);
 
       if (!tabInfo || tabInfo.error) {
+        // Diário de período único (ex.: Fundamental noturno da POMPS): sem abas "Xº Bimestre",
+        // mas a grade de procedimentos e o botão "Criar" já estão disponíveis → segue sem selecionar bimestre.
+        if (!tabInfo && tentativa >= 2) {
+          const periodoUnico = await page.evaluate(() => {
+            const temCriar = [...document.querySelectorAll('button')].some(b => /criar procedimento/i.test(b.textContent || '') && b.offsetParent !== null);
+            const procAtiva = [...document.querySelectorAll('a.nav-link, [role="tab"]')].some(l => /procedimentos avaliativos/i.test(l.textContent || '') && (l.classList.contains('active') || l.getAttribute('aria-selected') === 'true'));
+            return temCriar && procAtiva;
+          }).catch(() => false);
+          if (periodoUnico) {
+            console.log('[educadf.pap] ⚡ Diário sem abas de bimestre (período único) — prosseguindo direto na grade de procedimentos.');
+            semAbasBimestre = true;
+            botaoBimestreClicado = true;
+            break;
+          }
+        }
         // Portal lento: a aba Procedimentos pode não ter renderizado as abas de bimestre — re-clica nela
         if (tentativa % 2 === 0) {
           await page.evaluate(() => {
@@ -2582,7 +2632,7 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       return { found: true, active, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
     });
 
-    if (abaProcStatus.found && !abaProcStatus.active) {
+    if (!semAbasBimestre && abaProcStatus.found && !abaProcStatus.active) {
       console.log('[educadf.pap] 10c Aba Procedimentos saiu de foco após trocar bimestre — re-clicando...');
       await page.mouse.click(abaProcStatus.x, abaProcStatus.y);
       await session.delay(1000);
@@ -3041,8 +3091,8 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       if (plano.professorNome) {
         const profOk = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
         if (!profOk) {
-          await validarProfessorNaTurma(page, plano, 'educadf.notas');
-          console.warn('[educadf.notas] ⚠️ Lombada Professor não encontrada — continuando');
+          const resolvido = await validarProfessorNaTurma(page, plano, 'educadf.notas', candidatosTurmaN);
+          if (!resolvido) console.warn('[educadf.notas] ⚠️ Lombada Professor não encontrada — continuando');
         }
         await page.waitForTimeout(800);
       }
@@ -3447,6 +3497,18 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       }, bimNumNotas);
 
       if (!tabInfoN || tabInfoN.error) {
+        if (!tabInfoN && _t >= 2) {
+          const periodoUnicoN = await page.evaluate(() => {
+            const temGrade = !!document.querySelector('table[aria-label*="Procedimentos" i], .pa-grade, input.pa-nota, input[aria-label*="Nota de"]');
+            const temCriar = [...document.querySelectorAll('button')].some(b => /criar procedimento/i.test(b.textContent || '') && b.offsetParent !== null);
+            return temGrade || temCriar;
+          }).catch(() => false);
+          if (periodoUnicoN) {
+            console.log('[educadf.notas] ⚡ Diário sem abas de bimestre (período único) — prosseguindo direto na grade de notas.');
+            btnBimClicadoN = true;
+            break;
+          }
+        }
         console.warn(`[educadf.notas] ⚠️  Tentativa ${_t}/3: botão "${bimNumNotas}º Bimestre" não encontrado. Aguardando 2s...`);
         await session.delay(2000);
         continue;
