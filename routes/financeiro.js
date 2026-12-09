@@ -3723,7 +3723,8 @@ function extrairOrdemNumericaCompra(valor) {
   return Number.isFinite(n) && n > 0 && n < 999999 ? n : 999999;
 }
 
-// Calcula o mapa determinístico id -> código sequencial ("01", "02", "03"...) dentro de UM trimestre.
+// Calcula o mapa determinístico id -> código sequencial ("01", "02", "03"...) dentro de UM trimestre,
+// sempre em ordem cronológica de Data Pagto (lançamento retroativo é encaixado e as seguintes renumeradas).
 // Parcelas irmãs de uma mesma Compra Rateada (`grupo_rateio_uid`) recebem o MESMO número de Compra.
 export function calcularMapaSequenciaComprasTrimestre(rowsTrimestre = []) {
   const gruposMap = new Map();
@@ -3753,9 +3754,11 @@ export function calcularMapaSequenciaComprasTrimestre(rowsTrimestre = []) {
     }
   }
 
+  // Ordem CRONOLÓGICA estrita (Data Pagto). Em compras da mesma data, preserva a ordem
+  // numérica já existente (novas entram por último naquele dia) e, por fim, a ordem de criação.
   const gruposOrdenados = Array.from(gruposMap.values()).sort((a, b) => {
-    if (a.numAtual !== b.numAtual) return a.numAtual - b.numAtual;
     if (a.minData !== b.minData) return a.minData.localeCompare(b.minData);
+    if (a.numAtual !== b.numAtual) return a.numAtual - b.numAtual;
     return a.minId - b.minId;
   });
 
