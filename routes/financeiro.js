@@ -34,6 +34,92 @@ import { registrarHistoricoPrestacao } from "../services/creUniagService.js";
 
 const router = express.Router();
 
+const PERFIS_SUPER_FINANCEIRO = new Set([
+  "super_admin",
+  "admin_global",
+  "ceo",
+  "plataforma",
+]);
+
+function normalizarPerfilEscolarFinanceiro(raw) {
+  const p = String(raw || "").toLowerCase().trim();
+  if (p === "secretario") return "secretaria";
+  if (p === "vigilante") return "vigilancia";
+  if (p === "coordenador") return "coordenacao";
+  if (p === "supervisor") return "supervisor_pedagogico";
+  if (p === "sala_de_recurso") return "sala_recurso";
+  return p;
+}
+
+// Governança Zero-Trust (CEO + Contabilidade):
+// - scope="contabilidade": já validado por verificarEscola -> validarAcessoContabilUnidade
+// - PERFIS_SUPER: acesso irrestrito de governança
+// - scope="escola": exige liberação explícita do CEO em `escola_perfil_modulos` para o perfil
+export async function verificarGovernancaAcessoFinanceiro({ db, user, escolaId }) {
+  const scope = String(user?.scope || "escola").toLowerCase().trim();
+  if (scope === "contabilidade") return { ok: true };
+
+  const perfilNorm = normalizarPerfilEscolarFinanceiro(user?.perfil);
+  if (PERFIS_SUPER_FINANCEIRO.has(perfilNorm)) return { ok: true };
+
+  const eid = Number(escolaId);
+  if (!eid || Number.isNaN(eid) || eid <= 0 || !perfilNorm) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FINANCEIRO_PERFIL_NAO_AUTORIZADO",
+      message: "Sessão escolar sem permissão para o Módulo Financeiro.",
+    };
+  }
+
+  const [[liberado]] = await (db || pool).query(
+    `SELECT 1 AS ok
+       FROM escola_perfil_modulos
+      WHERE escola_id = ?
+        AND perfil = ?
+        AND ativo = 1
+        AND (modulo = 'financeiro' OR modulo LIKE 'financeiro.%')
+      LIMIT 1`,
+    [eid, perfilNorm]
+  );
+
+  if (!liberado) {
+    return {
+      ok: false,
+      status: 403,
+      code: "MODULO_FINANCEIRO_NAO_LIBERADO_CEO",
+      message:
+        "O Módulo Financeiro (PDAF) desta unidade está restrito ao Escritório de Contabilidade responsável ou depende de liberação expressa da governança central.",
+    };
+  }
+  return { ok: true };
+}
+
+router.use(async (req, res, next) => {
+  try {
+    if (req.method === "OPTIONS") return next();
+    const check = await verificarGovernancaAcessoFinanceiro({
+      db: req.db || pool,
+      user: req.user,
+      escolaId: getEscolaId(req),
+    });
+    if (!check.ok) {
+      return res.status(check.status || 403).json({
+        ok: false,
+        code: check.code,
+        message: check.message,
+      });
+    }
+    return next();
+  } catch (err) {
+    console.error("[FINANCEIRO][RBAC_ZERO_TRUST]", err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao verificar permissão de governança do Módulo Financeiro.",
+    });
+  }
+});
+
 const pdafDocsUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 20 * 1024 * 1024, files: 18 },
@@ -745,6 +831,202 @@ function extrairItemRendimentoNorm(raw) {
   };
 }
 
+function extrairNumeroPrincipalPortariaComparacao(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(/(\d[\d.]*)/);
+  if (!m) return "";
+  const n = Number(m[1].replace(/\./g, ""));
+  return Number.isFinite(n) && n > 0 ? String(n) : "";
+}
+
+function resumirMetadadosExtracaoDocumento(rawJson) {
+  if (!rawJson) return null;
+  try {
+    const obj = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+    if (!obj || typeof obj !== "object") return null;
+    return {
+      carimbo_nf: obj.carimbo_nf || null,
+      resumo_por_card: obj.resumo_por_card || null,
+      itens_conciliacao: Array.isArray(obj.conciliacao?.itens)
+        ? obj.conciliacao.itens.filter((i) => i && i.nivel !== "OK")
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function extrairAlertasAuditoriaOcrDespesasTrimestre(
+  despesasTri = [],
+  mapaPortariasPorId = new Map()
+) {
+  const grupos = new Map();
+  for (const d of despesasTri || []) {
+    const chave = d.grupo_rateio_uid ? `G_${d.grupo_rateio_uid}` : `D_${d.id}`;
+    if (!grupos.has(chave)) {
+      grupos.set(chave, {
+        principal: d,
+        parcelas: [d],
+      });
+    } else {
+      grupos.get(chave).parcelas.push(d);
+    }
+  }
+
+  const fmtMoeda = (cents) =>
+    centsToDecimal(cents).toLocaleString("pt-BR", {
+      style: "currency",
+      currency: "BRL",
+    });
+
+  const alertas = [];
+
+  for (const { principal: d, parcelas } of grupos.values()) {
+    const docs = Array.isArray(d.documentos) ? d.documentos : [];
+    if (docs.length === 0) continue;
+
+    // Prioriza metadados gravados junto ao anexo de NOTA_FISCAL (ou último anexo analisado)
+    const docsComMeta = docs.filter((doc) => doc.extracao_resumo);
+    if (docsComMeta.length === 0) continue;
+    const docNfMeta = [...docsComMeta].reverse().find((doc) => doc.tipo_doc === "NOTA_FISCAL");
+    const meta = (docNfMeta || docsComMeta[docsComMeta.length - 1]).extracao_resumo;
+    if (!meta) continue;
+
+    const temAnexoNf = docs.some((doc) => doc.tipo_doc === "NOTA_FISCAL");
+    const qtdAnexosCp = docs.filter((doc) => doc.tipo_doc === "COMPROVANTE").length;
+    const carimbo = meta.carimbo_nf || {};
+    const resumoCards = meta.resumo_por_card || {};
+
+    // 1) Nota Fiscal sem Carimbo PDAF identificado
+    if (temAnexoNf && Number(resumoCards?.nf?.arquivos || 0) > 0 && carimbo.detectado === false) {
+      alertas.push({
+        nivel: "AVISO",
+        origem: "AUDITORIA_OCR",
+        codigo: "NF_SEM_CARIMBO_PDAF",
+        compra: d.compra,
+        despesa_id: d.id,
+        fornecedor: d.fornecedor,
+        titulo: `Compra ${d.compra} — Nota Fiscal sem Carimbo PDAF`,
+        mensagem: `A Compra ${d.compra} (${d.fornecedor}) possui Nota Fiscal anexada sem carimbo de identificação do PDAF detectado pelo leitor óptico.`,
+      });
+    } else if (temAnexoNf && carimbo.detectado === true) {
+      const portariaLidaRaw = String(carimbo.portaria_lida || "").trim();
+      const numCarimbo = extrairNumeroPrincipalPortariaComparacao(portariaLidaRaw);
+
+      // 2) Carimbo detectado, mas campo Portaria em branco/ilegível
+      if (!portariaLidaRaw) {
+        alertas.push({
+          nivel: "AVISO",
+          origem: "AUDITORIA_OCR",
+          codigo: "CARIMBO_SEM_NUMERO_PORTARIA",
+          compra: d.compra,
+          despesa_id: d.id,
+          fornecedor: d.fornecedor,
+          titulo: `Compra ${d.compra} — Carimbo sem Nº de Portaria`,
+          mensagem: `A Compra ${d.compra} (${d.fornecedor}) apresenta carimbo PDAF na Nota Fiscal, mas o nº da Portaria está em branco ou ilegível.`,
+        });
+      } else if (numCarimbo) {
+        // 3) Carimbo indica Portaria X, mas contador lançou na Portaria Y
+        const usaPortaria = parcelas.some((p) => p.fonte_recurso !== "RENDIMENTO" && p.portaria_id);
+        if (usaPortaria) {
+          const portariasLancadas = parcelas
+            .map((p) => {
+              const pObj = p.portaria_id ? mapaPortariasPorId.get(Number(p.portaria_id)) : null;
+              return pObj?.numero_portaria || p.numero_portaria || p.fonte_codigo || "";
+            })
+            .filter(Boolean);
+          const bateAlguma = portariasLancadas.some(
+            (cod) => extrairNumeroPrincipalPortariaComparacao(cod) === numCarimbo
+          );
+          if (!bateAlguma && portariasLancadas.length > 0) {
+            alertas.push({
+              nivel: "AVISO",
+              origem: "AUDITORIA_OCR",
+              codigo: "DIVERGENCIA_PORTARIA_CARIMBO",
+              compra: d.compra,
+              despesa_id: d.id,
+              fornecedor: d.fornecedor,
+              titulo: `Compra ${d.compra} — Portaria do Carimbo Difere do Lançamento`,
+              mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o carimbo da Nota Fiscal indica Portaria "${portariaLidaRaw}", porém o contador debitou na Portaria ${[
+                ...new Set(portariasLancadas),
+              ].join(" + ")}.`,
+            });
+          }
+        }
+      }
+
+      // 4) Nº da OS no carimbo difere da OS registrada no lançamento
+      const osCarimboRaw = String(carimbo.os_lida || "").replace(/\D/g, "");
+      const osCampoTexto = String(d.ordem_servico_orcamentos || "");
+      const ehCotacao = /or[çc]amento|cota[çc][ãa]o|pesquisa|extrato|tarifa/i.test(osCampoTexto);
+      const osCampoDigitos = ehCotacao ? "" : osCampoTexto.replace(/\D/g, "");
+      if (
+        osCarimboRaw &&
+        osCampoDigitos &&
+        Number(osCarimboRaw) > 0 &&
+        Number(osCampoDigitos) > 0 &&
+        Number(osCarimboRaw) !== Number(osCampoDigitos)
+      ) {
+        alertas.push({
+          nivel: "AVISO",
+          origem: "AUDITORIA_OCR",
+          codigo: "DIVERGENCIA_OS_CARIMBO",
+          compra: d.compra,
+          despesa_id: d.id,
+          fornecedor: d.fornecedor,
+          titulo: `Compra ${d.compra} — Nº de OS Divergente no Carimbo`,
+          mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o carimbo da NF registra OS #${osCarimboRaw}, diferente da OS #${osCampoDigitos} informada no lançamento.`,
+        });
+      }
+    }
+
+    // 5) Conciliação de valores: Nota Fiscal x Comprovante (retenção sem guia DAR) x Valor Lançado
+    const valorNfCents = toCents(resumoCards?.nf?.valor || 0);
+    const valorCpCents = toCents(resumoCards?.cp?.valor || 0);
+    const totalLancadoCents = parcelas.reduce(
+      (acc, p) => acc + toCents(p.valor_custeio) + toCents(p.valor_capital),
+      0
+    );
+
+    if (valorNfCents > 0 && valorCpCents > 0 && valorCpCents < valorNfCents && qtdAnexosCp < 2) {
+      alertas.push({
+        nivel: "AVISO",
+        origem: "AUDITORIA_OCR",
+        codigo: "COMPROVANTE_MENOR_QUE_NF_SEM_DAR",
+        compra: d.compra,
+        despesa_id: d.id,
+        fornecedor: d.fornecedor,
+        titulo: `Compra ${d.compra} — Retenção Tributária / Guia DAR`,
+        mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o comprovante pago (${fmtMoeda(
+          valorCpCents
+        )}) é menor que a Nota Fiscal (${fmtMoeda(
+          valorNfCents
+        )}) e há apenas 1 comprovante anexado. Conferir retenção (ISS/IRRF/INSS) e guia DAR.`,
+      });
+    } else if (
+      valorNfCents > 0 &&
+      Math.abs(totalLancadoCents - valorNfCents) > 5 &&
+      (valorCpCents === 0 || Math.abs(totalLancadoCents - valorCpCents) > 5)
+    ) {
+      alertas.push({
+        nivel: "AVISO",
+        origem: "AUDITORIA_OCR",
+        codigo: "DIVERGENCIA_VALOR_NF_LANCAMENTO",
+        compra: d.compra,
+        despesa_id: d.id,
+        fornecedor: d.fornecedor,
+        titulo: `Compra ${d.compra} — Valor Lançado Difere da Nota Fiscal`,
+        mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o valor lançado (${fmtMoeda(
+          totalLancadoCents
+        )}) difere do valor extraído da Nota Fiscal (${fmtMoeda(valorNfCents)}).`,
+      });
+    }
+  }
+
+  return alertas;
+}
+
 export function calcularExercicioCompletoPdaf({
   exercicio,
   uex,
@@ -1176,6 +1458,23 @@ export function calcularExercicioCompletoPdaf({
       }
     }
 
+    // Alertas fiscais e de leitura óptica (carimbo da NF, portaria do carimbo, retenção DAR, valores)
+    // deixados passar pelo contador durante o lançamento
+    const alertasOcrAuditoria = extrairAlertasAuditoriaOcrDespesasTrimestre(
+      despesasTri,
+      mapaCreditoPortarias
+    );
+    for (const al of alertasOcrAuditoria) {
+      pendencias.push({
+        nivel: al.nivel || "AVISO",
+        origem: "AUDITORIA_OCR",
+        codigo: al.codigo,
+        compra: al.compra,
+        despesa_id: al.despesa_id,
+        mensagem: al.mensagem,
+      });
+    }
+
     for (const rp of recursosPropriosTri) {
       const docsRp = Array.isArray(rp.documentos) ? rp.documentos : [];
       if (!docsRp.some((doc) => doc.tipo_doc === "COMPROVANTE")) {
@@ -1290,6 +1589,7 @@ export function calcularExercicioCompletoPdaf({
         total: centsToDecimal(rpTotalCustTriCents + rpTotalCapTriCents),
       },
       despesas: despesasTri,
+      alertas_ocr_auditoria: alertasOcrAuditoria,
       pendencias,
       pronto_envio_uniag: pendencias.filter((p) => p.nivel === "ERRO").length === 0,
     };
@@ -1725,7 +2025,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     db.query(
       `SELECT
          id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
-         tipo_doc, nome_original, mime_type, tamanho_bytes,
+         tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json,
          DATE_FORMAT(criado_em, '%Y-%m-%d %H:%i:%s') AS criado_em
        FROM financeiro_pdaf_documentos
        WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
@@ -1834,6 +2134,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       mime_type: doc.mime_type,
       tamanho_bytes: Number(doc.tamanho_bytes || 0),
       criado_em: doc.criado_em || null,
+      extracao_resumo: resumirMetadadosExtracaoDocumento(doc.metadados_extracao_json),
     };
     if (doc.recurso_proprio_id) {
       const rpid = Number(doc.recurso_proprio_id);

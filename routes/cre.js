@@ -34,6 +34,7 @@ import {
 import {
   CARGOS_CRE_LABELS,
   exigirCargoRegional,
+  exigirChefiaUniag,
   exigirModuloCre,
 } from "../middleware/verificarRegional.js";
 import {
@@ -46,6 +47,10 @@ import {
   carregarSituacaoPagamentoEscolas,
   carregarResponsaveisEscolas,
   registrarHistoricoPrestacao,
+  registrarAuditoriaUniag,
+  normalizarChavePortariaComparacao,
+  conciliarPortariasDodfEscolaTrimestre,
+  montarRelatorioConferenciaUniagTrimestre,
   getIpReq,
 } from "../services/creUniagService.js";
 import creUniagEquipeRouter from "./creUniagEquipe.js";
@@ -55,6 +60,7 @@ import {
 } from "../services/pdafStorageService.js";
 import { getEscolaLogos } from "../utils/logoHelper.js";
 import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
+import { extrairPortariasDodfBuffer } from "../services/pdafDodfExtractor.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = _dirname(__filename);
@@ -122,6 +128,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       [anosDesp],
       [rpRows],
       [anosRp],
+      [docsRows],
     ] = await Promise.all([
       db.query(
         `SELECT escola_id, nome_uex, cnpj, endereco
@@ -196,6 +203,14 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         `SELECT DISTINCT exercicio FROM financeiro_pdaf_recursos_proprios WHERE escola_id IN (${placeholders})`,
         escolaIds
       ),
+      db.query(
+        `SELECT id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
+                tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json
+           FROM financeiro_pdaf_documentos
+          WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})
+          ORDER BY id ASC`,
+        [anoInicial, exercicio, ...escolaIds]
+      ),
     ]);
 
     for (const r of anosPort || []) {
@@ -266,10 +281,62 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       }
     }
 
+    const docsPorDesp = new Map();
+    const docsPorGrupo = new Map();
+    const docsPorRp = new Map();
+    for (const doc of docsRows || []) {
+      let extracaoResumo = null;
+      if (doc.metadados_extracao_json) {
+        try {
+          const obj =
+            typeof doc.metadados_extracao_json === "string"
+              ? JSON.parse(doc.metadados_extracao_json)
+              : doc.metadados_extracao_json;
+          if (obj && typeof obj === "object") {
+            extracaoResumo = {
+              carimbo_nf: obj.carimbo_nf || null,
+              resumo_por_card: obj.resumo_por_card || null,
+            };
+          }
+        } catch {}
+      }
+      const itemDoc = {
+        id: Number(doc.id),
+        tipo_doc: doc.tipo_doc,
+        nome_original: doc.nome_original,
+        mime_type: doc.mime_type,
+        tamanho_bytes: Number(doc.tamanho_bytes || 0),
+        extracao_resumo: extracaoResumo,
+      };
+      if (doc.recurso_proprio_id) {
+        const k = Number(doc.recurso_proprio_id);
+        if (!docsPorRp.has(k)) docsPorRp.set(k, []);
+        docsPorRp.get(k).push(itemDoc);
+      } else if (doc.grupo_rateio_uid) {
+        const k = `${doc.escola_id}_${doc.grupo_rateio_uid}`;
+        if (!docsPorGrupo.has(k)) docsPorGrupo.set(k, []);
+        docsPorGrupo.get(k).push(itemDoc);
+      } else if (doc.despesa_id) {
+        const k = Number(doc.despesa_id);
+        if (!docsPorDesp.has(k)) docsPorDesp.set(k, []);
+        docsPorDesp.get(k).push(itemDoc);
+      }
+    }
+
     for (const d of despRows || []) {
       const eid = Number(d.escola_id);
       if (!despesasMap.has(eid)) despesasMap.set(eid, []);
       const compD = extrairCompetenciaEstritaDataPagamento(d.data_pagamento);
+      const docsDir = docsPorDesp.get(Number(d.id)) || [];
+      const docsGrp = d.grupo_rateio_uid ? docsPorGrupo.get(`${eid}_${d.grupo_rateio_uid}`) || [] : [];
+      const seenIds = new Set();
+      const docsUnidos = [];
+      for (const item of [...docsDir, ...docsGrp]) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          docsUnidos.push(item);
+        }
+      }
       despesasMap.get(eid).push({
         ...d,
         exercicio: compD.ok ? compD.exercicio : Number(d.exercicio),
@@ -281,6 +348,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
             : d.numero_portaria || d.fonte_recurso,
         valor_custeio: Number(d.valor_custeio || 0),
         valor_capital: Number(d.valor_capital || 0),
+        documentos: docsUnidos,
       });
     }
 
@@ -300,6 +368,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         trimestre: compRp.ok ? compRp.trimestre : Number(rp.trimestre || 1),
         portaria_id: rp.portaria_id ? Number(rp.portaria_id) : null,
         valor: Number(rp.valor || 0),
+        documentos: docsPorRp.get(Number(rp.id)) || [],
       });
     }
   }
@@ -698,10 +767,36 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
       : (escolasRegionalRows || []).filter((e) => escopo.escolaIds.has(Number(e.id)));
 
     const idsVisiveis = escolasRows.map((e) => Number(e.id));
-    const [pagamentosMap, responsaveisMap] = await Promise.all([
+    await ensureCreUniagSchema(db);
+    const [pagamentosMap, responsaveisMap, [portariasDodfRows], [cotasDodfRows]] = await Promise.all([
       carregarSituacaoPagamentoEscolas(db, idsVisiveis),
       carregarResponsaveisEscolas(db, regionalId),
+      db.query(
+        `SELECT id, numero_portaria, tipo,
+                DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+                total_unidades_regional, valor_total_regional
+           FROM cre_uniag_portarias_dodf
+          WHERE regional_id = ? AND exercicio = ?
+          ORDER BY data_portaria ASC, id ASC`,
+        [regionalId, exercicio]
+      ),
+      db.query(
+        `SELECT escola_id, numero_portaria, tipo,
+                DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+                valor_custeio, valor_capital, valor_total
+           FROM cre_uniag_portarias_cotas
+          WHERE regional_id = ? AND exercicio = ? AND escola_id IS NOT NULL`,
+        [regionalId, exercicio]
+      ),
     ]);
+
+    const regionalTemDodfNoExercicio = (portariasDodfRows || []).length > 0;
+    const cotasDodfPorEscola = new Map();
+    for (const c of cotasDodfRows || []) {
+      const eid = Number(c.escola_id);
+      if (!cotasDodfPorEscola.has(eid)) cotasDodfPorEscola.set(eid, []);
+      cotasDodfPorEscola.get(eid).push(c);
+    }
 
     const { exerciciosDisponiveis, calculosPorEscola } =
       await carregarMapaPdafEscolasRegional(db, escolasRows, exercicio);
@@ -759,9 +854,22 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestresRede[t].saldos_rede.rendimento_cents += sRen;
         trimestresRede[t].saldos_rede.total_cents += sTot;
 
-        const errosCount = (td?.pendencias || []).filter((p) => p.nivel === "ERRO").length;
+        const pendsTri = Array.isArray(td?.pendencias) ? td.pendencias : [];
+        const errosCount = pendsTri.filter((p) => p.nivel === "ERRO").length;
+        const avisosCount = pendsTri.filter((p) => p.nivel !== "ERRO").length;
+        const alertasOcrCount = Array.isArray(td?.alertas_ocr_auditoria)
+          ? td.alertas_ocr_auditoria.length
+          : 0;
         const portariasVigentes =
           (td?.ordinario?.linhas?.length || 0) + (td?.emendas?.linhas?.length || 0);
+
+        const concDodfTri = conciliarPortariasDodfEscolaTrimestre({
+          cotasDodfEscola: cotasDodfPorEscola.get(eid) || [],
+          portariasEscolaExercicio: pack?.portarias || [],
+          exercicio,
+          trimestre: t,
+          regionalTemDodfNoExercicio,
+        });
 
         trimestresResumoEscola[t] = {
           status: st,
@@ -774,6 +882,12 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
           portarias_count: portariasVigentes,
           despesas_count: td?.despesas?.length || 0,
           pendencias_erro_count: errosCount,
+          pendencias_aviso_count: avisosCount,
+          alertas_ocr_count: alertasOcrCount,
+          dodf_divergencias_count: concDodfTri.divergencias_count,
+          dodf_aguardando_sei_count: concDodfTri.aguardando_liberacao_count,
+          total_apontamentos_conferencia:
+            errosCount + avisosCount + concDodfTri.divergencias_count,
           enviado_em: td?.prestacao?.enviado_em || null,
           analisado_em: td?.prestacao?.analisado_em || null,
           processo_sei_prestacao: td?.prestacao?.processo_sei_prestacao || null,
@@ -843,6 +957,14 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         total_carteira: escopo.totalCarteira,
         ocultas_nao_pagas: escopo.ocultasNaoPagas,
       },
+      portarias_dodf_resumo: {
+        total_portarias: (portariasDodfRows || []).length,
+        valor_total_regional: Number(
+          (portariasDodfRows || [])
+            .reduce((acc, p) => acc + Number(p.valor_total_regional || 0), 0)
+            .toFixed(2)
+        ),
+      },
       escolas,
     });
   } catch (err) {
@@ -894,7 +1016,47 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
       });
     }
 
-    const dadosPdaf = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
+    await ensureCreUniagSchema(db);
+    const [dadosPdaf, [[cntDodfReg]], [cotasDodfEsc]] = await Promise.all([
+      carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
+      db.query(
+        "SELECT COUNT(*) AS total FROM cre_uniag_portarias_dodf WHERE regional_id = ? AND exercicio = ?",
+        [regionalId, exercicio]
+      ),
+      db.query(
+        `SELECT numero_portaria, tipo,
+                DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+                valor_custeio, valor_capital, valor_total, nome_dodf
+           FROM cre_uniag_portarias_cotas
+          WHERE regional_id = ? AND exercicio = ? AND escola_id = ?
+          ORDER BY data_portaria ASC, id ASC`,
+        [regionalId, exercicio, escolaId]
+      ),
+    ]);
+
+    const temBaseDodf = Number(cntDodfReg?.total || 0) > 0;
+    const escolaLabel = escola.apelido || escola.nome;
+    for (let t = 1; t <= 4; t++) {
+      const triData = dadosPdaf?.trimestres?.[t];
+      if (!triData) continue;
+      const concDodf = conciliarPortariasDodfEscolaTrimestre({
+        cotasDodfEscola: cotasDodfEsc || [],
+        portariasEscolaExercicio: dadosPdaf?.portarias || [],
+        exercicio,
+        trimestre: t,
+        regionalTemDodfNoExercicio: temBaseDodf,
+      });
+      triData.relatorio_conferencia_uniag = montarRelatorioConferenciaUniagTrimestre({
+        escolaNome: escolaLabel,
+        uexNome: dadosPdaf?.uex?.nome_uex || null,
+        uexCnpj: dadosPdaf?.uex?.cnpj || escola.cnpj || null,
+        regionalNome: dadosPdaf?.uex?.regional_nome || null,
+        exercicio,
+        trimestre: t,
+        triData,
+        conciliacaoDodf: concDodf,
+      });
+    }
 
     return res.json({
       ...dadosPdaf,
@@ -1378,6 +1540,380 @@ router.get(
         ok: false,
         message: "Erro ao gerar demonstrativo oficial em PDF da unidade escolar.",
       });
+    }
+  }
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 5.2) UNIAG — Portarias Oficiais Publicadas no DODF (Base da Regional x Contas UEx)
+//   GET    /api/cre/uniag/portarias-dodf?exercicio=YYYY      (Chefia + Servidoras)
+//   POST   /api/cre/uniag/portarias-dodf/analisar-pdf        (Exclusivo Chefia UNIAG)
+//   POST   /api/cre/uniag/portarias-dodf/confirmar           (Exclusivo Chefia UNIAG)
+//   DELETE /api/cre/uniag/portarias-dodf/:id                 (Exclusivo Chefia UNIAG)
+// ══════════════════════════════════════════════════════════════════════════════
+const creDodfUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+});
+
+router.get(
+  "/uniag/portarias-dodf",
+  exigirCargoRegional("chefe_uniag"),
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const exercicio = parseExercicio(req.query?.exercicio);
+
+    try {
+      await ensureFinanceiroTables(db);
+      await ensureCreUniagSchema(db);
+
+      const [[portariasRows], [cotasRows], [escolasRows]] = await Promise.all([
+        db.query(
+          `SELECT id, regional_id, exercicio, numero_portaria, tipo,
+                  DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
+                  arquivo_nome, total_unidades_regional, valor_total_regional,
+                  importado_por, importado_em
+             FROM cre_uniag_portarias_dodf
+            WHERE regional_id = ? AND exercicio = ?
+            ORDER BY data_portaria DESC, id DESC`,
+          [regionalId, exercicio]
+        ),
+        db.query(
+          `SELECT c.id, c.portaria_dodf_id, c.numero_portaria, c.tipo,
+                  DATE_FORMAT(c.data_portaria, '%Y-%m-%d') AS data_portaria,
+                  c.escola_id, c.eh_cota_propria_cre, c.nome_dodf,
+                  c.valor_custeio, c.valor_capital, c.valor_total,
+                  COALESCE(e.apelido, e.nome) AS escola_apelido
+             FROM cre_uniag_portarias_cotas c
+             LEFT JOIN escolas e ON e.id = c.escola_id
+            WHERE c.regional_id = ? AND c.exercicio = ?
+            ORDER BY c.eh_cota_propria_cre DESC, c.nome_dodf ASC`,
+          [regionalId, exercicio]
+        ),
+        db.query(
+          "SELECT id FROM escolas WHERE regional_id = ?",
+          [regionalId]
+        ),
+      ]);
+
+      const escolaIds = (escolasRows || []).map((e) => Number(e.id)).filter((n) => n > 0);
+      const lancadasPorEscolaChave = new Map();
+      if (escolaIds.length > 0) {
+        const ph = escolaIds.map(() => "?").join(", ");
+        const [lancRows] = await db.query(
+          `SELECT escola_id, numero_portaria, credito_custeio, credito_capital,
+                  DATE_FORMAT(data_pagamento_credito, '%Y-%m-%d') AS data_pagamento_credito,
+                  processo_sei_liberacao
+             FROM financeiro_pdaf_portarias
+            WHERE exercicio = ? AND eh_reprogramado = 0 AND escola_id IN (${ph})`,
+          [exercicio, ...escolaIds]
+        );
+        for (const l of lancRows || []) {
+          const ch = normalizarChavePortariaComparacao(l.numero_portaria, exercicio);
+          if (ch) {
+            lancadasPorEscolaChave.set(`${l.escola_id}::${ch}`, l);
+          }
+        }
+      }
+
+      const cotasPorPortariaId = new Map();
+      for (const c of cotasRows || []) {
+        const pid = Number(c.portaria_dodf_id);
+        if (!cotasPorPortariaId.has(pid)) cotasPorPortariaId.set(pid, []);
+
+        let situacaoEscola = "SEM_VINCULO_PORTAL";
+        let dataCreditoUex = null;
+        if (c.escola_id) {
+          const ch = normalizarChavePortariaComparacao(c.numero_portaria, exercicio);
+          const lanc = lancadasPorEscolaChave.get(`${c.escola_id}::${ch}`);
+          if (!lanc) {
+            situacaoEscola = "AGUARDANDO_LIBERACAO_SEI";
+          } else {
+            dataCreditoUex = lanc.data_pagamento_credito || null;
+            const okCust =
+              Math.round(Number(c.valor_custeio || 0) * 100) ===
+              Math.round(Number(lanc.credito_custeio || 0) * 100);
+            const okCap =
+              Math.round(Number(c.valor_capital || 0) * 100) ===
+              Math.round(Number(lanc.credito_capital || 0) * 100);
+            situacaoEscola = okCust && okCap ? "CREDITADA_CONFORME" : "DIVERGENCIA_VALOR";
+          }
+        }
+
+        cotasPorPortariaId.get(pid).push({
+          ...c,
+          valor_custeio: Number(c.valor_custeio || 0),
+          valor_capital: Number(c.valor_capital || 0),
+          valor_total: Number(c.valor_total || 0),
+          situacao_uex: situacaoEscola,
+          data_credito_uex: dataCreditoUex,
+        });
+      }
+
+      const portarias = (portariasRows || []).map((p) => {
+        const cotas = cotasPorPortariaId.get(Number(p.id)) || [];
+        return {
+          ...p,
+          valor_total_regional: Number(p.valor_total_regional || 0),
+          creditadas_conforme: cotas.filter((c) => c.situacao_uex === "CREDITADA_CONFORME").length,
+          aguardando_sei: cotas.filter((c) => c.situacao_uex === "AGUARDANDO_LIBERACAO_SEI").length,
+          com_divergencia: cotas.filter((c) => c.situacao_uex === "DIVERGENCIA_VALOR").length,
+          cotas,
+        };
+      });
+
+      return res.json({ ok: true, exercicio, portarias });
+    } catch (err) {
+      console.error("[CRE][GET /uniag/portarias-dodf]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao listar portarias oficiais do DODF." });
+    }
+  }
+);
+
+router.post(
+  "/uniag/portarias-dodf/analisar-pdf",
+  exigirChefiaUniag,
+  (req, res, next) => {
+    creDodfUpload.single("arquivo")(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          ok: false,
+          message: err.message || "Falha ao receber o arquivo PDF do DODF.",
+        });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ ok: false, message: "Selecione um arquivo PDF do Diário Oficial (DODF)." });
+    }
+
+    try {
+      const [[[regional]], [escolasRegional]] = await Promise.all([
+        db.query("SELECT id, nome, apelido, cidade FROM regionais WHERE id = ? LIMIT 1", [regionalId]),
+        db.query(
+          `SELECT id, nome, apelido, cidade, cnpj, COALESCE(eh_uex_regional, 0) AS eh_uex_regional
+             FROM escolas
+            WHERE regional_id = ?
+              AND COALESCE(LOWER(status), 'ativa') <> 'cancelada'
+            ORDER BY eh_uex_regional DESC, apelido ASC, nome ASC`,
+          [regionalId]
+        ),
+      ]);
+
+      const resultado = await extrairPortariasDodfBuffer(req.file.buffer, {
+        regional,
+        escolasRegional,
+      });
+
+      if (resultado.portarias_com_cotas_na_regional.length === 0) {
+        return res.status(422).json({
+          ok: false,
+          message:
+            resultado.total_portarias_pdaf_no_pdf > 0
+              ? `Foram lidas ${resultado.total_portarias_pdaf_no_pdf} Portaria(s) PDAF no PDF, mas nenhuma contempla unidades desta Coordenação Regional (${regional?.apelido || regional?.cidade || "CRE"}).`
+              : "Nenhuma Portaria de descentralização do PDAF/SEEDF com Anexo Único foi identificada neste PDF.",
+          detalhes: resultado,
+        });
+      }
+
+      return res.json({
+        ...resultado,
+        arquivo_nome: req.file.originalname || "portaria_dodf.pdf",
+        escolas_disponiveis: (escolasRegional || []).map((e) => ({
+          id: Number(e.id),
+          label: e.apelido || e.nome,
+          eh_uex_regional: Boolean(e.eh_uex_regional),
+        })),
+      });
+    } catch (err) {
+      console.error("[CRE][POST /uniag/portarias-dodf/analisar-pdf]", err);
+      return res.status(422).json({
+        ok: false,
+        message: err?.message || "Não foi possível extrair as portarias deste PDF do DODF.",
+      });
+    }
+  }
+);
+
+router.post(
+  "/uniag/portarias-dodf/confirmar",
+  exigirChefiaUniag,
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const portariasInput = Array.isArray(req.body?.portarias) ? req.body.portarias : [];
+    const arquivoNome = String(req.body?.arquivo_nome || "portaria_dodf.pdf").slice(0, 250);
+    const sha256Pdf = req.body?.sha256_pdf ? String(req.body.sha256_pdf).slice(0, 64) : null;
+
+    if (portariasInput.length === 0) {
+      return res.status(400).json({ ok: false, message: "Nenhuma portaria selecionada para importação." });
+    }
+
+    let conn = null;
+    try {
+      await ensureCreUniagSchema(db);
+      const [escValidasRows] = await db.query(
+        "SELECT id FROM escolas WHERE regional_id = ?",
+        [regionalId]
+      );
+      const idsEscolasValidas = new Set((escValidasRows || []).map((r) => Number(r.id)));
+
+      conn = typeof db.getConnection === "function" ? await db.getConnection() : db;
+      await conn.query("START TRANSACTION");
+
+      const gestorLabel = getGestorCreLabel(req);
+      const importadas = [];
+
+      for (const p of portariasInput) {
+        const numeroPortaria = String(p.numero_portaria || "").trim().slice(0, 40);
+        if (!numeroPortaria) continue;
+        const exercicio = parseExercicio(p.exercicio);
+        const tipo = String(p.tipo || "ORDINARIO").toUpperCase() === "EMENDA" ? "EMENDA" : "ORDINARIO";
+        const dataPortaria = /^\d{4}-\d{2}-\d{2}$/.test(String(p.data_portaria || ""))
+          ? String(p.data_portaria)
+          : null;
+        const cotas = Array.isArray(p.cotas_regional) ? p.cotas_regional : [];
+        if (cotas.length === 0) continue;
+
+        const valorTotalReg = Number(
+          cotas
+            .reduce((acc, c) => acc + Number(c.valor_custeio || 0) + Number(c.valor_capital || 0), 0)
+            .toFixed(2)
+        );
+
+        await conn.query(
+          `INSERT INTO cre_uniag_portarias_dodf
+             (regional_id, exercicio, numero_portaria, data_portaria, tipo, arquivo_nome, sha256_pdf,
+              total_unidades_regional, valor_total_regional, importado_por)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             exercicio = VALUES(exercicio),
+             data_portaria = COALESCE(VALUES(data_portaria), data_portaria),
+             tipo = VALUES(tipo),
+             arquivo_nome = VALUES(arquivo_nome),
+             sha256_pdf = COALESCE(VALUES(sha256_pdf), sha256_pdf),
+             total_unidades_regional = VALUES(total_unidades_regional),
+             valor_total_regional = VALUES(valor_total_regional),
+             importado_por = VALUES(importado_por),
+             importado_em = NOW()`,
+          [
+            regionalId,
+            exercicio,
+            numeroPortaria,
+            dataPortaria,
+            tipo,
+            arquivoNome,
+            sha256Pdf,
+            cotas.length,
+            valorTotalReg,
+            gestorLabel,
+          ]
+        );
+
+        const [[portRow]] = await conn.query(
+          "SELECT id FROM cre_uniag_portarias_dodf WHERE regional_id = ? AND numero_portaria = ? LIMIT 1",
+          [regionalId, numeroPortaria]
+        );
+        const portariaDodfId = Number(portRow.id);
+
+        await conn.query(
+          "DELETE FROM cre_uniag_portarias_cotas WHERE portaria_dodf_id = ? AND regional_id = ?",
+          [portariaDodfId, regionalId]
+        );
+
+        for (const c of cotas) {
+          const nomeDodf = String(c.nome_dodf || "").trim().slice(0, 250);
+          if (!nomeDodf) continue;
+          const escIdCand = c.escola_id ? Number(c.escola_id) : null;
+          const escolaIdSeguro = escIdCand && idsEscolasValidas.has(escIdCand) ? escIdCand : null;
+          const vc = Number(Number(c.valor_custeio || 0).toFixed(2));
+          const vk = Number(Number(c.valor_capital || 0).toFixed(2));
+          const vt = Number((vc + vk).toFixed(2));
+
+          await conn.query(
+            `INSERT INTO cre_uniag_portarias_cotas
+               (portaria_dodf_id, regional_id, exercicio, numero_portaria, data_portaria, tipo,
+                escola_id, eh_cota_propria_cre, nome_dodf, valor_custeio, valor_capital, valor_total)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              portariaDodfId,
+              regionalId,
+              exercicio,
+              numeroPortaria,
+              dataPortaria,
+              tipo,
+              escolaIdSeguro,
+              c.eh_cota_propria_cre ? 1 : 0,
+              nomeDodf,
+              vc,
+              vk,
+              vt,
+            ]
+          );
+        }
+
+        importadas.push({
+          id: portariaDodfId,
+          numero_portaria: numeroPortaria,
+          exercicio,
+          tipo,
+          cotas_salvas: cotas.length,
+        });
+      }
+
+      await conn.query("COMMIT");
+
+      await registrarAuditoriaUniag(db, req, "dodf.importar_portarias", null, {
+        arquivo_nome: arquivoNome,
+        portarias: importadas,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        importadas,
+        message: `${importadas.length} Portaria(s) oficial(is) do DODF registrada(s) na base de conferência da UNIAG!`,
+      });
+    } catch (err) {
+      try { if (conn) await conn.query("ROLLBACK"); } catch {}
+      console.error("[CRE][POST /uniag/portarias-dodf/confirmar]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao salvar as cotas da Portaria do DODF." });
+    } finally {
+      if (conn && conn !== db && typeof conn.release === "function") conn.release();
+    }
+  }
+);
+
+router.delete(
+  "/uniag/portarias-dodf/:id",
+  exigirChefiaUniag,
+  async (req, res) => {
+    const db = req.db || pool;
+    const regionalId = Number(req.regional_id);
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ ok: false, message: "ID inválido." });
+
+    try {
+      await ensureCreUniagSchema(db);
+      const [[alvo]] = await db.query(
+        "SELECT id, numero_portaria FROM cre_uniag_portarias_dodf WHERE id = ? AND regional_id = ? LIMIT 1",
+        [id, regionalId]
+      );
+      if (!alvo) {
+        return res.status(404).json({ ok: false, message: "Portaria não encontrada nesta Regional." });
+      }
+      await db.query("DELETE FROM cre_uniag_portarias_cotas WHERE portaria_dodf_id = ? AND regional_id = ?", [id, regionalId]);
+      await db.query("DELETE FROM cre_uniag_portarias_dodf WHERE id = ? AND regional_id = ?", [id, regionalId]);
+      await registrarAuditoriaUniag(db, req, "dodf.remover_portaria", id, { numero_portaria: alvo.numero_portaria });
+      return res.json({ ok: true, message: `Portaria ${alvo.numero_portaria} removida da base oficial da Regional.` });
+    } catch (err) {
+      console.error("[CRE][DELETE /uniag/portarias-dodf/:id]", err);
+      return res.status(500).json({ ok: false, message: "Erro ao remover portaria oficial." });
     }
   }
 );

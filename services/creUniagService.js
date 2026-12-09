@@ -126,6 +126,45 @@ export async function ensureCreUniagSchema(db = pool) {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS cre_uniag_portarias_dodf (
+      id                      INT AUTO_INCREMENT PRIMARY KEY,
+      regional_id             INT NOT NULL,
+      exercicio               INT NOT NULL,
+      numero_portaria         VARCHAR(40) NOT NULL,
+      data_portaria           DATE DEFAULT NULL,
+      tipo                    ENUM('ORDINARIO', 'EMENDA') NOT NULL DEFAULT 'ORDINARIO',
+      arquivo_nome            VARCHAR(255) DEFAULT NULL,
+      sha256_pdf              VARCHAR(64) DEFAULT NULL,
+      total_unidades_regional INT NOT NULL DEFAULT 0,
+      valor_total_regional    DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      importado_por           VARCHAR(200) DEFAULT NULL,
+      importado_em            DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uk_cre_dodf_port (regional_id, numero_portaria),
+      INDEX idx_cre_dodf_ano (regional_id, exercicio)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS cre_uniag_portarias_cotas (
+      id                  INT AUTO_INCREMENT PRIMARY KEY,
+      portaria_dodf_id    INT NOT NULL,
+      regional_id         INT NOT NULL,
+      exercicio           INT NOT NULL,
+      numero_portaria     VARCHAR(40) NOT NULL,
+      data_portaria       DATE DEFAULT NULL,
+      tipo                ENUM('ORDINARIO', 'EMENDA') NOT NULL DEFAULT 'ORDINARIO',
+      escola_id           INT DEFAULT NULL,
+      eh_cota_propria_cre TINYINT(1) NOT NULL DEFAULT 0,
+      nome_dodf           VARCHAR(255) NOT NULL,
+      valor_custeio       DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      valor_capital       DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      valor_total         DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+      UNIQUE KEY uk_cre_dodf_cota (portaria_dodf_id, nome_dodf),
+      INDEX idx_cre_dodf_escola (regional_id, escola_id, exercicio)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
   _schemaReady = true;
 }
 
@@ -326,5 +365,301 @@ export async function verificarEscolaNoEscopoUniag(db, req, escolaId) {
     ok: false,
     status: 403,
     message: "Esta unidade escolar não está na sua carteira de acompanhamento (ou ainda não teve o PDAF contratado).",
+  };
+}
+
+/**
+ * Normaliza código de Portaria ("Portaria nº 048/2025", "48/2025", "48" no ano 2025) -> "48/2025"
+ */
+export function normalizarChavePortariaComparacao(numeroRaw, exercicioFallback = null) {
+  const s = String(numeroRaw || "").trim();
+  if (!s) return "";
+  const mAno = s.match(/(\d[\d.]*)\s*\/\s*(\d{4})/);
+  if (mAno) {
+    const n = Number(mAno[1].replace(/\./g, ""));
+    return n > 0 ? `${n}/${mAno[2]}` : "";
+  }
+  const mNum = s.match(/(\d[\d.]*)/);
+  if (mNum && exercicioFallback) {
+    const n = Number(mNum[1].replace(/\./g, ""));
+    return n > 0 ? `${n}/${exercicioFallback}` : "";
+  }
+  return s.toUpperCase();
+}
+
+function fimTrimestreIso(exercicio, trimestre) {
+  const mapa = { 1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31" };
+  return `${exercicio}-${mapa[trimestre] || "12-31"}`;
+}
+
+function fmtMoedaBR(val) {
+  return Number(val || 0).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+}
+
+function fmtDataBR(iso) {
+  const s = String(iso || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s || "—";
+  const [y, m, d] = s.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+/**
+ * Concilia as cotas oficiais do DODF (importadas pela Chefia da UNIAG) contra
+ * as Portarias efetivamente cadastradas/creditadas pelo Contador da UEx até o trimestre.
+ */
+export function conciliarPortariasDodfEscolaTrimestre({
+  cotasDodfEscola = [],
+  portariasEscolaExercicio = [],
+  exercicio,
+  trimestre,
+  regionalTemDodfNoExercicio = false,
+}) {
+  const dataLimiteTri = fimTrimestreIso(exercicio, trimestre);
+
+  // Ignora portarias reprogramadas de 2024 e portaria sintética de Recursos Próprios
+  const lancadasReais = (portariasEscolaExercicio || []).filter(
+    (p) =>
+      Number(p.exercicio) === Number(exercicio) &&
+      !p.eh_reprogramado &&
+      !/RECURSOS?\s+PR[ÓO]PRIOS?/i.test(String(p.numero_portaria || ""))
+  );
+
+  const mapaLancadas = new Map();
+  for (const p of lancadasReais) {
+    const ch = normalizarChavePortariaComparacao(p.numero_portaria, exercicio);
+    if (ch && !mapaLancadas.has(ch)) {
+      mapaLancadas.set(ch, p);
+    }
+  }
+
+  const chavesDodfVistas = new Set();
+  const itens = [];
+  let divergenciasCount = 0;
+  let aguardandoLiberacaoCount = 0;
+  let conformesCount = 0;
+
+  for (const cota of cotasDodfEscola || []) {
+    const ch = normalizarChavePortariaComparacao(cota.numero_portaria, exercicio);
+    if (ch) chavesDodfVistas.add(ch);
+
+    const dataPub = cota.data_portaria ? String(cota.data_portaria).slice(0, 10) : null;
+    // Se a Portaria foi publicada no DODF APÓS o encerramento deste trimestre, não é cobrada neste trimestre
+    if (dataPub && dataPub > dataLimiteTri) {
+      continue;
+    }
+
+    const lanc = ch ? mapaLancadas.get(ch) || null : null;
+    const dodfCustCents = Math.round(Number(cota.valor_custeio || 0) * 100);
+    const dodfCapCents = Math.round(Number(cota.valor_capital || 0) * 100);
+    const dodfTotCents = dodfCustCents + dodfCapCents;
+
+    if (!lanc) {
+      aguardandoLiberacaoCount++;
+      itens.push({
+        status: "AGUARDANDO_LIBERACAO_SEI",
+        severidade: "INFO_SEI",
+        numero_portaria: cota.numero_portaria,
+        tipo: cota.tipo,
+        data_portaria: dataPub,
+        dodf_custeio: Number(cota.valor_custeio || 0),
+        dodf_capital: Number(cota.valor_capital || 0),
+        dodf_total: Number((dodfTotCents / 100).toFixed(2)),
+        uex_custeio: null,
+        uex_capital: null,
+        uex_data_credito: null,
+        uex_processo_sei: null,
+        mensagem: `Portaria ${cota.numero_portaria} (${cota.tipo === "EMENDA" ? "Emenda" : "Ordinário"}) publicada no DODF em ${fmtDataBR(
+          dataPub
+        )} prevendo ${fmtMoedaBR(dodfTotCents / 100)} (Cust.: ${fmtMoedaBR(
+          dodfCustCents / 100
+        )} • Cap.: ${fmtMoedaBR(
+          dodfCapCents / 100
+        )}), ainda não lançada como creditada pela UEx. Verificar se o processo SEI de liberação ainda aguarda depósito no BRB.`,
+      });
+      continue;
+    }
+
+    const uexCustCents = Math.round(Number(lanc.credito_custeio || 0) * 100);
+    const uexCapCents = Math.round(Number(lanc.credito_capital || 0) * 100);
+    const bateValor = uexCustCents === dodfCustCents && uexCapCents === dodfCapCents;
+
+    if (bateValor) {
+      conformesCount++;
+      itens.push({
+        status: "CONFORME",
+        severidade: "OK",
+        numero_portaria: cota.numero_portaria,
+        tipo: cota.tipo,
+        data_portaria: dataPub,
+        dodf_custeio: Number(cota.valor_custeio || 0),
+        dodf_capital: Number(cota.valor_capital || 0),
+        dodf_total: Number((dodfTotCents / 100).toFixed(2)),
+        uex_custeio: Number(lanc.credito_custeio || 0),
+        uex_capital: Number(lanc.credito_capital || 0),
+        uex_data_credito: lanc.data_pagamento_credito || null,
+        uex_processo_sei: lanc.processo_sei_liberacao || null,
+        mensagem: `Portaria ${cota.numero_portaria}: valor creditado confere 100% com o DODF (${fmtMoedaBR(
+          dodfTotCents / 100
+        )})${
+          lanc.data_pagamento_credito
+            ? ` • Crédito em conta BRB: ${fmtDataBR(lanc.data_pagamento_credito)}`
+            : ""
+        }.`,
+      });
+    } else {
+      divergenciasCount++;
+      itens.push({
+        status: "DIVERGENCIA_VALOR",
+        severidade: "ERRO",
+        numero_portaria: cota.numero_portaria,
+        tipo: cota.tipo,
+        data_portaria: dataPub,
+        dodf_custeio: Number(cota.valor_custeio || 0),
+        dodf_capital: Number(cota.valor_capital || 0),
+        dodf_total: Number((dodfTotCents / 100).toFixed(2)),
+        uex_custeio: Number(lanc.credito_custeio || 0),
+        uex_capital: Number(lanc.credito_capital || 0),
+        uex_data_credito: lanc.data_pagamento_credito || null,
+        uex_processo_sei: lanc.processo_sei_liberacao || null,
+        mensagem: `Divergência na Portaria ${cota.numero_portaria}: o DODF publicou Cust. ${fmtMoedaBR(
+          dodfCustCents / 100
+        )} / Cap. ${fmtMoedaBR(
+          dodfCapCents / 100
+        )}, mas a UEx/Contador cadastrou Cust. ${fmtMoedaBR(
+          uexCustCents / 100
+        )} / Cap. ${fmtMoedaBR(uexCapCents / 100)}.`,
+      });
+    }
+  }
+
+  // Portarias lançadas pelo contador até este trimestre que não constam nos DODFs importados pela Regional
+  if (regionalTemDodfNoExercicio) {
+    for (const lanc of lancadasReais) {
+      if (Number(lanc.trimestre_entrada || 1) > Number(trimestre)) continue;
+      const ch = normalizarChavePortariaComparacao(lanc.numero_portaria, exercicio);
+      if (ch && chavesDodfVistas.has(ch)) continue;
+      itens.push({
+        status: "NAO_IMPORTADA_PELA_UNIAG",
+        severidade: "AVISO",
+        numero_portaria: lanc.numero_portaria,
+        tipo: lanc.tipo,
+        data_portaria: lanc.data_portaria || null,
+        dodf_custeio: null,
+        dodf_capital: null,
+        dodf_total: null,
+        uex_custeio: Number(lanc.credito_custeio || 0),
+        uex_capital: Number(lanc.credito_capital || 0),
+        uex_data_credito: lanc.data_pagamento_credito || null,
+        uex_processo_sei: lanc.processo_sei_liberacao || null,
+        mensagem: `A UEx lançou a Portaria ${lanc.numero_portaria} (Cust. ${fmtMoedaBR(
+          lanc.credito_custeio
+        )} / Cap. ${fmtMoedaBR(
+          lanc.credito_capital
+        )}), cujo PDF do DODF ainda não foi importado na base oficial da UNIAG.`,
+      });
+    }
+  }
+
+  return {
+    tem_base_dodf_regional: Boolean(regionalTemDodfNoExercicio),
+    conformes_count: conformesCount,
+    divergencias_count: divergenciasCount,
+    aguardando_liberacao_count: aguardandoLiberacaoCount,
+    itens,
+  };
+}
+
+/**
+ * Monta o Relatório Consolidado de Conferência Automática da UNIAG para um trimestre,
+ * unindo: (1) Conciliação DODF x BRB, (2) Erros Contábeis, (3) Alertas Fiscais/OCR ignorados
+ * pelo contador (ex.: NF sem carimbo, portaria divergente, retenção sem DAR) e (4) Minutas Pré-SEI.
+ */
+export function montarRelatorioConferenciaUniagTrimestre({
+  escolaNome,
+  uexNome,
+  uexCnpj,
+  regionalNome,
+  exercicio,
+  trimestre,
+  triData,
+  conciliacaoDodf,
+}) {
+  const pendenciasRaw = Array.isArray(triData?.pendencias) ? triData.pendencias : [];
+  const alertasOcr = Array.isArray(triData?.alertas_ocr_auditoria)
+    ? triData.alertas_ocr_auditoria
+    : [];
+
+  const errosContabeis = pendenciasRaw.filter((p) => p.nivel === "ERRO");
+  const avisosEstruturais = pendenciasRaw.filter(
+    (p) => p.nivel !== "ERRO" && p.origem !== "AUDITORIA_OCR"
+  );
+
+  const divergenciasDodf = (conciliacaoDodf?.itens || []).filter(
+    (i) => i.status === "DIVERGENCIA_VALOR"
+  );
+  const naoImportadasDodf = (conciliacaoDodf?.itens || []).filter(
+    (i) => i.status === "NAO_IMPORTADA_PELA_UNIAG"
+  );
+
+  const totalBloqueantesOuDivergencias =
+    errosContabeis.length +
+    divergenciasDodf.length +
+    alertasOcr.length +
+    avisosEstruturais.length;
+
+  // Minuta automática de Diligência (caso a servidora devolva para correção do contador)
+  const linhasDiligencia = [];
+  for (const d of divergenciasDodf) linhasDiligencia.push(`• [COTA PORTARIA / DODF] ${d.mensagem}`);
+  for (const e of errosContabeis) linhasDiligencia.push(`• [INCONSISTÊNCIA CONTÁBIL] ${e.mensagem}`);
+  for (const a of alertasOcr) linhasDiligencia.push(`• [FORMALIDADE FISCAL / NF] ${a.mensagem}`);
+  for (const av of avisosEstruturais) linhasDiligencia.push(`• [PENDÊNCIA DOCUMENTAL] ${av.mensagem}`);
+  for (const ni of naoImportadasDodf) linhasDiligencia.push(`• [CONFERÊNCIA DODF] ${ni.mensagem}`);
+
+  const minutaDiligencia =
+    linhasDiligencia.length > 0
+      ? [
+          `DILIGÊNCIA TÉCNICA UNIAG — ${trimestre}º TRIMESTRE/${exercicio}`,
+          `Unidade: ${escolaNome}${uexNome ? ` (${uexNome}${uexCnpj ? ` • CNPJ ${uexCnpj}` : ""})` : ""}`,
+          ``,
+          `Após pré-análise automatizada e conferência documental da prestação de contas do ${trimestre}º Trimestre/${exercicio}, restituímos para saneamento dos seguintes apontamentos antes da autuação definitiva no SEI-GDF:`,
+          ``,
+          ...linhasDiligencia,
+          ``,
+          `Solicita-se a regularização dos itens acima e novo encaminhamento pelo portal para validação final da Chefia da UNIAG.`,
+        ].join("\n")
+      : "";
+
+  const saldos = triData?.saldos_topo || {};
+  const qtdDespesas = Array.isArray(triData?.despesas) ? triData.despesas.length : 0;
+  const minutaDespachoGpdaf = [
+    `DESPACHO TÉCNICO DE CONFERÊNCIA — UNIAG / ${regionalNome || "CRE • SEEDF"}`,
+    `Referência: Prestação de Contas PDAF — ${trimestre}º Trimestre/${exercicio}`,
+    `Unidade Escolar / UEx: ${escolaNome}${uexNome ? ` — ${uexNome}` : ""}${uexCnpj ? ` (CNPJ ${uexCnpj})` : ""}`,
+    ``,
+    `1. Atesta-se que a prestação de contas trimestral foi submetida à conferência técnica desta UNIAG, apresentando consistência aritmética e cronológica entre saldos reprogramados, portarias creditadas, rendimentos e ${qtdDespesas} lançamento(s) de despesa executados no período.`,
+    conciliacaoDodf?.conformes_count > 0
+      ? `2. Os valores das Portarias/Emendas creditadas na conta da UEx conferem integralmente com as publicações oficiais no DODF (${conciliacaoDodf.conformes_count} portaria(s) conciliada(s)).`
+      : `2. Registros de Portarias, Emendas e Rendimentos verificados conforme demonstrativo sintético e analítico anexo.`,
+    `3. Saldo reprogramado ao final do ${trimestre}º Trimestre/${exercicio}: ${fmtMoedaBR(
+      saldos.total_recursos || 0
+    )} (PDAF Ordinário: ${fmtMoedaBR(saldos.ordinario || 0)} | Emendas Parlamentares: ${fmtMoedaBR(
+      saldos.emenda || 0
+    )} | Rendimentos: ${fmtMoedaBR(saldos.rendimento || 0)}).`,
+    ``,
+    `Encaminha-se à Chefia da UNIAG para validação final e remessa via SEI-GDF ao órgão centralizador (GPDAF/SUAG/SEEDF).`,
+  ].join("\n");
+
+  return {
+    total_apontamentos: totalBloqueantesOuDivergencias,
+    pronto_para_aprovacao: totalBloqueantesOuDivergencias === 0,
+    erros_contabeis: errosContabeis,
+    alertas_ocr_dossie: alertasOcr,
+    avisos_estruturais: avisosEstruturais,
+    conciliacao_dodf: conciliacaoDodf,
+    minuta_diligencia: minutaDiligencia,
+    minuta_despacho_gpdaf: minutaDespachoGpdaf,
   };
 }
