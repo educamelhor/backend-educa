@@ -110,6 +110,85 @@ export function trimestreEstaEncaminhadoParaUniag(statusRaw) {
   );
 }
 
+/**
+ * Governança de Custódia Hierárquica UNIAG (Contador/Escola -> Servidor(a) -> Chefia):
+ *  - Nenhum perfil da UNIAG enxerga trimestres não enviados pela escola ('EM_ELABORACAO').
+ *  - Servidor(a) da UNIAG enxerga os trimestres enviados das escolas da sua própria carteira.
+ *  - Chefia da UNIAG: quando a escola pertence à carteira de um(a) servidor(a) subordinado(a)
+ *    (`responsavelId` preenchido e diferente do `meuUsuarioId` da Chefe), a Chefe só visualiza
+ *    e atua no trimestre após o(a) servidor(a) encaminhar à Chefia ('CONFERIDO_UNIAG' ou 'VALIDADO_SEI').
+ *    Se a escola estiver na carteira pessoal da própria Chefe ou sem responsável atribuído,
+ *    a Chefe visualiza desde 'ENVIADO_UNIAG'.
+ */
+export function trimestreVisivelParaGestorUniag({
+  status,
+  responsavelId = null,
+  ehChefia = false,
+  meuUsuarioId = 0,
+}) {
+  const st = String(status || "EM_ELABORACAO").toUpperCase().trim();
+  if (!trimestreEstaEncaminhadoParaUniag(st)) return false;
+
+  if (!ehChefia) {
+    return true;
+  }
+
+  const respIdNum = responsavelId ? Number(responsavelId) : 0;
+  const meuIdNum = meuUsuarioId ? Number(meuUsuarioId) : 0;
+  const atribuidaAServidorSubordinado = respIdNum > 0 && respIdNum !== meuIdNum;
+
+  if (atribuidaAServidorSubordinado) {
+    return st === "CONFERIDO_UNIAG" || st === "VALIDADO_SEI";
+  }
+
+  return true;
+}
+
+async function obterResponsavelAtivoEscolaUniag(db, regionalId, escolaId) {
+  await ensureCreUniagSchema(db);
+  const [[row]] = await db.query(
+    `SELECT c.servidor_id, u.nome AS servidor_nome
+       FROM cre_uniag_carteira c
+       JOIN usuarios u ON u.id = c.servidor_id
+      WHERE c.regional_id = ? AND c.escola_id = ? AND c.ativo = 1
+      LIMIT 1`,
+    [Number(regionalId), Number(escolaId)]
+  );
+  return row
+    ? { servidor_id: Number(row.servidor_id), servidor_nome: row.servidor_nome || null }
+    : null;
+}
+
+async function validarAcessoTrimestreParaGestorAtual(db, req, escolaId, exercicio, trimestre) {
+  const st = await obterStatusTrimestrePrestacaoEscola(db, escolaId, exercicio, trimestre);
+  if (!trimestreEstaEncaminhadoParaUniag(st)) {
+    return {
+      ok: false,
+      statusHttp: 403,
+      message: `Acesso bloqueado: o ${trimestre}º Trimestre/${exercicio} ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.`,
+    };
+  }
+  const ehChefia = isChefiaUniag(req);
+  const meuUsuarioId = Number(req.cre_usuario?.id || 0);
+  const resp = ehChefia
+    ? await obterResponsavelAtivoEscolaUniag(db, req.regional_id, escolaId)
+    : null;
+  const visivel = trimestreVisivelParaGestorUniag({
+    status: st,
+    responsavelId: resp?.servidor_id || null,
+    ehChefia,
+    meuUsuarioId,
+  });
+  if (!visivel) {
+    return {
+      ok: false,
+      statusHttp: 403,
+      message: `Acesso aguardando encaminhamento: o ${trimestre}º Trimestre/${exercicio} está em conferência com ${resp?.servidor_nome || "o(a) servidor(a) responsável"} e ainda não foi encaminhado à Chefia da UNIAG.`,
+    };
+  }
+  return { ok: true, statusPrestacao: st, responsavel: resp };
+}
+
 async function obterStatusTrimestrePrestacaoEscola(db, escolaId, exercicio, trimestre) {
   const [[row]] = await db.query(
     `SELECT status
@@ -126,7 +205,10 @@ async function obterStatusTrimestrePrestacaoEscola(db, escolaId, exercicio, trim
  * Remove integralmente saldos, portarias, rendimentos, despesas, recursos próprios e relatórios
  * de qualquer trimestre que ainda esteja em elaboração interna ('EM_ELABORACAO', não enviado).
  */
-export function sanitizarDadosPdafParaVisaoUniag(dadosPdaf) {
+export function sanitizarDadosPdafParaVisaoUniag(
+  dadosPdaf,
+  { responsavelId = null, ehChefia = false, meuUsuarioId = 0 } = {}
+) {
   if (!dadosPdaf || typeof dadosPdaf !== "object") return dadosPdaf;
 
   const trimestresEncaminhadosSet = new Set();
@@ -135,7 +217,14 @@ export function sanitizarDadosPdafParaVisaoUniag(dadosPdaf) {
   for (let t = 1; t <= 4; t++) {
     const triOrig = dadosPdaf?.trimestres?.[t];
     const st = String(triOrig?.status || "EM_ELABORACAO").toUpperCase().trim();
-    if (trimestreEstaEncaminhadoParaUniag(st)) {
+    const encaminhado = trimestreEstaEncaminhadoParaUniag(st);
+    const visivel = trimestreVisivelParaGestorUniag({
+      status: st,
+      responsavelId,
+      ehChefia,
+      meuUsuarioId,
+    });
+    if (visivel) {
       trimestresEncaminhadosSet.add(t);
       if (t > maiorTriEncaminhado) maiorTriEncaminhado = t;
       if (triOrig) {
@@ -147,11 +236,12 @@ export function sanitizarDadosPdafParaVisaoUniag(dadosPdaf) {
         trimestre: t,
         titulo: triOrig?.titulo || `${t}º TRIMESTRE / ${dadosPdaf.exercicio || ""}`,
         periodo: triOrig?.periodo || "",
-        status: "EM_ELABORACAO",
-        encaminhado_uniag: false,
+        status: encaminhado ? st : "EM_ELABORACAO",
+        encaminhado_uniag: encaminhado,
         visivel_uniag: false,
-        motivo_oculto_uniag:
-          "Este trimestre ainda não foi encaminhado oficialmente pela escola/contabilidade para análise da UNIAG.",
+        motivo_oculto_uniag: encaminhado
+          ? "Este trimestre está em conferência com o(a) servidor(a) responsável e ainda não foi encaminhado à Chefia da UNIAG."
+          : "Este trimestre ainda não foi encaminhado oficialmente pela escola/contabilidade para análise da UNIAG.",
         prestacao: null,
         saldos_topo: null,
         ordinario: { linhas: [], totais: {} },
@@ -999,6 +1089,9 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
     const { exerciciosDisponiveis, calculosPorEscola } =
       await carregarMapaPdafEscolasRegional(db, escolasRows, exercicio);
 
+    const ehChefiaReq = escopo.modo === "CHEFE";
+    const meuUsuarioIdReq = Number(req.cre_usuario?.id || 0);
+
     // Consolidação por trimestre (1..4) para alimentar os 4 botões modulares da UNIAG
     const trimestresRede = {};
     for (let t = 1; t <= 4; t++) {
@@ -1006,6 +1099,8 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestre: t,
         total_escolas: escolasRows.length,
         aguardando_analise: 0,
+        em_analise_equipe: 0,
+        pendentes_acao_gestor: 0,
         conferidos_aguardando_chefe: 0,
         em_diligencia: 0,
         validados_sei: 0,
@@ -1023,19 +1118,37 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
       const eid = Number(esc.id);
       const pack = calculosPorEscola.get(eid);
       const trisCalc = pack?.calculado?.trimestres || {};
+      const respInfo = responsaveisMap.get(eid) || null;
+      const respId = respInfo?.servidor_id ? Number(respInfo.servidor_id) : null;
+      const atribuidaAServidorSubordinado =
+        ehChefiaReq && Boolean(respId) && respId !== meuUsuarioIdReq;
 
       const trimestresResumoEscola = {};
-      let escolaTemAlgumTrimestreEncaminhado = false;
+      let escolaTemAlgumTrimestreVisivel = false;
 
       for (let t = 1; t <= 4; t++) {
         const td = trisCalc[t] || {};
         const st = td.status || "EM_ELABORACAO";
         const encaminhado = trimestreEstaEncaminhadoParaUniag(st);
+        const visivelGestor = trimestreVisivelParaGestorUniag({
+          status: st,
+          responsavelId: respId,
+          ehChefia: ehChefiaReq,
+          meuUsuarioId: meuUsuarioIdReq,
+        });
 
         if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE") {
           trimestresRede[t].aguardando_analise += 1;
+          if (atribuidaAServidorSubordinado) {
+            trimestresRede[t].em_analise_equipe += 1;
+          } else {
+            trimestresRede[t].pendentes_acao_gestor += 1;
+          }
         } else if (st === "CONFERIDO_UNIAG") {
           trimestresRede[t].conferidos_aguardando_chefe += 1;
+          if (ehChefiaReq) {
+            trimestresRede[t].pendentes_acao_gestor += 1;
+          }
         } else if (st === "EM_DILIGENCIA") {
           trimestresRede[t].em_diligencia += 1;
         } else if (st === "VALIDADO_SEI") {
@@ -1044,12 +1157,13 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
           trimestresRede[t].em_elaboracao += 1;
         }
 
-        if (!encaminhado) {
-          // Zero-Trust: enquanto não encaminhado oficialmente pela escola/contador,
-          // nenhum saldo, rascunho ou contagem de apontamento é exposto à UNIAG.
+        if (!visivelGestor) {
+          // Zero-Trust: não expõe saldos nem apontamentos de trimestre não enviado
+          // (ou ainda em conferência com servidor(a) antes do encaminhamento à Chefia)
           trimestresResumoEscola[t] = {
-            status: "EM_ELABORACAO",
-            encaminhado_uniag: false,
+            status: encaminhado ? st : "EM_ELABORACAO",
+            encaminhado_uniag: encaminhado,
+            visivel_gestor_atual: false,
             saldos_topo: null,
             portarias_count: 0,
             despesas_count: 0,
@@ -1066,7 +1180,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
           continue;
         }
 
-        escolaTemAlgumTrimestreEncaminhado = true;
+        escolaTemAlgumTrimestreVisivel = true;
 
         const sOrd = toCents(td?.saldos_topo?.ordinario || 0);
         const sEme = toCents(td?.saldos_topo?.emenda || 0);
@@ -1098,6 +1212,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestresResumoEscola[t] = {
           status: st,
           encaminhado_uniag: true,
+          visivel_gestor_atual: true,
           saldos_topo: td?.saldos_topo || {
             ordinario: 0,
             emenda: 0,
@@ -1130,15 +1245,15 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         status: esc.status || "ativa",
         diretor: esc.diretor || null,
         modulo_financeiro_ativo:
-          Boolean(esc.modulo_financeiro_ativo) || escolaTemAlgumTrimestreEncaminhado,
-        resumo_anual: escolaTemAlgumTrimestreEncaminhado
+          Boolean(esc.modulo_financeiro_ativo) || escolaTemAlgumTrimestreVisivel,
+        resumo_anual: escolaTemAlgumTrimestreVisivel
           ? pack?.calculado?.resumo || null
           : null,
         trimestres: trimestresResumoEscola,
         situacao_pagamento: pagamentosMap.get(eid)?.situacao || "SEM_CONTRATO",
         liberado_uniag: Boolean(pagamentosMap.get(eid)?.liberado_uniag),
-        responsavel_id: responsaveisMap.get(eid)?.servidor_id || null,
-        responsavel_nome: responsaveisMap.get(eid)?.servidor_nome || null,
+        responsavel_id: respId,
+        responsavel_nome: respInfo?.servidor_nome || null,
       };
     });
 
@@ -1149,6 +1264,8 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         trimestre: t,
         total_escolas: tr.total_escolas,
         aguardando_analise: tr.aguardando_analise,
+        em_analise_equipe: tr.em_analise_equipe,
+        pendentes_acao_gestor: tr.pendentes_acao_gestor,
         conferidos_aguardando_chefe: tr.conferidos_aguardando_chefe,
         em_diligencia: tr.em_diligencia,
         validados_sei: tr.validados_sei,
@@ -1242,7 +1359,7 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
     }
 
     await ensureCreUniagSchema(db);
-    const [dadosPdaf, [[cntDodfReg]], [cotasDodfEsc]] = await Promise.all([
+    const [dadosPdaf, [[cntDodfReg]], [cotasDodfEsc], respEscola] = await Promise.all([
       carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
       db.query(
         "SELECT COUNT(*) AS total FROM cre_uniag_portarias_dodf WHERE regional_id = ? AND exercicio = ?",
@@ -1257,14 +1374,28 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
           ORDER BY data_portaria ASC, id ASC`,
         [regionalId, exercicio, escolaId]
       ),
+      obterResponsavelAtivoEscolaUniag(db, regionalId, escolaId),
     ]);
+
+    const ehChefiaPdaf = isChefiaUniag(req);
+    const meuIdPdaf = Number(req.cre_usuario?.id || 0);
+    const respIdPdaf = respEscola?.servidor_id || null;
 
     const temBaseDodf = Number(cntDodfReg?.total || 0) > 0;
     const escolaLabel = escola.apelido || escola.nome;
     for (let t = 1; t <= 4; t++) {
       const triData = dadosPdaf?.trimestres?.[t];
       if (!triData) continue;
-      if (!trimestreEstaEncaminhadoParaUniag(triData.status)) continue;
+      if (
+        !trimestreVisivelParaGestorUniag({
+          status: triData.status,
+          responsavelId: respIdPdaf,
+          ehChefia: ehChefiaPdaf,
+          meuUsuarioId: meuIdPdaf,
+        })
+      ) {
+        continue;
+      }
       const concDodf = conciliarPortariasDodfEscolaTrimestre({
         cotasDodfEscola: cotasDodfEsc || [],
         portariasEscolaExercicio: dadosPdaf?.portarias || [],
@@ -1285,7 +1416,12 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
     }
 
     // Zero-Trust: remove integralmente saldos e lançamentos de trimestres não enviados
-    sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
+    // ou ainda em conferência com servidor(a) antes do encaminhamento à Chefia
+    sanitizarDadosPdafParaVisaoUniag(dadosPdaf, {
+      responsavelId: respIdPdaf,
+      ehChefia: ehChefiaPdaf,
+      meuUsuarioId: meuIdPdaf,
+    });
 
     return res.json({
       ...dadosPdaf,
@@ -1349,17 +1485,17 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
-      const stDocAbrir = await obterStatusTrimestrePrestacaoEscola(
+      const permAbrir = await validarAcessoTrimestreParaGestorAtual(
         db,
+        req,
         escolaId,
         docRow.exercicio,
         docRow.trimestre
       );
-      if (!trimestreEstaEncaminhadoParaUniag(stDocAbrir)) {
-        return res.status(403).json({
+      if (!permAbrir.ok) {
+        return res.status(permAbrir.statusHttp).json({
           ok: false,
-          message:
-            "Acesso bloqueado: este trimestre ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+          message: permAbrir.message,
         });
       }
 
@@ -1407,17 +1543,17 @@ router.get(
           [escolaId, ...idsNum]
         );
         for (const dm of docsMeta || []) {
-          const stDm = await obterStatusTrimestrePrestacaoEscola(
+          const permDm = await validarAcessoTrimestreParaGestorAtual(
             db,
+            req,
             escolaId,
             dm.exercicio,
             dm.trimestre
           );
-          if (!trimestreEstaEncaminhadoParaUniag(stDm)) {
-            return res.status(403).json({
+          if (!permDm.ok) {
+            return res.status(permDm.statusHttp).json({
               ok: false,
-              message:
-                "Acesso bloqueado: o trimestre deste documento ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+              message: permDm.message,
             });
           }
         }
@@ -1477,17 +1613,17 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
-      const stDocConteudo = await obterStatusTrimestrePrestacaoEscola(
+      const permConteudo = await validarAcessoTrimestreParaGestorAtual(
         db,
+        req,
         escolaId,
         docRow.exercicio,
         docRow.trimestre
       );
-      if (!trimestreEstaEncaminhadoParaUniag(stDocConteudo)) {
-        return res.status(403).json({
+      if (!permConteudo.ok) {
+        return res.status(permConteudo.statusHttp).json({
           ok: false,
-          message:
-            "Acesso bloqueado: este trimestre ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+          message: permConteudo.message,
         });
       }
 
@@ -1603,6 +1739,35 @@ router.post(
           code: "TRANSICAO_INVALIDA",
           message: `Ação não permitida: o trimestre está "${STATUS_PRESTACAO_LABELS[statusAnterior] || statusAnterior}".`,
         });
+      }
+
+      const ehChefiaAval = isChefiaUniag(req);
+      const meuIdAval = Number(req.cre_usuario?.id || 0);
+      if (!ehChefiaAval && statusAnterior === "CONFERIDO_UNIAG") {
+        await conn.query("ROLLBACK");
+        return res.status(403).json({
+          ok: false,
+          code: "AGUARDANDO_CHEFIA",
+          message:
+            "Este trimestre já foi encaminhado à Chefia da UNIAG. Aguarde a validação final ou eventual reabertura pela Chefe.",
+        });
+      }
+      if (ehChefiaAval) {
+        const respAval = await obterResponsavelAtivoEscolaUniag(db, regionalId, escolaId);
+        const visivelAval = trimestreVisivelParaGestorUniag({
+          status: statusAnterior,
+          responsavelId: respAval?.servidor_id || null,
+          ehChefia: true,
+          meuUsuarioId: meuIdAval,
+        });
+        if (!visivelAval) {
+          await conn.query("ROLLBACK");
+          return res.status(409).json({
+            ok: false,
+            code: "AGUARDANDO_SERVIDOR_RESPONSAVEL",
+            message: `Este trimestre está sob conferência de ${respAval?.servidor_nome || "servidor(a) responsável"} e ainda não foi encaminhado à Chefia.`,
+          });
+        }
       }
 
       const gestorLabel = getGestorCreLabel(req);
@@ -1742,13 +1907,20 @@ router.get(
         });
       }
 
-      const dadosPdaf = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
-      sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
+      const [dadosPdaf, respXlsx] = await Promise.all([
+        carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
+        obterResponsavelAtivoEscolaUniag(db, regionalId, escolaId),
+      ]);
+      sanitizarDadosPdafParaVisaoUniag(dadosPdaf, {
+        responsavelId: respXlsx?.servidor_id || null,
+        ehChefia: isChefiaUniag(req),
+        meuUsuarioId: Number(req.cre_usuario?.id || 0),
+      });
       if (!dadosPdaf?.trimestres_encaminhados?.length) {
         return res.status(403).json({
           ok: false,
           message:
-            "Acesso bloqueado: nenhum trimestre deste exercício foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+            "Acesso bloqueado: nenhum trimestre deste exercício está disponível para o seu nível de conferência na UNIAG.",
         });
       }
       const buffer = gerarBufferPlanilhaPdaf(dadosPdaf);
@@ -1818,33 +1990,39 @@ router.get(
       }
 
       if (modo === "trimestre") {
-        const stPdfTri = await obterStatusTrimestrePrestacaoEscola(
+        const permPdf = await validarAcessoTrimestreParaGestorAtual(
           db,
+          req,
           escolaId,
           exercicio,
           trimestre
         );
-        if (!trimestreEstaEncaminhadoParaUniag(stPdfTri)) {
-          return res.status(403).json({
+        if (!permPdf.ok) {
+          return res.status(permPdf.statusHttp).json({
             ok: false,
-            message: `Acesso bloqueado: o ${trimestre}º Trimestre/${exercicio} ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.`,
+            message: permPdf.message,
           });
         }
         await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, exercicio, trimestre);
       }
 
-      const [dadosPdaf, logos] = await Promise.all([
+      const [dadosPdaf, logos, respPdfAnual] = await Promise.all([
         carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
         getEscolaLogos(escolaId),
+        modo === "anual" ? obterResponsavelAtivoEscolaUniag(db, regionalId, escolaId) : Promise.resolve(null),
       ]);
 
       if (modo === "anual") {
-        sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
+        sanitizarDadosPdafParaVisaoUniag(dadosPdaf, {
+          responsavelId: respPdfAnual?.servidor_id || null,
+          ehChefia: isChefiaUniag(req),
+          meuUsuarioId: Number(req.cre_usuario?.id || 0),
+        });
         if (!dadosPdaf?.trimestres_encaminhados?.length) {
           return res.status(403).json({
             ok: false,
             message:
-              "Acesso bloqueado: nenhum trimestre deste exercício foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+              "Acesso bloqueado: nenhum trimestre deste exercício está disponível para o seu nível de conferência na UNIAG.",
           });
         }
       }
