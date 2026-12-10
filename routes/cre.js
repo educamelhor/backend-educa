@@ -94,6 +94,124 @@ function getGestorCreLabel(req) {
   return nome || cargo;
 }
 
+// Somente trimestres oficialmente encaminhados pela escola/contabilidade à UNIAG
+// (status !== 'EM_ELABORACAO') podem expor saldos, lançamentos, relatórios ou anexos.
+export const STATUS_TRIMESTRE_VISIVEL_UNIAG = new Set([
+  "ENVIADO_UNIAG",
+  "EM_ANALISE",
+  "CONFERIDO_UNIAG",
+  "EM_DILIGENCIA",
+  "VALIDADO_SEI",
+]);
+
+export function trimestreEstaEncaminhadoParaUniag(statusRaw) {
+  return STATUS_TRIMESTRE_VISIVEL_UNIAG.has(
+    String(statusRaw || "EM_ELABORACAO").toUpperCase().trim()
+  );
+}
+
+async function obterStatusTrimestrePrestacaoEscola(db, escolaId, exercicio, trimestre) {
+  const [[row]] = await db.query(
+    `SELECT status
+       FROM financeiro_pdaf_prestacoes
+      WHERE escola_id = ? AND exercicio = ? AND trimestre = ?
+      LIMIT 1`,
+    [Number(escolaId), Number(exercicio), Number(trimestre)]
+  );
+  return String(row?.status || "EM_ELABORACAO").toUpperCase().trim();
+}
+
+/**
+ * Filtro Zero-Trust na origem para visão da Regional / UNIAG:
+ * Remove integralmente saldos, portarias, rendimentos, despesas, recursos próprios e relatórios
+ * de qualquer trimestre que ainda esteja em elaboração interna ('EM_ELABORACAO', não enviado).
+ */
+export function sanitizarDadosPdafParaVisaoUniag(dadosPdaf) {
+  if (!dadosPdaf || typeof dadosPdaf !== "object") return dadosPdaf;
+
+  const trimestresEncaminhadosSet = new Set();
+  let maiorTriEncaminhado = 0;
+
+  for (let t = 1; t <= 4; t++) {
+    const triOrig = dadosPdaf?.trimestres?.[t];
+    const st = String(triOrig?.status || "EM_ELABORACAO").toUpperCase().trim();
+    if (trimestreEstaEncaminhadoParaUniag(st)) {
+      trimestresEncaminhadosSet.add(t);
+      if (t > maiorTriEncaminhado) maiorTriEncaminhado = t;
+      if (triOrig) {
+        triOrig.encaminhado_uniag = true;
+        triOrig.visivel_uniag = true;
+      }
+    } else if (dadosPdaf?.trimestres) {
+      dadosPdaf.trimestres[t] = {
+        trimestre: t,
+        titulo: triOrig?.titulo || `${t}º TRIMESTRE / ${dadosPdaf.exercicio || ""}`,
+        periodo: triOrig?.periodo || "",
+        status: "EM_ELABORACAO",
+        encaminhado_uniag: false,
+        visivel_uniag: false,
+        motivo_oculto_uniag:
+          "Este trimestre ainda não foi encaminhado oficialmente pela escola/contabilidade para análise da UNIAG.",
+        prestacao: null,
+        saldos_topo: null,
+        ordinario: { linhas: [], totais: {} },
+        emendas: { linhas: [], totais: {} },
+        rendimentos: null,
+        despesas: [],
+        recursos_proprios: [],
+        recursos_proprios_totais: { custeio: 0, capital: 0, total: 0 },
+        pendencias: [],
+        alertas_ocr_auditoria: [],
+        relatorio_conferencia_uniag: null,
+      };
+    }
+  }
+
+  dadosPdaf.trimestres_encaminhados = Array.from(trimestresEncaminhadosSet).sort((a, b) => a - b);
+
+  if (trimestresEncaminhadosSet.size === 0) {
+    dadosPdaf.portarias = [];
+    dadosPdaf.portarias_nativas = [];
+    dadosPdaf.reprogramado_2024 = null;
+    dadosPdaf.rendimentos_mensais = {};
+    dadosPdaf.rendimentos_natureza = {};
+    dadosPdaf.despesas = [];
+    dadosPdaf.recursos_proprios = [];
+    dadosPdaf.fichas_emendas = [];
+    dadosPdaf.resumo = null;
+    return dadosPdaf;
+  }
+
+  dadosPdaf.despesas = (dadosPdaf.despesas || []).filter((d) =>
+    trimestresEncaminhadosSet.has(Number(d?.trimestre))
+  );
+  dadosPdaf.recursos_proprios = (dadosPdaf.recursos_proprios || []).filter((rp) =>
+    trimestresEncaminhadosSet.has(Number(rp?.trimestre))
+  );
+  dadosPdaf.portarias = (dadosPdaf.portarias || []).filter(
+    (p) => Boolean(p?.eh_reprogramado) || Number(p?.trimestre_entrada || 1) <= maiorTriEncaminhado
+  );
+  dadosPdaf.portarias_nativas = (dadosPdaf.portarias_nativas || []).filter(
+    (p) => Boolean(p?.eh_reprogramado) || Number(p?.trimestre_entrada || 1) <= maiorTriEncaminhado
+  );
+
+  if (dadosPdaf.rendimentos_mensais && typeof dadosPdaf.rendimentos_mensais === "object") {
+    const filtrados = {};
+    for (const [mKey, val] of Object.entries(dadosPdaf.rendimentos_mensais)) {
+      const mNum = Number(mKey);
+      if (mNum === 0) {
+        if (trimestresEncaminhadosSet.has(1)) filtrados[mKey] = val;
+      } else if (mNum >= 1 && mNum <= 12) {
+        const triMes = Math.ceil(mNum / 3);
+        if (trimestresEncaminhadosSet.has(triMes)) filtrados[mKey] = val;
+      }
+    }
+    dadosPdaf.rendimentos_mensais = filtrados;
+  }
+
+  return dadosPdaf;
+}
+
 /**
  * Blindagem de Custódia (Regra 1 -> Regra 2):
  * Se um trimestre está 'ENVIADO_UNIAG' e qualquer servidora/chefe da UNIAG abre anexo
@@ -655,24 +773,55 @@ router.get("/gabinete", exigirModuloCre("cre.gabinete"), async (req, res) => {
       totalAlunosRede += alunosNum;
       totalTurmasRede += turmasNum;
 
-      const recCents = toCents(resumoEsc.entradas_total);
-      const exeCents = toCents(resumoEsc.saidas_total);
-      pdafRecebidoCents += recCents;
-      pdafExecutadoCents += exeCents;
-
-      const portCount = pack?.portarias?.length || 0;
-      const despCount = pack?.despesas?.length || 0;
-      const temRend = Object.values(pack?.rendimentosMap || {}).some((v) => Number(v) > 0);
-      const temMovimentacaoPdaf = portCount > 0 || despCount > 0 || temRend;
-      if (temMovimentacaoPdaf) escolasComPdaf += 1;
-
       const statusTrimestres = {};
+      const trisEncaminhadosGab = [];
+      let despEncaminhadasCount = 0;
+      let exeEncaminhadoCents = 0;
+
       for (let t = 1; t <= 4; t++) {
-        const st = pack?.calculado?.trimestres?.[t]?.status || "EM_ELABORACAO";
+        const triObj = pack?.calculado?.trimestres?.[t];
+        const st = triObj?.status || "EM_ELABORACAO";
         statusTrimestres[t] = st;
-        if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE" || st === "CONFERIDO_UNIAG") remessasAguardandoUniag += 1;
-        if (st === "VALIDADO_SEI") remessasValidadasSei += 1;
+        if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE" || st === "CONFERIDO_UNIAG") {
+          remessasAguardandoUniag += 1;
+        }
+        if (st === "VALIDADO_SEI") {
+          remessasValidadasSei += 1;
+        }
+        if (trimestreEstaEncaminhadoParaUniag(st)) {
+          trisEncaminhadosGab.push(t);
+          const despsTri = Array.isArray(triObj?.despesas) ? triObj.despesas : [];
+          despEncaminhadasCount += despsTri.length;
+          for (const dItem of despsTri) {
+            exeEncaminhadoCents +=
+              toCents(dItem?.valor_custeio || 0) + toCents(dItem?.valor_capital || 0);
+          }
+        }
       }
+
+      const temTrimestreEncaminhado = trisEncaminhadosGab.length > 0;
+      const ultimoTriEnc = temTrimestreEncaminhado
+        ? trisEncaminhadosGab[trisEncaminhadosGab.length - 1]
+        : null;
+      const saldoEncaminhadoCents = ultimoTriEnc
+        ? toCents(pack?.calculado?.trimestres?.[ultimoTriEnc]?.saldos_topo?.total_recursos || 0)
+        : 0;
+      const recEncaminhadoCents = temTrimestreEncaminhado
+        ? saldoEncaminhadoCents + exeEncaminhadoCents
+        : 0;
+
+      if (temTrimestreEncaminhado) {
+        escolasComPdaf += 1;
+        pdafRecebidoCents += recEncaminhadoCents;
+        pdafExecutadoCents += exeEncaminhadoCents;
+      }
+
+      const portCount = temTrimestreEncaminhado
+        ? (pack?.portarias || []).filter(
+            (p) => Boolean(p?.eh_reprogramado) || Number(p?.trimestre_entrada || 1) <= ultimoTriEnc
+          ).length
+        : 0;
+      const despCount = despEncaminhadasCount;
 
       let tiposArr = [];
       if (esc.tipo) {
@@ -696,13 +845,13 @@ router.get("/gabinete", exigirModuloCre("cre.gabinete"), async (req, res) => {
         comandante: esc.comandante || null,
         total_alunos: alunosNum,
         total_turmas: turmasNum,
-        modulo_financeiro_ativo: Boolean(esc.modulo_financeiro_ativo) || temMovimentacaoPdaf,
+        modulo_financeiro_ativo: Boolean(esc.modulo_financeiro_ativo) || temTrimestreEncaminhado,
         pdaf: {
           entradas_count: portCount,
           despesas_count: despCount,
-          recebido: resumoEsc.entradas_total,
-          executado: resumoEsc.saidas_total,
-          saldo: resumoEsc.saldo_total,
+          recebido: centsToDecimal(recEncaminhadoCents),
+          executado: centsToDecimal(exeEncaminhadoCents),
+          saldo: centsToDecimal(saldoEncaminhadoCents),
           trimestres_status: statusTrimestres,
         },
       };
@@ -876,10 +1025,12 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
       const trisCalc = pack?.calculado?.trimestres || {};
 
       const trimestresResumoEscola = {};
+      let escolaTemAlgumTrimestreEncaminhado = false;
 
       for (let t = 1; t <= 4; t++) {
         const td = trisCalc[t] || {};
         const st = td.status || "EM_ELABORACAO";
+        const encaminhado = trimestreEstaEncaminhadoParaUniag(st);
 
         if (st === "ENVIADO_UNIAG" || st === "EM_ANALISE") {
           trimestresRede[t].aguardando_analise += 1;
@@ -892,6 +1043,30 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         } else {
           trimestresRede[t].em_elaboracao += 1;
         }
+
+        if (!encaminhado) {
+          // Zero-Trust: enquanto não encaminhado oficialmente pela escola/contador,
+          // nenhum saldo, rascunho ou contagem de apontamento é exposto à UNIAG.
+          trimestresResumoEscola[t] = {
+            status: "EM_ELABORACAO",
+            encaminhado_uniag: false,
+            saldos_topo: null,
+            portarias_count: 0,
+            despesas_count: 0,
+            pendencias_erro_count: 0,
+            pendencias_aviso_count: 0,
+            alertas_ocr_count: 0,
+            dodf_divergencias_count: 0,
+            dodf_aguardando_sei_count: 0,
+            total_apontamentos_conferencia: 0,
+            enviado_em: null,
+            analisado_em: null,
+            processo_sei_prestacao: null,
+          };
+          continue;
+        }
+
+        escolaTemAlgumTrimestreEncaminhado = true;
 
         const sOrd = toCents(td?.saldos_topo?.ordinario || 0);
         const sEme = toCents(td?.saldos_topo?.emenda || 0);
@@ -922,6 +1097,7 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
 
         trimestresResumoEscola[t] = {
           status: st,
+          encaminhado_uniag: true,
           saldos_topo: td?.saldos_topo || {
             ordinario: 0,
             emenda: 0,
@@ -954,10 +1130,10 @@ router.get("/uniag/resumo", exigirCargoRegional("chefe_uniag"), async (req, res)
         status: esc.status || "ativa",
         diretor: esc.diretor || null,
         modulo_financeiro_ativo:
-          Boolean(esc.modulo_financeiro_ativo) ||
-          (pack?.portarias?.length || 0) > 0 ||
-          (pack?.despesas?.length || 0) > 0,
-        resumo_anual: pack?.calculado?.resumo || null,
+          Boolean(esc.modulo_financeiro_ativo) || escolaTemAlgumTrimestreEncaminhado,
+        resumo_anual: escolaTemAlgumTrimestreEncaminhado
+          ? pack?.calculado?.resumo || null
+          : null,
         trimestres: trimestresResumoEscola,
         situacao_pagamento: pagamentosMap.get(eid)?.situacao || "SEM_CONTRATO",
         liberado_uniag: Boolean(pagamentosMap.get(eid)?.liberado_uniag),
@@ -1088,6 +1264,7 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
     for (let t = 1; t <= 4; t++) {
       const triData = dadosPdaf?.trimestres?.[t];
       if (!triData) continue;
+      if (!trimestreEstaEncaminhadoParaUniag(triData.status)) continue;
       const concDodf = conciliarPortariasDodfEscolaTrimestre({
         cotasDodfEscola: cotasDodfEsc || [],
         portariasEscolaExercicio: dadosPdaf?.portarias || [],
@@ -1106,6 +1283,9 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
         conciliacaoDodf: concDodf,
       });
     }
+
+    // Zero-Trust: remove integralmente saldos e lançamentos de trimestres não enviados
+    sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
 
     return res.json({
       ...dadosPdaf,
@@ -1169,6 +1349,20 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
+      const stDocAbrir = await obterStatusTrimestrePrestacaoEscola(
+        db,
+        escolaId,
+        docRow.exercicio,
+        docRow.trimestre
+      );
+      if (!trimestreEstaEncaminhadoParaUniag(stDocAbrir)) {
+        return res.status(403).json({
+          ok: false,
+          message:
+            "Acesso bloqueado: este trimestre ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+        });
+      }
+
       await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
       const acesso = await gerarAcessoDocumentoPdaf(docRow, 900);
       return res.json(acesso);
@@ -1205,10 +1399,29 @@ router.get(
         .map((s) => Number(String(s).trim()))
         .filter((n) => Number.isInteger(n) && n > 0);
       if (idsNum.length > 0) {
-        const [[primeiroDoc]] = await db.query(
-          "SELECT exercicio, trimestre FROM financeiro_pdaf_documentos WHERE id = ? AND escola_id = ? LIMIT 1",
-          [idsNum[0], escolaId]
+        const phDocs = idsNum.map(() => "?").join(", ");
+        const [docsMeta] = await db.query(
+          `SELECT DISTINCT exercicio, trimestre
+             FROM financeiro_pdaf_documentos
+            WHERE escola_id = ? AND id IN (${phDocs})`,
+          [escolaId, ...idsNum]
         );
+        for (const dm of docsMeta || []) {
+          const stDm = await obterStatusTrimestrePrestacaoEscola(
+            db,
+            escolaId,
+            dm.exercicio,
+            dm.trimestre
+          );
+          if (!trimestreEstaEncaminhadoParaUniag(stDm)) {
+            return res.status(403).json({
+              ok: false,
+              message:
+                "Acesso bloqueado: o trimestre deste documento ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+            });
+          }
+        }
+        const primeiroDoc = docsMeta?.[0] || null;
         if (primeiroDoc) {
           await assumirCustodiaAnaliseAutomaticaUniag(
             db,
@@ -1262,6 +1475,20 @@ router.get(
       );
       if (!docRow) {
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
+      }
+
+      const stDocConteudo = await obterStatusTrimestrePrestacaoEscola(
+        db,
+        escolaId,
+        docRow.exercicio,
+        docRow.trimestre
+      );
+      if (!trimestreEstaEncaminhadoParaUniag(stDocConteudo)) {
+        return res.status(403).json({
+          ok: false,
+          message:
+            "Acesso bloqueado: este trimestre ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+        });
       }
 
       await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
@@ -1516,6 +1743,14 @@ router.get(
       }
 
       const dadosPdaf = await carregarDadosCompletosPdafEscola(db, escolaId, exercicio);
+      sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
+      if (!dadosPdaf?.trimestres_encaminhados?.length) {
+        return res.status(403).json({
+          ok: false,
+          message:
+            "Acesso bloqueado: nenhum trimestre deste exercício foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+        });
+      }
       const buffer = gerarBufferPlanilhaPdaf(dadosPdaf);
 
       const apelidoLimpo = String(escola.apelido || escola.nome || `ESCOLA_${escolaId}`)
@@ -1583,6 +1818,18 @@ router.get(
       }
 
       if (modo === "trimestre") {
+        const stPdfTri = await obterStatusTrimestrePrestacaoEscola(
+          db,
+          escolaId,
+          exercicio,
+          trimestre
+        );
+        if (!trimestreEstaEncaminhadoParaUniag(stPdfTri)) {
+          return res.status(403).json({
+            ok: false,
+            message: `Acesso bloqueado: o ${trimestre}º Trimestre/${exercicio} ainda não foi encaminhado pela escola/contabilidade para análise da UNIAG.`,
+          });
+        }
         await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, exercicio, trimestre);
       }
 
@@ -1590,6 +1837,17 @@ router.get(
         carregarDadosCompletosPdafEscola(db, escolaId, exercicio),
         getEscolaLogos(escolaId),
       ]);
+
+      if (modo === "anual") {
+        sanitizarDadosPdafParaVisaoUniag(dadosPdaf);
+        if (!dadosPdaf?.trimestres_encaminhados?.length) {
+          return res.status(403).json({
+            ok: false,
+            message:
+              "Acesso bloqueado: nenhum trimestre deste exercício foi encaminhado pela escola/contabilidade para análise da UNIAG.",
+          });
+        }
+      }
 
       const buffer = await gerarBufferPdfPdaf(dadosPdaf, {
         trimestre,
