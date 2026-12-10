@@ -2027,7 +2027,7 @@ router.post(
 
     try {
       const [[[regional]], [escolasRegional]] = await Promise.all([
-        db.query("SELECT id, nome, apelido, cidade FROM regionais WHERE id = ? LIMIT 1", [regionalId]),
+        db.query("SELECT id, nome, apelido, codigo_cre, cidade FROM regionais WHERE id = ? LIMIT 1", [regionalId]),
         db.query(
           `SELECT id, nome, apelido, cidade, cnpj, COALESCE(eh_uex_regional, 0) AS eh_uex_regional
              FROM escolas

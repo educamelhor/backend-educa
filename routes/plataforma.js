@@ -6,6 +6,12 @@ import crypto from "crypto";
 import nodemailer from "nodemailer";
 import { randomInt } from "crypto";
 import { ensureContabilidadeSchema, sincronizarUexRegionais } from "../services/contabilidadeSchemaService.js";
+import { listarEscolasCatalogoOficialCre } from "../services/catalogoEscolasSeedf.js";
+import {
+  resolverMacroCreRegional,
+  prepararEscolasRegionalParaPareamento,
+  parearNomeDodfComEscolasRegional,
+} from "../services/pdafDodfExtractor.js";
 
 const router = express.Router();
 
@@ -2229,6 +2235,169 @@ router.put("/regionais/:id/escolas", async (req, res) => {
     try { if (conn) await conn.query("ROLLBACK"); } catch {}
     console.error("[PLATAFORMA][VINCULAR ESCOLAS REGIONAL] erro:", err);
     return res.status(500).json({ ok: false, message: "Erro ao atualizar vínculos de escolas.", detail: err?.message });
+  } finally {
+    liberarConexao(db, conn);
+  }
+});
+
+// 4.12) SINCRONIZAR CATÁLOGO OFICIAL SEEDF (DODF) DAS ESCOLAS PÚBLICAS DE UMA REGIONAL (CEO)
+// POST /api/plataforma/regionais/:id/sincronizar-catalogo-seedf
+// Idempotente: preserva intactas escolas já cadastradas (ex.: CEF04-CCMDF, POMPILIO, STELLA, CEF-DOMBOSCO),
+// vincula eventuais escolas públicas homônimas ainda sem CRE e cadastra apenas as unidades faltantes.
+router.post("/regionais/:id/sincronizar-catalogo-seedf", async (req, res) => {
+  const db = req.db;
+  const regionalId = Number(req.params.id);
+  if (!regionalId || Number.isNaN(regionalId)) {
+    return res.status(400).json({ ok: false, message: "ID da Regional inválido." });
+  }
+
+  let conn = null;
+  try {
+    await ensureRegionaisSchema(db);
+    await ensureCreGovernancaSchema(db);
+
+    const [[reg]] = await db.query(
+      "SELECT id, nome, apelido, codigo_cre, cidade, estado, status FROM regionais WHERE id = ? LIMIT 1",
+      [regionalId]
+    );
+    if (!reg) {
+      return res.status(404).json({ ok: false, message: "Regional não encontrada." });
+    }
+    if (String(reg.status || "ativa") === "cancelada") {
+      return res.status(400).json({ ok: false, message: "Não é possível sincronizar escolas em uma Regional cancelada." });
+    }
+
+    const macroCre = resolverMacroCreRegional(reg);
+    const catalogoCre = macroCre ? listarEscolasCatalogoOficialCre(macroCre) : [];
+    if (!macroCre || catalogoCre.length === 0) {
+      return res.status(422).json({
+        ok: false,
+        message: `Não foi possível identificar o catálogo oficial SEEDF para "${reg.apelido || reg.nome}". Verifique o nome ou código da CRE.`,
+      });
+    }
+
+    conn = await obterConexao(db);
+    await conn.query("START TRANSACTION");
+
+    const [todasPublicasRows] = await conn.query(
+      `SELECT id, nome, apelido, cidade, regional_id, COALESCE(eh_uex_regional, 0) AS eh_uex_regional
+         FROM escolas
+        WHERE COALESCE(NULLIF(LOWER(TRIM(origem)), ''), 'publica') <> 'particular'
+          AND COALESCE(LOWER(status), 'ativa') <> 'cancelada'`
+    );
+
+    const escolasJaNestaCre = (todasPublicasRows || []).filter(
+      (e) => Number(e.regional_id) === regionalId
+    );
+    const escolasSemCre = (todasPublicasRows || []).filter((e) => !e.regional_id);
+
+    let prepNestaCre = prepararEscolasRegionalParaPareamento(escolasJaNestaCre, macroCre);
+    let prepSemCre = prepararEscolasRegionalParaPareamento(escolasSemCre, macroCre);
+    const idsSemCreJaConsumidos = new Set();
+
+    let jaExistiam = 0;
+    let vinculadasExistentes = 0;
+    let criadasNovas = 0;
+
+    for (const itemCat of catalogoCre) {
+      // 1) Já existe cadastrada nesta CRE (ex.: CEF04-CCMDF <-> CEF 04 DE PLANALTINA)? Preserva 100% intacta!
+      const matchAtual = parearNomeDodfComEscolasRegional(
+        itemCat.nome,
+        prepNestaCre,
+        macroCre,
+        true
+      );
+      if (matchAtual?.escola) {
+        jaExistiam += 1;
+        continue;
+      }
+
+      // 2) Existe como escola pública solta (sem regional_id)? Apenas vincula à CRE!
+      const matchSolta = parearNomeDodfComEscolasRegional(
+        itemCat.nome,
+        prepSemCre,
+        macroCre,
+        true
+      );
+      if (matchSolta?.escola && !idsSemCreJaConsumidos.has(Number(matchSolta.escola.id))) {
+        const escSoltaId = Number(matchSolta.escola.id);
+        idsSemCreJaConsumidos.add(escSoltaId);
+        await conn.query(
+          "UPDATE escolas SET regional_id = ? WHERE id = ? AND regional_id IS NULL",
+          [regionalId, escSoltaId]
+        );
+        vinculadasExistentes += 1;
+        escolasJaNestaCre.push({ ...matchSolta.escola, regional_id: regionalId });
+        prepNestaCre = prepararEscolasRegionalParaPareamento(escolasJaNestaCre, macroCre);
+        prepSemCre = prepSemCre.filter((p) => Number(p.raw.id) !== escSoltaId);
+        continue;
+      }
+
+      // 3) Não existe ainda no banco: cadastra unidade oficial pública já vinculada à CRE
+      const tipoJson =
+        Array.isArray(itemCat.etapas) && itemCat.etapas.length > 0
+          ? JSON.stringify(itemCat.etapas)
+          : null;
+      const [ins] = await conn.query(
+        `INSERT INTO escolas (nome, apelido, cidade, estado, tipo, origem, status, regional_id)
+         VALUES (?, ?, ?, ?, ?, 'publica', 'ativa', ?)`,
+        [
+          itemCat.nome,
+          itemCat.apelido,
+          itemCat.cidade,
+          itemCat.estado || "DF",
+          tipoJson,
+          regionalId,
+        ]
+      );
+      criadasNovas += 1;
+      escolasJaNestaCre.push({
+        id: ins.insertId,
+        nome: itemCat.nome,
+        apelido: itemCat.apelido,
+        cidade: itemCat.cidade,
+        regional_id: regionalId,
+        eh_uex_regional: 0,
+      });
+      prepNestaCre = prepararEscolasRegionalParaPareamento(escolasJaNestaCre, macroCre);
+    }
+
+    const [[cntRow]] = await conn.query(
+      "SELECT COUNT(*) AS total FROM escolas WHERE regional_id = ? AND COALESCE(eh_uex_regional, 0) = 0",
+      [regionalId]
+    );
+    await conn.query("COMMIT");
+
+    await registrarAuditoriaCeo(req, "regional.sincronizar_catalogo_seedf", "regional", regionalId, {
+      macro_cre: macroCre,
+      total_catalogo: catalogoCre.length,
+      ja_existiam: jaExistiam,
+      vinculadas_existentes: vinculadasExistentes,
+      criadas_novas: criadasNovas,
+    });
+
+    return res.json({
+      ok: true,
+      regional_id: regionalId,
+      macro_cre: macroCre,
+      total_catalogo: catalogoCre.length,
+      ja_existiam: jaExistiam,
+      vinculadas_existentes: vinculadasExistentes,
+      criadas_novas: criadasNovas,
+      total_escolas_cre: Number(cntRow?.total || 0),
+      message:
+        criadasNovas === 0 && vinculadasExistentes === 0
+          ? `Catálogo oficial SEEDF já completo na ${reg.apelido || reg.nome} (${jaExistiam} unidades preservadas).`
+          : `Catálogo SEEDF sincronizado na ${reg.apelido || reg.nome}: ${criadasNovas} nova(s) cadastrada(s), ${vinculadasExistentes} vinculada(s) e ${jaExistiam} já existente(s) preservada(s).`,
+    });
+  } catch (err) {
+    try { if (conn) await conn.query("ROLLBACK"); } catch {}
+    console.error("[PLATAFORMA][SINCRONIZAR CATALOGO SEEDF] erro:", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao sincronizar catálogo oficial SEEDF da Regional.",
+      detail: err?.message,
+    });
   } finally {
     liberarConexao(db, conn);
   }

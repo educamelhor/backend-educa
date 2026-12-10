@@ -12,6 +12,11 @@
 
 import crypto from "crypto";
 import pdfParse from "pdf-parse/lib/pdf-parse.js";
+import {
+  CODIGO_CRE_PARA_MACRO,
+  identificarEscolaNoCatalogoOficialSeedf,
+  normalizarChaveCatalogoSeedf,
+} from "./catalogoEscolasSeedf.js";
 
 const MESES_PT = Object.freeze({
   JANEIRO: "01",
@@ -48,7 +53,6 @@ const GRUPOS_REGIONAIS_DF = [
       "ETA 44",
       "CORREGO DO MEIO",
       "RIO PRETO",
-      "SAO JOSE",
       "RAJADINHA",
       "TAQUARA",
     ],
@@ -57,22 +61,22 @@ const GRUPOS_REGIONAIS_DF = [
   { cre: "TAGUATINGA", termos: ["TAGUATINGA"] },
   { cre: "SAMAMBAIA", termos: ["SAMAMBAIA"] },
   { cre: "GAMA", termos: ["GAMA", "ENGENHO DAS LAJES", "PONTE ALTA"] },
-  { cre: "SANTA MARIA", termos: ["SANTA MARIA", "SANTOS DUMONT", "SARGENTO LIMA"] },
+  { cre: "SANTA MARIA", termos: ["SANTA MARIA", "SARGENTO LIMA"] },
   { cre: "RECANTO DAS EMAS", termos: ["RECANTO DAS EMAS"] },
   { cre: "SOBRADINHO", termos: ["SOBRADINHO", "FERCAL", "QUEBRADA DOS NERIS", "SOBRADINHO DOS MELOS"] },
   { cre: "PARANOA", termos: ["PARANOA", "ITAPOA", "BURITI VERMELHO", "PADF"] },
-  { cre: "SAO SEBASTIAO", termos: ["SAO SEBASTIAO", "JARDIM BOTANICO", "TORORO"] },
+  { cre: "SAO SEBASTIAO", termos: ["SAO SEBASTIAO", "JARDIM BOTANICO", "JARDINS MANGUEIRAL", "TORORO"] },
   { cre: "BRAZLANDIA", termos: ["BRAZLANDIA", "ALMACEGAS"] },
   { cre: "GUARA", termos: ["GUARA", "ESTRUTURAL", "SCIA"] },
   {
     cre: "NUCLEO BANDEIRANTE",
-    termos: ["NUCLEO BANDEIRANTE", "RIACHO FUNDO", "CANDANGOLANDIA", "PARK WAY", "VARGEM BONITA"],
+    termos: ["NUCLEO BANDEIRANTE", "RIACHO FUNDO", "PARQUE DO RIACHO", "CANDANGOLANDIA", "PARK WAY", "VARGEM BONITA"],
   },
   {
     cre: "PLANO PILOTO",
     termos: [
       "PLANO PILOTO",
-      "BRASILIA",
+      "DE BRASILIA",
       "CRUZEIRO",
       "SUDOESTE",
       "OCTOGONAL",
@@ -163,7 +167,7 @@ export function identificarMacroCreDoTexto(textoRaw) {
   if (!norm) return null;
 
   // Checa endereçamento típico do Plano Piloto (ex.: "102 NORTE", "214 SUL", "410 NORTE", "CASEB")
-  if (/\b\d{3}\s+(?:NORTE|SUL)\b|\bCASEB\b|\bATHOS BULCAO\b/.test(norm)) {
+  if (/\b\d{3}\s+(?:NORTE|SUL)\b|\bCASEB\b|\bATHOS BULCAO\b|^CRE\s+BRASILIA\b/.test(norm)) {
     return "PLANO PILOTO";
   }
 
@@ -174,6 +178,26 @@ export function identificarMacroCreDoTexto(textoRaw) {
     }
   }
   return null;
+}
+
+/**
+ * Resolve de forma determinística a macro-CRE de um registro da tabela `regionais`.
+ * Prioriza `codigo_cre`, `nome` e `apelido` antes de `cidade` (pois `cidade` no DF
+ * costuma vir preenchida genericamente como "Brasília" mesmo em CREs como Planaltina).
+ */
+export function resolverMacroCreRegional(regional) {
+  if (!regional || typeof regional !== "object") return null;
+  const cod = String(regional.codigo_cre || "").toUpperCase().trim();
+  if (cod && CODIGO_CRE_PARA_MACRO[cod]) {
+    return CODIGO_CRE_PARA_MACRO[cod];
+  }
+  return (
+    identificarMacroCreDoTexto(regional.nome) ||
+    identificarMacroCreDoTexto(regional.apelido) ||
+    identificarMacroCreDoTexto(regional.codigo_cre) ||
+    identificarMacroCreDoTexto(regional.cidade) ||
+    null
+  );
 }
 
 /**
@@ -199,8 +223,12 @@ export function construirAssinaturaEscolaSeedf(nomeOuApelido, macroCreFallback =
     .replace(/\bCENTRO DE ATENCAO INTEGRAL A CRIANCA(?:\s+E\s+AO\s+ADOLESCENTE)?\b/g, " CAIC ")
     .replace(/\bCOORDENACAO REGIONAL DE ENSINO\b/g, " CRE ");
 
-  // Separa letras coladas em números (ex.: "CEF04" -> "CEF 04", "EC14" -> "EC 14")
+  // Separa letras coladas em números e unifica variantes ortográficas comuns do DODF (SOUZA/SOUSA, D'ARMAS/DARMAS)
   s = s
+    .replace(/\bMESTRE\s+D\s*['’]?\s*ARMAS\b/g, " MESTRE DARMAS ")
+    .replace(/\bOLHOS\s+D\s*['’]?\s*AGUA\b/g, " OLHOS DAGUA ")
+    .replace(/\bPAU\s+D\s*['’]?\s*ARCO\b/g, " PAU DARCO ")
+    .replace(/\bSOUZA\b/g, "SOUSA")
     .replace(/([A-Z])(\d)/g, "$1 $2")
     .replace(/(\d)([A-Z])/g, "$1 $2")
     .replace(/[^A-Z0-9]+/g, " ")
@@ -252,8 +280,40 @@ export function construirAssinaturaEscolaSeedf(nomeOuApelido, macroCreFallback =
   };
 }
 
+export function prepararEscolasRegionalParaPareamento(escolasRegional = [], macroCreAlvo = null) {
+  return (escolasRegional || []).map((e) => {
+    const sigs = [];
+    const chavesSet = new Set();
+    let catConhecida = null;
+    if (e.nome) {
+      sigs.push(construirAssinaturaEscolaSeedf(e.nome, macroCreAlvo));
+      const chNome = normalizarChaveCatalogoSeedf(e.nome);
+      if (chNome) chavesSet.add(chNome);
+      catConhecida = identificarEscolaNoCatalogoOficialSeedf(e.nome);
+    }
+    if (e.apelido && e.apelido !== e.nome) {
+      sigs.push(construirAssinaturaEscolaSeedf(e.apelido, macroCreAlvo));
+      const chAp = normalizarChaveCatalogoSeedf(e.apelido);
+      if (chAp) chavesSet.add(chAp);
+      if (!catConhecida) {
+        catConhecida = identificarEscolaNoCatalogoOficialSeedf(e.apelido);
+      }
+    }
+    return {
+      raw: e,
+      eh_uex_regional: Boolean(e.eh_uex_regional),
+      assinaturas: sigs,
+      chavesCatalogo: Array.from(chavesSet),
+      chaveOficialConhecida: catConhecida
+        ? normalizarChaveCatalogoSeedf(catConhecida.nomeOficial)
+        : null,
+    };
+  });
+}
+
 /**
- * Pareia um nome extraído do DODF (ex.: "CEF 04 DE PLANALTINA") contra as escolas cadastradas na CRE.
+ * Pareia um nome extraído do DODF (ex.: "CEF 04 DE PLANALTINA", "CED POMPÍLIO MARQUES DE SOUZA")
+ * contra o Catálogo Oficial SEEDF da Regional e as escolas cadastradas na CRE.
  */
 export function parearNomeDodfComEscolasRegional(
   nomeDodf,
@@ -261,25 +321,21 @@ export function parearNomeDodfComEscolasRegional(
   macroCreAlvo = null,
   dentroSecaoCreAlvo = false
 ) {
+  const catOficial = identificarEscolaNoCatalogoOficialSeedf(nomeDodf);
+  const chaveCatalogoDodf = normalizarChaveCatalogoSeedf(nomeDodf);
+
   const sigDodf = construirAssinaturaEscolaSeedf(
     nomeDodf,
-    dentroSecaoCreAlvo ? macroCreAlvo : null
+    catOficial?.cre || (dentroSecaoCreAlvo ? macroCreAlvo : null)
   );
 
-  // Se o DODF explicita outra CRE (ex.: "CEF 04 DE CEILANDIA"), descarta imediatamente para Planaltina
-  if (
-    macroCreAlvo &&
-    sigDodf.macroExplicita &&
-    sigDodf.macroCre &&
-    sigDodf.macroCre !== macroCreAlvo
-  ) {
-    return { pertenceRegional: false, escola: null, ehCotaPropriaCre: false };
-  }
-
-  // Verifica se é a linha da própria CRE (UExR), ex.: "CRE PLANALTINA" ou "PLANALTINA" em tabela de CREs
+  // Verifica primeiro se é a linha da própria CRE (UExR), ex.: "CRE PLANALTINA"
   const ehCotaPropriaCre =
     Boolean(macroCreAlvo) &&
-    ((sigDodf.tipo === "CRE" && sigDodf.macroCre === macroCreAlvo && !sigDodf.numero && sigDodf.tokensEspecificos.length === 0) ||
+    ((sigDodf.tipo === "CRE" &&
+      sigDodf.macroCre === macroCreAlvo &&
+      !sigDodf.numero &&
+      sigDodf.tokensEspecificos.length === 0) ||
       (!sigDodf.tipo && !sigDodf.numero && sigDodf.normalizado === macroCreAlvo));
 
   if (ehCotaPropriaCre) {
@@ -291,11 +347,59 @@ export function parearNomeDodfComEscolasRegional(
     };
   }
 
+  // 1) Se o Catálogo Oficial da SEEDF conhece esta escola e ela é de OUTRA CRE, descarta com precisão cirúrgica
+  if (macroCreAlvo && catOficial && catOficial.cre !== macroCreAlvo) {
+    return { pertenceRegional: false, escola: null, ehCotaPropriaCre: false };
+  }
+
+  // 2) Se o DODF explicita outra CRE no nome (ex.: "CEF 04 DE CEILANDIA"), descarta imediatamente
+  if (
+    macroCreAlvo &&
+    !catOficial &&
+    sigDodf.macroExplicita &&
+    sigDodf.macroCre &&
+    sigDodf.macroCre !== macroCreAlvo
+  ) {
+    return { pertenceRegional: false, escola: null, ehCotaPropriaCre: false };
+  }
+
+  const pertencePorCatalogoOuLocalidade =
+    Boolean(macroCreAlvo) &&
+    ((catOficial && catOficial.cre === macroCreAlvo) ||
+      sigDodf.macroCre === macroCreAlvo ||
+      dentroSecaoCreAlvo);
+
   let melhor = null;
   let melhorScore = 0;
 
   for (const cand of escolasPreparadas) {
     if (cand.eh_uex_regional) continue;
+
+    // Se tanto a linha do DODF quanto o cadastro do banco correspondem a escolas oficiais conhecidas
+    // do catálogo SEEDF e são escolas DIFERENTES (ex.: "EC ESTÂNCIA DE PLANALTINA" vs "EC ESTÂNCIA DO PIPIRIPAU"),
+    // impede qualquer falso casamento parcial por prefixo.
+    if (
+      catOficial &&
+      cand.chaveOficialConhecida &&
+      cand.chaveOficialConhecida !== chaveCatalogoDodf
+    ) {
+      continue;
+    }
+
+    // Prioridade 0: Chave canônica exata no catálogo oficial (ex.: "CED POMPILIO MARQUES SOUSA")
+    if (
+      chaveCatalogoDodf &&
+      Array.isArray(cand.chavesCatalogo) &&
+      cand.chavesCatalogo.includes(chaveCatalogoDodf)
+    ) {
+      if (!macroCreAlvo || pertencePorCatalogoOuLocalidade || !sigDodf.macroExplicita) {
+        if (150 > melhorScore) {
+          melhorScore = 150;
+          melhor = cand.raw;
+        }
+        continue;
+      }
+    }
 
     for (const sigEsc of cand.assinaturas) {
       // Caso 1: Escola numerada (ex.: CEF 04, EC 14, CED 03, CEI 02, CIL 01)
@@ -316,11 +420,10 @@ export function parearNomeDodfComEscolasRegional(
           continue;
         }
 
-        // Precisa pertencer à CRE alvo (explícito no DODF ou dentro da seção da CRE na Portaria)
-        if (macroCreAlvo && sigDodf.macroCre !== macroCreAlvo && !dentroSecaoCreAlvo) {
+        if (macroCreAlvo && !pertencePorCatalogoOuLocalidade) {
           continue;
         }
-        const score = 100 + (subDodf && subDodf === subEsc ? 20 : 0);
+        const score = 110 + (subDodf && subDodf === subEsc ? 20 : 0);
         if (score > melhorScore) {
           melhorScore = score;
           melhor = cand.raw;
@@ -328,21 +431,32 @@ export function parearNomeDodfComEscolasRegional(
         continue;
       }
 
-      // Caso 2: Escola com nome próprio sem número (ex.: CED POMPÍLIO MARQUES DE SOUZA, CAIC ASSIS CHATEAUBRIAND, CEF BONSUCESSO)
+      // Caso 2: Escola com nome próprio sem número (ex.: CED POMPÍLIO MARQUES DE SOUZA <-> POMPILIO / STELLA / CEF-DOMBOSCO)
       if (sigDodf.tokensEspecificos.length > 0 && sigEsc.tokensEspecificos.length > 0) {
         if (sigDodf.tipo && sigEsc.tipo && sigDodf.tipo !== sigEsc.tipo) {
-          // Exceção comum: CEP <-> ESC TECNICA já normalizado p/ CEP
           continue;
         }
         if (sigDodf.numero || sigEsc.numero) continue;
 
         const setEsc = new Set(sigEsc.tokensEspecificos);
         const comuns = sigDodf.tokensEspecificos.filter((t) => setEsc.has(t));
-        const minLen = Math.min(sigDodf.tokensEspecificos.length, sigEsc.tokensEspecificos.length);
+        const minLen = Math.min(
+          sigDodf.tokensEspecificos.length,
+          sigEsc.tokensEspecificos.length
+        );
         if (comuns.length >= minLen && comuns.length >= 1) {
-          // Nome de 1 só palavra exige tipo igual (ex.: CEF BONSUCESSO)
-          if (comuns.length === 1 && sigDodf.tipo !== sigEsc.tipo) continue;
-          const score = 80 + comuns.length * 5;
+          if (comuns.length === 1) {
+            if (sigEsc.tipo && sigDodf.tipo !== sigEsc.tipo) continue;
+            // Se o apelido cadastrado na CRE tem 1 só palavra sem sigla (ex.: "POMPILIO", "STELLA"),
+            // exige palavra distintiva (>= 5 letras) e que a escola do DODF pertença à CRE (ou não seja de outra CRE)
+            if (!sigEsc.tipo) {
+              if (comuns[0].length < 5) continue;
+              if (macroCreAlvo && !pertencePorCatalogoOuLocalidade && sigDodf.macroExplicita) {
+                continue;
+              }
+            }
+          }
+          const score = 80 + comuns.length * 5 + (sigEsc.tipo === sigDodf.tipo ? 10 : 0);
           if (score > melhorScore) {
             melhorScore = score;
             melhor = cand.raw;
@@ -356,13 +470,8 @@ export function parearNomeDodfComEscolasRegional(
     return { pertenceRegional: true, escola: melhor, ehCotaPropriaCre: false };
   }
 
-  // Mesmo sem escola cadastrada na tabela `escolas`, pertence à Regional se a localidade do DODF é a CRE alvo
-  const pertencePorLocalidade =
-    Boolean(macroCreAlvo) &&
-    (sigDodf.macroCre === macroCreAlvo || dentroSecaoCreAlvo);
-
   return {
-    pertenceRegional: pertencePorLocalidade,
+    pertenceRegional: pertencePorCatalogoOuLocalidade,
     escola: null,
     ehCotaPropriaCre: false,
   };
@@ -433,24 +542,12 @@ export async function extrairPortariasDodfBuffer(
     throw new Error("O PDF enviado não possui camada de texto selecionável (DODF digital esperado).");
   }
 
-  const macroCreAlvo =
-    identificarMacroCreDoTexto(regional?.cidade) ||
-    identificarMacroCreDoTexto(regional?.apelido) ||
-    identificarMacroCreDoTexto(regional?.nome) ||
-    null;
+  const macroCreAlvo = resolverMacroCreRegional(regional);
 
-  const escolasPreparadas = (escolasRegional || []).map((e) => {
-    const sigs = [];
-    if (e.nome) sigs.push(construirAssinaturaEscolaSeedf(e.nome, macroCreAlvo));
-    if (e.apelido && e.apelido !== e.nome) {
-      sigs.push(construirAssinaturaEscolaSeedf(e.apelido, macroCreAlvo));
-    }
-    return {
-      raw: e,
-      eh_uex_regional: Boolean(e.eh_uex_regional),
-      assinaturas: sigs,
-    };
-  });
+  const escolasPreparadas = prepararEscolasRegionalParaPareamento(
+    escolasRegional,
+    macroCreAlvo
+  );
 
   const linhas = textoTotal
     .split(/\r?\n/)
@@ -486,7 +583,10 @@ export async function extrairPortariasDodfBuffer(
     const proxPortariaIdx = pIdx + 1 < inicios.length ? inicios[pIdx + 1].idx : linhas.length;
 
     const subBloco = linhas.slice(ini.idx, proxPortariaIdx);
-    const idxAnexoRel = subBloco.findIndex((l) => /^ANEXO\s+[ÚU]NICO\b/i.test(l));
+    // Exige título CAIXA ALTA de ANEXO ÚNICO (evita casar "Anexo Único desta Portaria." citado nos artigos)
+    const idxAnexoRel = subBloco.findIndex(
+      (l) => l === l.toUpperCase() && /^(?:.*\b)?ANEXO\s+[ÚU]NICO\b/.test(l)
+    );
     if (idxAnexoRel < 0) continue;
 
     let fimRel = subBloco.length;
@@ -546,13 +646,45 @@ export async function extrairPortariasDodfBuffer(
     const headerAnexo = blocoLinhas[headerIdx];
     const esquema = resolverEsquemaColunasAnexo(headerAnexo, naturezaPadrao);
 
+    // Pré-normaliza linhas do anexo: une "R$" quebrado na linha anterior e separa linhas duplas em tabelas de 1 coluna
+    const linhasAnexoNorm = [];
+    for (let r = headerIdx + 1; r < blocoLinhas.length; r++) {
+      let ln = blocoLinhas[r];
+      if (ehLinhaRuidoDodf(ln)) continue;
+      if (/^R\$\s*$/i.test(ln) && r + 1 < blocoLinhas.length) {
+        let proxIdx = r + 1;
+        while (proxIdx < blocoLinhas.length && ehLinhaRuidoDodf(blocoLinhas[proxIdx])) {
+          proxIdx++;
+        }
+        if (proxIdx < blocoLinhas.length && /^[\d.]+,\d{2}\b/.test(blocoLinhas[proxIdx])) {
+          const valUnido = `R$ ${blocoLinhas[proxIdx]}`;
+          if (linhasAnexoNorm.length > 0 && !/R\$\s*[\d.]+,\d{2}/i.test(linhasAnexoNorm[linhasAnexoNorm.length - 1])) {
+            linhasAnexoNorm[linhasAnexoNorm.length - 1] = `${linhasAnexoNorm[linhasAnexoNorm.length - 1]} ${valUnido}`;
+          } else {
+            linhasAnexoNorm.push(valUnido);
+          }
+          r = proxIdx;
+          continue;
+        }
+      }
+      if (esquema.modo === "UMA_COLUNA") {
+        const partes = ln
+          .replace(/(R\$\s*[\d.]+,\d{2})\s+(?=[A-ZÇÁÉÍÓÚÂÊÔÃÕ0-9])/gi, "$1\n")
+          .split("\n")
+          .map((p) => p.trim())
+          .filter(Boolean);
+        linhasAnexoNorm.push(...partes);
+      } else {
+        linhasAnexoNorm.push(ln);
+      }
+    }
+
     const todasCotas = [];
     let dentroSecaoCreAlvo = false;
     let prefixoPendenteNome = "";
 
-    for (let r = headerIdx + 1; r < blocoLinhas.length; r++) {
-      const linha = blocoLinhas[r];
-      if (ehLinhaRuidoDodf(linha)) continue;
+    for (let r = 0; r < linhasAnexoNorm.length; r++) {
+      const linha = linhasAnexoNorm[r];
       if (removerAcentosUpper(linha) === removerAcentosUpper(headerAnexo)) continue;
 
       const matchesRs = [...linha.matchAll(/R\$\s*([\d.]+,\d{2})/gi)];
