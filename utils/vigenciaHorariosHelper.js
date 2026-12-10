@@ -48,9 +48,14 @@ export function getBimestrePadraoCalendario() {
  * Resolve a vigência acadêmica da escola para o módulo de Horários / Modulação.
  * @param {number|string} escolaId
  * @param {number|string|null} semestreExplicito Se 1 ou 2 for informado explicitamente, respeita-o como semestre_referencia
+ * @param {number|string|null} anoExplicito Se informado (ex.: 2027), resolve períodos e regimes para o ano solicitado
  */
-export async function resolverVigenciaLetiva(escolaId, semestreExplicito = null) {
-  const anoLetivo = getAnoLetivoAtual();
+export async function resolverVigenciaLetiva(escolaId, semestreExplicito = null, anoExplicito = null) {
+  const anoExpNum = Number(anoExplicito);
+  const anoLetivo =
+    Number.isInteger(anoExpNum) && anoExpNum >= 2020 && anoExpNum <= 2100
+      ? anoExpNum
+      : getAnoLetivoAtual();
   const hojeIso = new Date().toISOString().slice(0, 10);
 
   let semestreAtual = getSemestrePadraoCalendario();

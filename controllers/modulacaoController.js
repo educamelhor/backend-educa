@@ -11,7 +11,7 @@
 // =============================================================================
 
 import pool from "../db.js";
-import { resolverVigenciaLetiva } from "../utils/vigenciaHorariosHelper.js";
+import { resolverVigenciaLetiva, getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
 
 // ============================================================================
 // Auto-migration idempotente:
@@ -153,7 +153,7 @@ export const salvarModulacao = async (req, res) => {
 //              professor_nome, disciplina_nome, turno, regime
 // ============================================================================
 export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
-  const { turno, semestre } = req.query || {};
+  const { turno, semestre, ano } = req.query || {};
   const escola_id = req.user?.escola_id ?? escolaIdFromRoute;
 
   if (!escola_id) {
@@ -164,7 +164,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
   }
 
   try {
-    const vigencia = await resolverVigenciaLetiva(escola_id, semestre);
+    const vigencia = await resolverVigenciaLetiva(escola_id, semestre, ano);
     const semFiltro = vigencia.semestre_referencia;
 
     // 1) Turmas do turno do ano letivo vigente (apenas da escola do usuário)
@@ -188,7 +188,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
       const placeholders = turmaIds.map(() => "?").join(",");
       const paramsComTurma = [
         escola_id,
-        ...turmaIds,
+        ...turmaIds, vigencia.ano_letivo,
         semFiltro,
         semFiltro,
         semFiltro,
@@ -214,7 +214,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
          JOIN turmas t      ON t.id = h.turma_id
          WHERE h.escola_id = ?
            AND h.turma_id IN (${placeholders})
-           AND t.ano = YEAR(CURDATE())
+           AND t.ano = ?
            AND (
              LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
              OR h.semestre IS NULL
@@ -281,9 +281,9 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
          JOIN professores p ON p.id = h.professor_id
          JOIN disciplinas d ON d.id = h.disciplina_id
          WHERE h.escola_id = ?
-           AND h.turma_id IS NULL
+           AND h.turma_id IS NULL AND ? = ?
            AND (h.semestre = ? OR h.semestre = 1)`,
-        [escola_id, semFiltro]
+        [escola_id, Number(vigencia.ano_letivo), Number(getAnoLetivoAtual()), semFiltro]
       );
 
       alocacoes = [...resultComTurma, ...resultSemTurma];
@@ -401,14 +401,14 @@ export const upsertModulacao = async (req, res, escolaIdFromRoute) => {
 // - Para turmas semestrais: filtra exatamente as disciplinas do semestre Y (1 ou 2).
 // ============================================================================
 export const getCargaPorTurma = async (req, res, escolaIdFromRoute) => {
-  const { turno, semestre } = req.query || {};
+  const { turno, semestre, ano } = req.query || {};
   const escola_id = req.user?.escola_id ?? escolaIdFromRoute;
 
   if (!escola_id) return res.status(403).json({ erro: "Acesso negado: escola não definida." });
   if (!turno)     return res.status(400).json({ erro: "turno é obrigatório." });
 
   try {
-    const vigencia = await resolverVigenciaLetiva(escola_id, semestre);
+    const vigencia = await resolverVigenciaLetiva(escola_id, semestre, ano);
     const semFiltro = vigencia.semestre_referencia;
 
     const [rows] = await pool.query(

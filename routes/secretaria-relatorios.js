@@ -332,11 +332,31 @@ router.get('/genero', async (req, res) => {
 router.get('/anos-letivos', async (req, res) => {
   try {
     const { escola_id } = req.user;
-    const [rows] = await pool.query(
-      `SELECT DISTINCT ano_letivo FROM matriculas WHERE escola_id = ? ORDER BY ano_letivo DESC`,
-      [escola_id]
-    );
-    return res.json(rows.map(r => r.ano_letivo));
+    const [[matRows], [turmaRows], [agrRows]] = await Promise.all([
+      pool.query(
+        `SELECT DISTINCT ano_letivo AS ano FROM matriculas WHERE escola_id = ? AND ano_letivo IS NOT NULL`,
+        [escola_id]
+      ),
+      pool.query(
+        `SELECT DISTINCT CAST(ano AS UNSIGNED) AS ano FROM turmas WHERE escola_id = ? AND ano IS NOT NULL`,
+        [escola_id]
+      ).catch(() => [[]]),
+      pool.query(
+        `SELECT DISTINCT ano_letivo AS ano FROM agrupamentos WHERE escola_id = ? AND ano_letivo IS NOT NULL`,
+        [escola_id]
+      ).catch(() => [[]]),
+    ]);
+
+    const padrao = anoLetivoPadrao();
+    const anosSet = new Set([padrao, padrao + 1]);
+    for (const r of [...(matRows || []), ...(turmaRows || []), ...(agrRows || [])]) {
+      const n = Number(r?.ano);
+      if (Number.isInteger(n) && n >= 2020 && n <= 2100) {
+        anosSet.add(n);
+      }
+    }
+
+    return res.json(Array.from(anosSet).sort((a, b) => b - a));
   } catch (err) {
     console.error('[relatorios] anos-letivos:', err);
     return res.status(500).json({ message: 'Erro ao buscar anos letivos.' });

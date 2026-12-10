@@ -961,6 +961,14 @@ router.get("/", verificarEscola, async (req, res) => {
     // ⚠️ ordem dos params importa: o SQL abaixo usa SPACES_PUBLIC_BASE no primeiro "?"
     const params = [SPACES_PUBLIC_BASE, Number(escola_id), Number(escola_id)];
 
+    // Isolamento multi-ano: estudantes sem matrícula formal em `anoEfetivo` (m.id IS NULL,
+    // ex.: legado IEDUCAR) só entram via `a.turma_id` quando `t.ano` pertence a `anoEfetivo`
+    // (ou quando não possuem turma vinculada e o filtro está no ano letivo padrão vigente).
+    where.push(
+      "(m.id IS NOT NULL OR (a.turma_id IS NOT NULL AND CAST(t.ano AS UNSIGNED) = ?) OR (a.turma_id IS NULL AND ? = ?))"
+    );
+    params.push(Number(anoEfetivo), Number(anoEfetivo), Number(anoLetivoPadrao()));
+
     if (turma_id) {
       where.push("COALESCE(m.turma_id, a.turma_id) = ?");
       params.push(Number(turma_id));

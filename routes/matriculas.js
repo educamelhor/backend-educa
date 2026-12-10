@@ -38,17 +38,33 @@ function anoLetivoPadrao() {
 router.get("/anos", async (req, res) => {
     try {
         const { escola_id } = req.user;
-        const [rows] = await pool.query(
-            `SELECT DISTINCT ano_letivo
-         FROM matriculas
-        WHERE escola_id = ?
-        ORDER BY ano_letivo DESC`,
-            [escola_id]
-        );
-        const anos = rows.map((r) => Number(r.ano_letivo));
-        // Garante que o ano padrão sempre aparece (mesmo que ainda não haja matrículas)
+        const [[matRows], [turmaRows], [agrRows]] = await Promise.all([
+            pool.query(
+                `SELECT DISTINCT ano_letivo AS ano FROM matriculas WHERE escola_id = ? AND ano_letivo IS NOT NULL`,
+                [escola_id]
+            ),
+            pool.query(
+                `SELECT DISTINCT CAST(ano AS UNSIGNED) AS ano FROM turmas WHERE escola_id = ? AND ano IS NOT NULL`,
+                [escola_id]
+            ).catch(() => [[]]),
+            pool.query(
+                `SELECT DISTINCT ano_letivo AS ano FROM agrupamentos WHERE escola_id = ? AND ano_letivo IS NOT NULL`,
+                [escola_id]
+            ).catch(() => [[]]),
+        ]);
+
         const padrao = anoLetivoPadrao();
-        if (!anos.includes(padrao)) anos.unshift(padrao);
+        const proximoAno = padrao + 1;
+        const anosSet = new Set([padrao, proximoAno]);
+
+        for (const r of [...(matRows || []), ...(turmaRows || []), ...(agrRows || [])]) {
+            const n = Number(r?.ano);
+            if (Number.isInteger(n) && n >= 2020 && n <= 2100) {
+                anosSet.add(n);
+            }
+        }
+
+        const anos = Array.from(anosSet).sort((a, b) => b - a);
         return res.json(anos);
     } catch (err) {
         console.error("[matriculas] Erro ao listar anos:", err);

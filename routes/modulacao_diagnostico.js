@@ -41,7 +41,7 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre);
+    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
@@ -186,7 +186,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre);
+    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
@@ -496,7 +496,7 @@ router.get("/diagnostico/turmas-descobertas", verificarEscola, async (req, res) 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre);
+    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
