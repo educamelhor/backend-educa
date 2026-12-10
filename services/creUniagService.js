@@ -364,7 +364,7 @@ export async function verificarEscolaNoEscopoUniag(db, req, escolaId) {
   return {
     ok: false,
     status: 403,
-    message: "Esta unidade escolar não está na sua carteira de acompanhamento (ou ainda não teve o PDAF contratado).",
+    message: "Esta unidade escolar não está na sua carteira de acompanhamento ou ainda não enviou prestação para análise.",
   };
 }
 
