@@ -13,6 +13,7 @@
 import { Router } from "express";
 import pool from "../db.js";
 import { normalizarConfigFormato, calcularCorrecaoGabarito } from "../utils/gabaritoScoring.js";
+import { saoDisciplinasEquivalentes, norm as normDisciplina } from "../utils/disciplinasHelper.js";
 import {
   resolverIdentidadeCorretorLogado,
   loteVinculadoAoUsuario,
@@ -26,6 +27,179 @@ function anoLetivoAtual() {
   const hoje = new Date();
   const mes = hoje.getMonth() + 1;
   return mes <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
+}
+
+function normalizarTurnoCanonico(str) {
+  const s = String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .trim();
+  if (!s) return "";
+  if (s.includes("MATUTINO")) return "MATUTINO";
+  if (s.includes("VESPERTINO")) return "VESPERTINO";
+  if (s.includes("NOTURNO")) return "NOTURNO";
+  if (s.includes("INTEGRAL")) return "INTEGRAL";
+  return s;
+}
+
+function normalizarTokenTurmaPAP(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[º°ª]/g, "")
+    .replace(/[^a-zA-Z0-9]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+function chaveEquivalenciaSerieAnoTurma(normToken) {
+  // Permite casar "1º ANO B" <-> "1ª SÉRIE B" no Ensino Médio sem colidir letras ou séries distintas
+  return String(normToken || "").replace(/\b([1-3])\s+(?:ANO|SERIE)\b/g, "$1 EM_SERIE");
+}
+
+function turmasCoincidemNoPAP(paTurmasRaw, turmaAlvoNome) {
+  const alvoNorm = normalizarTokenTurmaPAP(turmaAlvoNome);
+  if (!alvoNorm) return false;
+  const alvoEq = chaveEquivalenciaSerieAnoTurma(alvoNorm);
+
+  const tokens = String(paTurmasRaw || "")
+    .split(/[,;/|]+/)
+    .map((t) => normalizarTokenTurmaPAP(t))
+    .filter(Boolean);
+
+  for (const tok of tokens) {
+    if (tok === alvoNorm) return true;
+    if (chaveEquivalenciaSerieAnoTurma(tok) === alvoEq) return true;
+  }
+  return false;
+}
+
+/**
+ * Cria um resolvedor determinístico e livre de colisões por substring para localizar
+ * o PAP (`planos_avaliacao` + item `fixo_direcao = 1`) exato de `(disciplina, turma, turno, bimestre, ano)`:
+ *  - Usa `saoDisciplinasEquivalentes` (NUNCA `LIKE '%FÍSICA%'`, evitando colisão Física x Educação Física e PD I x II x III);
+ *  - Exige correspondência exata do token da turma em `pa.turmas`;
+ *  - Exige compatibilidade estrita com o `turno` real da turma (`Matutino` x `Vespertino` x `Noturno` x `Integral`);
+ *  - Desempata priorizando o professor modulado na turma/disciplina, status `APROVADO` e plano mais recente.
+ */
+async function criarResolvedorPAPCanonico(conn, { escola_id, bimestreNum, turnoFallback = null, anoFallback = null }) {
+  const anoPadrao = Number(anoFallback) || anoLetivoAtual();
+  const turnoFbNorm = normalizarTurnoCanonico(turnoFallback);
+
+  const [rawRows] = await conn.query(
+    `SELECT pa.id AS plano_id, pa.disciplina, pa.turmas, pa.turno, pa.ano, pa.status, pa.usuario_id,
+            ia.id AS item_id, ia.nota_total AS item_nota_total
+       FROM planos_avaliacao pa
+       JOIN itens_avaliacao ia ON ia.plano_id = pa.id AND ia.fixo_direcao = 1
+      WHERE pa.escola_id = ?
+        AND pa.bimestre LIKE ?
+        AND pa.status IN ('APROVADO', 'ENVIADO')
+      ORDER BY pa.id DESC, ia.id ASC`,
+    [escola_id, `${bimestreNum}%`]
+  );
+
+  // Deduplicar mantendo o 1º item fixo_direcao=1 (menor ia.id) de cada plano_id
+  const planosUnicos = [];
+  const planosVistos = new Set();
+  for (const r of rawRows) {
+    const pid = Number(r.plano_id);
+    if (planosVistos.has(pid)) continue;
+    planosVistos.add(pid);
+    planosUnicos.push(r);
+  }
+
+  // Mapa opcional de professor(es) modulados por (turma_id, disciplina_id) -> Set<usuario_id>
+  const moduladosPorTurmaDisc = new Map();
+  try {
+    const [modRows] = await conn.query(
+      `SELECT m.turma_id, m.disciplina_id, u.id AS usuario_id
+         FROM modulacao m
+         JOIN professores p ON p.id = m.professor_id AND p.escola_id = m.escola_id
+         JOIN usuarios u
+           ON u.escola_id = m.escola_id
+          AND REPLACE(REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), ' ', ''), '/', '') =
+              REPLACE(REPLACE(REPLACE(REPLACE(p.cpf, '.', ''), '-', ''), ' ', ''), '/', '')
+        WHERE m.escola_id = ? AND u.ativo = 1`,
+      [escola_id]
+    );
+    for (const mr of modRows) {
+      const k = `${Number(mr.turma_id)}::${Number(mr.disciplina_id)}`;
+      if (!moduladosPorTurmaDisc.has(k)) moduladosPorTurmaDisc.set(k, new Set());
+      moduladosPorTurmaDisc.get(k).add(Number(mr.usuario_id));
+    }
+  } catch {
+    // fallback seguro caso modulacao não esteja populada
+  }
+
+  const cache = new Map();
+
+  return function resolverPAP({ discObj, turmaId = null, turmaNome, turmaTurno = null, turmaAno = null }) {
+    const discIdKey = Number(discObj?.id ?? discObj?.disciplinaId ?? 0);
+    const discNome = String(discObj?.nome || "").trim();
+    const turnoAlvoNorm = normalizarTurnoCanonico(turmaTurno) || turnoFbNorm;
+    const anoAlvo = Number(turmaAno) || anoPadrao;
+    const cacheKey = `${discIdKey || discNome}::${Number(turmaId) || 0}::${turmaNome}::${turnoAlvoNorm}::${anoAlvo}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+
+    const discTarget = {
+      id: discIdKey || undefined,
+      nome: discNome,
+      nome_oficial: discObj?.nome_oficial || null,
+      abreviatura: discObj?.abreviatura || null,
+      mesclada_em: discObj?.mesclada_em || null,
+      escola_id: Number(escola_id),
+    };
+    const discNomeNorm = normDisciplina(discNome);
+    const usersModulados =
+      turmaId && discIdKey
+        ? moduladosPorTurmaDisc.get(`${Number(turmaId)}::${discIdKey}`) || null
+        : null;
+
+    const candidatos = [];
+    for (const pa of planosUnicos) {
+      // 1) Filtro estrito de Ano Letivo (quando preenchido no plano)
+      const paAno = Number(pa.ano) || 0;
+      if (paAno > 0 && anoAlvo > 0 && paAno !== anoAlvo) continue;
+
+      // 2) Filtro estrito de Turno (impede colisão Matutino/Vespertino x Noturno)
+      const paTurnoNorm = normalizarTurnoCanonico(pa.turno);
+      if (turnoAlvoNorm && paTurnoNorm && paTurnoNorm !== turnoAlvoNorm) continue;
+
+      // 3) Filtro estrito de Turma (token exato em pa.turmas)
+      if (!turmasCoincidemNoPAP(pa.turmas, turmaNome)) continue;
+
+      // 4) Filtro estrito de Disciplina (equivalência canônica — NUNCA substring LIKE)
+      const paDiscNorm = normDisciplina(pa.disciplina);
+      const nomeExato = Boolean(discNomeNorm && paDiscNorm === discNomeNorm);
+      const equivalente =
+        nomeExato ||
+        saoDisciplinasEquivalentes({ nome: pa.disciplina, escola_id: Number(escola_id) }, discTarget);
+      if (!equivalente) continue;
+
+      let score = 0;
+      if (paAno === anoAlvo) score += 100;
+      if (usersModulados && pa.usuario_id && usersModulados.has(Number(pa.usuario_id))) score += 60;
+      if (nomeExato) score += 40;
+      if (turnoAlvoNorm && paTurnoNorm === turnoAlvoNorm) score += 20;
+      if (pa.status === "APROVADO") score += 10;
+
+      candidatos.push({ pa, score });
+    }
+
+    candidatos.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return Number(b.pa.plano_id) - Number(a.pa.plano_id);
+    });
+
+    const winner = candidatos.length > 0
+      ? { plano_id: candidatos[0].pa.plano_id, item_nota_total: candidatos[0].pa.item_nota_total }
+      : null;
+
+    cache.set(cacheKey, winner);
+    return winner;
+  };
 }
 
 // ─── GET /api/gabarito-avaliacoes ────────────────────────────────────────────
@@ -1088,15 +1262,33 @@ router.post("/:id/importar-notas", async (req, res) => {
     const discConfig = [];
     for (const dc of discConfigRaw) {
       if (!dc.disciplina_id) continue;
-      const [[discRow]] = await conn.query(
-        "SELECT id, nome FROM disciplinas WHERE id = ? AND escola_id = ?",
-        [dc.disciplina_id, escola_id]
-      );
+      let discRow = null;
+      try {
+        const [[dFull]] = await conn.query(
+          "SELECT id, nome, nome_oficial, abreviatura, mesclada_em FROM disciplinas WHERE id = ? AND escola_id = ?",
+          [dc.disciplina_id, escola_id]
+        );
+        discRow = dFull || null;
+      } catch {
+        const [[dBasic]] = await conn.query(
+          "SELECT id, nome FROM disciplinas WHERE id = ? AND escola_id = ?",
+          [dc.disciplina_id, escola_id]
+        );
+        discRow = dBasic || null;
+      }
       if (!discRow) {
         await conn.rollback(); conn.release();
         return res.status(400).json({ error: `Disciplina ID ${dc.disciplina_id} não encontrada na tabela de disciplinas. Verifique o cadastro com o secretário.` });
       }
-      discConfig.push({ ...dc, nome: discRow.nome, disciplinaId: discRow.id });
+      discConfig.push({
+        ...dc,
+        id: Number(discRow.id),
+        disciplinaId: Number(discRow.id),
+        nome: discRow.nome,
+        nome_oficial: discRow.nome_oficial || null,
+        abreviatura: discRow.abreviatura || null,
+        mesclada_em: discRow.mesclada_em || null,
+      });
     }
 
     // ── 4. Converter bimestre ──────────────────────────────────────────────
@@ -1143,38 +1335,7 @@ router.post("/:id/importar-notas", async (req, res) => {
       return res.status(400).json({ error: "Nenhuma resposta de aluno encontrada para esta avaliação." });
     }
 
-    // ── 7. Cache: PAP por (disciplina + turma) ─────────────────────────────
-    // Usa CONVERT/COLLATE para evitar Error 1267 (Illegal mix of collations)
-    const papCache = new Map();
-    async function resolverPAP(discNome, turmaNome) {
-      const key = `${discNome}::${turmaNome}`;
-      if (papCache.has(key)) return papCache.get(key);
-
-      // Flexibiliza busca: remove caracteres especiais e usa curingas (%) para matching parcial (ex: "8 ANO A" bate em "8º ANO A")
-      // Tambem encontra o plano caso o professor tenha agrupado multiplas turmas (ex: "8º ANO A, 8º ANO B")
-      const turmaLike = '%' + turmaNome.replace(/[^a-zA-Z0-9]/g, '%') + '%';
-      const discLike = '%' + discNome.trim() + '%';
-
-      const [rows] = await conn.query(
-        `SELECT pa.id AS plano_id, ia.nota_total AS item_nota_total
-         FROM planos_avaliacao pa
-         JOIN itens_avaliacao ia ON ia.plano_id = pa.id AND ia.fixo_direcao = 1
-         WHERE pa.escola_id = ?
-           AND CONVERT(pa.disciplina USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-           AND CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-           AND pa.bimestre LIKE ?
-           AND pa.status IN ('APROVADO', 'ENVIADO')
-         ORDER BY ia.id ASC
-         LIMIT 1`,
-        [escola_id, discLike, turmaLike, `${bimestreNum}%`]
-      );
-
-      const result = rows.length > 0 ? rows[0] : null;
-      papCache.set(key, result);
-      return result;
-    }
-
-    // ── 8. Cache: turma_id numérico + nome canônico (normalizando '°'/'ª'/'º' e filtrando ano/turno) ──
+    // ── 7. Cache: turma_id numérico + nome/turno canônicos da turma ──
     const [todasTurmasEscola] = await conn.query(
       "SELECT id, nome, turno, ano FROM turmas WHERE escola_id = ? ORDER BY ano DESC, id DESC",
       [escola_id]
@@ -1182,13 +1343,21 @@ router.post("/:id/importar-notas", async (req, res) => {
     const turmaPorIdMap = new Map(todasTurmasEscola.map((t) => [Number(t.id), t]));
     const turmasVinculadasSet = new Set((safeJson(av.turmas_ids) || []).map(Number).filter(Boolean));
     const tituloAvUpper = String(av.titulo || "").toUpperCase();
-    const turnoPreferencial =
-      av.turno ||
-      (tituloAvUpper.includes("MATUTINO") ? "Matutino" :
-       tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
-       tituloAvUpper.includes("NOTURNO") ? "Noturno" :
-       tituloAvUpper.includes("INTEGRAL") ? "Integral" : null);
+    const turnoDetectadoTitulo =
+      tituloAvUpper.includes("MATUTINO") ? "Matutino" :
+      tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
+      tituloAvUpper.includes("NOTURNO") ? "Noturno" :
+      tituloAvUpper.includes("INTEGRAL") ? "Integral" : null;
+    const turnoPreferencial = turnoDetectadoTitulo || av.turno || null;
     const anoCorrente = anoLetivoAtual();
+
+    // ── 8. Resolvedor Canônico de PAP (zero colisão por substring e com trava estrita de turno) ──
+    const resolverPAP = await criarResolvedorPAPCanonico(conn, {
+      escola_id,
+      bimestreNum,
+      turnoFallback: turnoPreferencial,
+      anoFallback: anoCorrente,
+    });
 
     function normalizarChaveTurmaImport(str) {
       return String(str || "")
@@ -1259,20 +1428,30 @@ router.post("/:id/importar-notas", async (req, res) => {
         continue;
       }
 
-      const nomeTurmaCanonicaPAP = turmaPorIdMap.get(Number(turmaNumericalId))?.nome || resp.turma_nome;
+      const turmaMeta = turmaPorIdMap.get(Number(turmaNumericalId)) || null;
+      const nomeTurmaCanonicaPAP = turmaMeta?.nome || resp.turma_nome;
+      const turnoTurmaPAP = turmaMeta?.turno || turnoPreferencial;
+      const anoTurmaPAP = turmaMeta?.ano || anoCorrente;
       let alunoImportou = false;
 
       for (const dc of discConfig) {
-        const pap = await resolverPAP(dc.nome, nomeTurmaCanonicaPAP);
+        const pap = resolverPAP({
+          discObj: dc,
+          turmaId: turmaNumericalId,
+          turmaNome: nomeTurmaCanonicaPAP,
+          turmaTurno: turnoTurmaPAP,
+          turmaAno: anoTurmaPAP,
+        });
 
         if (!pap) {
-          const avisoKey = `${dc.nome}::${nomeTurmaCanonicaPAP}`;
+          const avisoKey = `${dc.nome}::${nomeTurmaCanonicaPAP}::${turnoTurmaPAP || ""}`;
           if (!avisos.find(a => a.chave === avisoKey)) {
             avisos.push({
               chave: avisoKey,
               disciplina: dc.nome,
               turma: nomeTurmaCanonicaPAP,
-              motivo: `PAP não encontrado para ${dc.nome} / ${nomeTurmaCanonicaPAP} / ${av.bimestre} (status APROVADO ou ENVIADO)`,
+              turno: turnoTurmaPAP || null,
+              motivo: `PAP não encontrado para ${dc.nome} / ${nomeTurmaCanonicaPAP}${turnoTurmaPAP ? ` (${turnoTurmaPAP})` : ""} / ${av.bimestre} (status APROVADO ou ENVIADO)`,
             });
           }
           continue;
@@ -1412,12 +1591,29 @@ async function estornarNotasDiarioDaAvaliacao(conn, av, escola_id) {
   const discConfig = [];
   for (const dc of discConfigRaw) {
     if (!dc?.disciplina_id) continue;
-    const [[discRow]] = await conn.query(
-      "SELECT id, nome FROM disciplinas WHERE id = ? AND escola_id = ?",
-      [dc.disciplina_id, escola_id]
-    );
+    let discRow = null;
+    try {
+      const [[dFull]] = await conn.query(
+        "SELECT id, nome, nome_oficial, abreviatura, mesclada_em FROM disciplinas WHERE id = ? AND escola_id = ?",
+        [dc.disciplina_id, escola_id]
+      );
+      discRow = dFull || null;
+    } catch {
+      const [[dBasic]] = await conn.query(
+        "SELECT id, nome FROM disciplinas WHERE id = ? AND escola_id = ?",
+        [dc.disciplina_id, escola_id]
+      );
+      discRow = dBasic || null;
+    }
     if (discRow) {
-      discConfig.push({ disciplinaId: Number(discRow.id), nome: discRow.nome });
+      discConfig.push({
+        id: Number(discRow.id),
+        disciplinaId: Number(discRow.id),
+        nome: discRow.nome,
+        nome_oficial: discRow.nome_oficial || null,
+        abreviatura: discRow.abreviatura || null,
+        mesclada_em: discRow.mesclada_em || null,
+      });
     }
   }
   if (discConfig.length === 0) return resumo;
@@ -1454,12 +1650,12 @@ async function estornarNotasDiarioDaAvaliacao(conn, av, escola_id) {
   const turmaPorIdMap = new Map(todasTurmasEscola.map((t) => [Number(t.id), t]));
   const turmasVinculadasSet = new Set((safeJson(av.turmas_ids) || []).map(Number).filter(Boolean));
   const tituloAvUpper = String(av.titulo || "").toUpperCase();
-  const turnoPreferencial =
-    av.turno ||
-    (tituloAvUpper.includes("MATUTINO") ? "Matutino" :
-     tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
-     tituloAvUpper.includes("NOTURNO") ? "Noturno" :
-     tituloAvUpper.includes("INTEGRAL") ? "Integral" : null);
+  const turnoDetectadoTitulo =
+    tituloAvUpper.includes("MATUTINO") ? "Matutino" :
+    tituloAvUpper.includes("VESPERTINO") ? "Vespertino" :
+    tituloAvUpper.includes("NOTURNO") ? "Noturno" :
+    tituloAvUpper.includes("INTEGRAL") ? "Integral" : null;
+  const turnoPreferencial = turnoDetectadoTitulo || av.turno || null;
   const anoCorrente = anoLetivoAtual();
 
   const normTurma = (str) =>
@@ -1494,29 +1690,12 @@ async function estornarNotasDiarioDaAvaliacao(conn, av, escola_id) {
     return resolved;
   }
 
-  const papCache = new Map();
-  async function resolverPAPLocal(discNome, turmaNome) {
-    const key = `${discNome}::${turmaNome}`;
-    if (papCache.has(key)) return papCache.get(key);
-    const turmaLike = "%" + String(turmaNome || "").replace(/[^a-zA-Z0-9]/g, "%") + "%";
-    const discLike = "%" + discNome.trim() + "%";
-    const [rows] = await conn.query(
-      `SELECT pa.id AS plano_id, ia.nota_total AS item_nota_total
-       FROM planos_avaliacao pa
-       JOIN itens_avaliacao ia ON ia.plano_id = pa.id AND ia.fixo_direcao = 1
-       WHERE pa.escola_id = ?
-         AND CONVERT(pa.disciplina USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-         AND CONVERT(pa.turmas USING utf8mb4) COLLATE utf8mb4_unicode_ci LIKE CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci
-         AND pa.bimestre LIKE ?
-         AND pa.status IN ('APROVADO', 'ENVIADO')
-       ORDER BY ia.id ASC
-       LIMIT 1`,
-      [escola_id, discLike, turmaLike, `${bimestreNum}%`]
-    );
-    const result = rows.length > 0 ? rows[0] : null;
-    papCache.set(key, result);
-    return result;
-  }
+  const resolverPAPLocal = await criarResolvedorPAPCanonico(conn, {
+    escola_id,
+    bimestreNum,
+    turnoFallback: turnoPreferencial,
+    anoFallback: anoCorrente,
+  });
 
   const discAfetadasSet = new Set();
 
@@ -1530,10 +1709,19 @@ async function estornarNotasDiarioDaAvaliacao(conn, av, escola_id) {
 
     const turmaNumericalId = resolverTurmaIdLocal(resp);
     if (!turmaNumericalId) continue;
-    const nomeTurmaCanonicaPAP = turmaPorIdMap.get(Number(turmaNumericalId))?.nome || resp.turma_nome;
+    const turmaMeta = turmaPorIdMap.get(Number(turmaNumericalId)) || null;
+    const nomeTurmaCanonicaPAP = turmaMeta?.nome || resp.turma_nome;
+    const turnoTurmaPAP = turmaMeta?.turno || turnoPreferencial;
+    const anoTurmaPAP = turmaMeta?.ano || anoCorrente;
 
     for (const dc of discConfig) {
-      const pap = await resolverPAPLocal(dc.nome, nomeTurmaCanonicaPAP);
+      const pap = resolverPAPLocal({
+        discObj: dc,
+        turmaId: turmaNumericalId,
+        turmaNome: nomeTurmaCanonicaPAP,
+        turmaTurno: turnoTurmaPAP,
+        turmaAno: anoTurmaPAP,
+      });
       if (!pap) continue;
 
       // Checar se outra avaliação legítima do mesmo bimestre tem nota deste aluno para esta disciplina
