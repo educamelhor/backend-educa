@@ -240,6 +240,153 @@ export function avaliarPermissaoRetomadaEdicaoTrimestre({
     motivo: null,
   };
 }
+
+/**
+ * Verifica de forma síncrona em memória se um trimestre está bloqueado para escrita
+ * (seja pelo próprio status enviado/analisado/validado, seja por cascata reversa de trimestre posterior).
+ * Espelha exatamente a regra SQL de `verificarTrimestreBloqueado`.
+ */
+export function estaTrimestreBloqueadoProprioOuCascata(
+  exercicio,
+  trimestre,
+  todasPrestacoesEscola = []
+) {
+  const anoNum = Number(exercicio);
+  const triNum = Number(trimestre);
+  return (todasPrestacoesEscola || []).some((p) => {
+    const pAno = Number(p?.exercicio);
+    const pTri = Number(p?.trimestre);
+    const pSt = String(p?.status || "").toUpperCase().trim();
+    if (!STATUS_BLOQUEADOS_ESCOLA.has(pSt)) return false;
+    return pAno > anoNum || (pAno === anoNum && pTri >= triNum);
+  });
+}
+
+/**
+ * Avalia:
+ *  1) Bloqueio de Edição em Cascata Reversa (`bloqueadoEdicao`, `bloqueadoPorCascata`):
+ *     Se qualquer trimestre posterior (mesmo exercício com tri > trimestre OU exercício > anoNum)
+ *     estiver em `STATUS_BLOQUEADOS_ESCOLA` ('ENVIADO_UNIAG', 'EM_ANALISE', 'CONFERIDO_UNIAG', 'VALIDADO_SEI'),
+ *     a interface e o payload bloqueiam 100% das edições do trimestre anterior para proteger o Saldo Reprogramado.
+ *  2) Ordem Cronológica Estrita de Envio (`podeEnviarOrdem`, `motivoBloqueioOrdemEnvio`):
+ *     Impede enviar o trimestre `T` (`T > 1`) enquanto qualquer trimestre anterior `1 .. T-1` do mesmo exercício
+ *     não tiver sido enviado à UNIAG (ou se houver diligência aberta em exercício anterior).
+ */
+export function avaliarBloqueioCascataEOrdemEnvioTrimestre({
+  exercicio,
+  trimestre,
+  statusAtual,
+  todasPrestacoesEscola = [],
+}) {
+  const st = String(statusAtual || "EM_ELABORACAO").toUpperCase().trim();
+  const anoNum = Number(exercicio);
+  const triNum = Number(trimestre);
+
+  const bloqueadoProprio = STATUS_BLOQUEADOS_ESCOLA.has(st);
+
+  const posterioresBloqueados = (todasPrestacoesEscola || [])
+    .filter((p) => {
+      const pAno = Number(p?.exercicio);
+      const pTri = Number(p?.trimestre);
+      const pSt = String(p?.status || "").toUpperCase().trim();
+      if (!STATUS_BLOQUEADOS_ESCOLA.has(pSt)) return false;
+      return pAno > anoNum || (pAno === anoNum && pTri > triNum);
+    })
+    .sort(
+      (a, b) =>
+        Number(a.exercicio) - Number(b.exercicio) ||
+        Number(a.trimestre) - Number(b.trimestre)
+    );
+
+  const prox = posterioresBloqueados[0] || null;
+  const temPosteriorBloqueado = Boolean(prox);
+  const bloqueadoEdicao = bloqueadoProprio || temPosteriorBloqueado;
+  const bloqueadoPorCascata = !bloqueadoProprio && temPosteriorBloqueado;
+
+  let trimestreBloqueadorCascata = null;
+  let trimestreBloqueadorCurto = null;
+  let statusTrimestreBloqueador = null;
+  let motivoBloqueioCascata = null;
+
+  if (prox) {
+    const proxAno = Number(prox.exercicio);
+    const proxTri = Number(prox.trimestre);
+    const proxSt = String(prox.status || "").toUpperCase().trim();
+    trimestreBloqueadorCascata = `${proxTri}º Trimestre/${proxAno}`;
+    trimestreBloqueadorCurto =
+      proxAno === anoNum ? `${proxTri}º Tri` : `${proxTri}º Tri/${proxAno}`;
+    statusTrimestreBloqueador = proxSt;
+
+    if (bloqueadoPorCascata) {
+      if (st === "EM_DILIGENCIA") {
+        motivoBloqueioCascata = `O ${trimestreBloqueadorCascata} permanece enviado ou em conferência na UNIAG. Para preservar a integridade do Saldo Reprogramado subsequente, reabra ou solicite a devolução do ${trimestreBloqueadorCascata} antes de alterar lançamentos do ${triNum}º Trimestre/${anoNum}.`;
+      } else if (proxSt === "ENVIADO_UNIAG") {
+        motivoBloqueioCascata = `O ${trimestreBloqueadorCascata} já foi enviado à UNIAG. Para proteger o Saldo Reprogramado subsequente, os lançamentos do ${triNum}º Trimestre/${anoNum} estão bloqueados para alteração. Caso precise editar valores, retome primeiro a edição do ${trimestreBloqueadorCascata} (disponível enquanto a UNIAG não iniciar a conferência) — ou, se este trimestre já estiver concluído, formalize seu envio em 4. Espelho & Envio UNIAG.`;
+      } else {
+        motivoBloqueioCascata = `O ${trimestreBloqueadorCascata} já está sob análise ou validado pela UNIAG. Para preservar a integridade do Saldo Reprogramado subsequente, os lançamentos do ${triNum}º Trimestre/${anoNum} estão bloqueados para alteração.`;
+      }
+    }
+  }
+
+  let podeEnviarOrdem = STATUS_ESCOLA_PODE_ENVIAR.has(st);
+  let trimestreAnteriorPendente = null;
+  let trimestreAnteriorPendenteCurto = null;
+  let motivoBloqueioOrdemEnvio = null;
+
+  if (podeEnviarOrdem) {
+    const statusMap = new Map();
+    const diligenciasAnoAnterior = [];
+
+    for (const p of todasPrestacoesEscola || []) {
+      const pAno = Number(p?.exercicio);
+      const pTri = Number(p?.trimestre);
+      const pSt = String(p?.status || "EM_ELABORACAO").toUpperCase().trim();
+      statusMap.set(`${pAno}_${pTri}`, pSt);
+      if (pAno < anoNum && pSt === "EM_DILIGENCIA") {
+        diligenciasAnoAnterior.push({ exercicio: pAno, trimestre: pTri });
+      }
+    }
+
+    diligenciasAnoAnterior.sort(
+      (a, b) => a.exercicio - b.exercicio || a.trimestre - b.trimestre
+    );
+
+    if (diligenciasAnoAnterior.length > 0) {
+      const dAnt = diligenciasAnoAnterior[0];
+      podeEnviarOrdem = false;
+      trimestreAnteriorPendente = `${dAnt.trimestre}º Trimestre/${dAnt.exercicio}`;
+      trimestreAnteriorPendenteCurto = `${dAnt.trimestre}º Tri/${dAnt.exercicio}`;
+      motivoBloqueioOrdemEnvio = `Há uma diligência pendente no ${trimestreAnteriorPendente}. Conclua os ajustes e reenvie o trimestre em diligência antes de submeter o ${triNum}º Trimestre/${anoNum}.`;
+    } else {
+      for (let tAnt = 1; tAnt < triNum; tAnt++) {
+        const stAnt = statusMap.get(`${anoNum}_${tAnt}`) || "EM_ELABORACAO";
+        if (!STATUS_BLOQUEADOS_ESCOLA.has(stAnt)) {
+          podeEnviarOrdem = false;
+          trimestreAnteriorPendente = `${tAnt}º Trimestre/${anoNum}`;
+          trimestreAnteriorPendenteCurto = `${tAnt}º Tri`;
+          motivoBloqueioOrdemEnvio =
+            stAnt === "EM_DILIGENCIA"
+              ? `O ${trimestreAnteriorPendente} encontra-se devolvido em diligência pela UNIAG. Conclua os ajustes e reenvie o ${trimestreAnteriorPendente} antes de submeter o ${triNum}º Trimestre/${anoNum}.`
+              : `Respeite a ordem cronológica da prestação de contas: envie primeiro o ${trimestreAnteriorPendente} à UNIAG antes de submeter o ${triNum}º Trimestre/${anoNum} (garantia de integridade do Saldo Reprogramado).`;
+          break;
+        }
+      }
+    }
+  }
+
+  return {
+    bloqueadoEdicao,
+    bloqueadoPorCascata,
+    trimestreBloqueadorCascata,
+    trimestreBloqueadorCurto,
+    statusTrimestreBloqueador,
+    motivoBloqueioCascata,
+    podeEnviarOrdem,
+    trimestreAnteriorPendente,
+    trimestreAnteriorPendenteCurto,
+    motivoBloqueioOrdemEnvio,
+  };
+}
 export const ANO_MARCO_ZERO_PDAF = 2025;
 
 export const PERIODOS_TRIMESTRE_LABEL = Object.freeze({
@@ -1572,13 +1719,27 @@ export function calcularExercicioCompletoPdaf({
       statusAtual: statusTri,
       todasPrestacoesEscola: prestacoesNoMesmoAno,
     });
+    const avalCascata = avaliarBloqueioCascataEOrdemEnvioTrimestre({
+      exercicio,
+      trimestre: tri,
+      statusAtual: statusTri,
+      todasPrestacoesEscola: prestacoesNoMesmoAno,
+    });
 
     trimestres[tri] = {
       trimestre: tri,
       titulo: `${tri}º TRIMESTRE / ${exercicio}`,
       periodo: `${PERIODOS_TRIMESTRE_LABEL[tri]} de ${exercicio}`,
       status: statusTri,
-      bloqueado_edicao: STATUS_BLOQUEADOS_ESCOLA.has(statusTri),
+      bloqueado_edicao: avalCascata.bloqueadoEdicao,
+      bloqueado_por_cascata: avalCascata.bloqueadoPorCascata,
+      trimestre_bloqueador_cascata: avalCascata.trimestreBloqueadorCascata,
+      trimestre_bloqueador_curto: avalCascata.trimestreBloqueadorCurto,
+      motivo_bloqueio_cascata: avalCascata.motivoBloqueioCascata,
+      pode_enviar_ordem: avalCascata.podeEnviarOrdem,
+      trimestre_anterior_pendente: avalCascata.trimestreAnteriorPendente,
+      trimestre_anterior_pendente_curto: avalCascata.trimestreAnteriorPendenteCurto,
+      motivo_bloqueio_ordem_envio: avalCascata.motivoBloqueioOrdemEnvio,
       pode_retomar_edicao: avalRetomada.podeRetomar,
       motivo_bloqueio_retomada: avalRetomada.motivo,
       prestacao: prestInfo
@@ -2336,14 +2497,13 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       continue;
     }
 
-    const stOrig =
-      statusPrestGlobalMap.get(`${anoGravado}_${triGravado}`) || "EM_ELABORACAO";
-    const stDest =
-      statusPrestGlobalMap.get(`${compReal.exercicio}_${compReal.trimestre}`) ||
-      "EM_ELABORACAO";
     if (
-      STATUS_BLOQUEADOS_ESCOLA.has(stOrig) ||
-      STATUS_BLOQUEADOS_ESCOLA.has(stDest)
+      estaTrimestreBloqueadoProprioOuCascata(anoGravado, triGravado, prestRows) ||
+      estaTrimestreBloqueadoProprioOuCascata(
+        compReal.exercicio,
+        compReal.trimestre,
+        prestRows
+      )
     ) {
       continue;
     }
@@ -2397,8 +2557,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   // nos trimestres em elaboração/diligência (corrige eventuais lacunas ou números avulsos legados)
   const updatesSequenciaPendentes = [];
   for (let triN = 1; triN <= 4; triN++) {
-    const stTri = String(prestacoesMap[triN]?.status || "EM_ELABORACAO").toUpperCase();
-    if (STATUS_BLOQUEADOS_ESCOLA.has(stTri)) continue;
+    if (estaTrimestreBloqueadoProprioOuCascata(exercicio, triN, prestRows)) continue;
 
     const rowsTri = despesasHistoricas.filter(
       (d) => Number(d.exercicio) === Number(exercicio) && Number(d.trimestre) === triN
@@ -2468,7 +2627,8 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     prestacoesMapAlvo: prestacoesMap,
   });
 
-  // Recalcula `pode_retomar_edicao` considerando TODOS os exercícios da escola (ex.: 1º Tri/2026 enviado trava reabrir 4º Tri/2025)
+  // Recalcula bloqueio em cascata, ordem cronológica de envio e retomada de edição
+  // considerando TODOS os exercícios da escola (ex.: 1º Tri/2026 enviado trava 1º..4º Tri/2025; 2º Tri/2026 enviado trava 1º Tri/2026)
   for (let t = 1; t <= 4; t++) {
     const td = resolvido.calculado?.trimestres?.[t];
     if (!td) continue;
@@ -2478,6 +2638,22 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       statusAtual: td.status,
       todasPrestacoesEscola: prestRows || [],
     });
+    const avalCascataCompleta = avaliarBloqueioCascataEOrdemEnvioTrimestre({
+      exercicio,
+      trimestre: t,
+      statusAtual: td.status,
+      todasPrestacoesEscola: prestRows || [],
+    });
+    td.bloqueado_edicao = avalCascataCompleta.bloqueadoEdicao;
+    td.bloqueado_por_cascata = avalCascataCompleta.bloqueadoPorCascata;
+    td.trimestre_bloqueador_cascata = avalCascataCompleta.trimestreBloqueadorCascata;
+    td.trimestre_bloqueador_curto = avalCascataCompleta.trimestreBloqueadorCurto;
+    td.motivo_bloqueio_cascata = avalCascataCompleta.motivoBloqueioCascata;
+    td.pode_enviar_ordem = avalCascataCompleta.podeEnviarOrdem;
+    td.trimestre_anterior_pendente = avalCascataCompleta.trimestreAnteriorPendente;
+    td.trimestre_anterior_pendente_curto =
+      avalCascataCompleta.trimestreAnteriorPendenteCurto;
+    td.motivo_bloqueio_ordem_envio = avalCascataCompleta.motivoBloqueioOrdemEnvio;
     td.pode_retomar_edicao = avalCompleta.podeRetomar;
     td.motivo_bloqueio_retomada = avalCompleta.motivo;
   }
@@ -6149,6 +6325,17 @@ router.post("/pdaf/trimestres/:trimestre/enviar", async (req, res) => {
       return res.status(409).json({
         ok: false,
         message: "Este trimestre já está com a UNIAG (enviado, em conferência ou conferido). Aguarde a análise.",
+      });
+    }
+
+    if (dadosTri.pode_enviar_ordem === false) {
+      return res.status(409).json({
+        ok: false,
+        code: "ORDEM_CRONOLOGICA_TRIMESTRE",
+        trimestre_pendente: dadosTri.trimestre_anterior_pendente || null,
+        message:
+          dadosTri.motivo_bloqueio_ordem_envio ||
+          "Respeite a ordem cronológica: envie os trimestres anteriores à UNIAG antes de submeter este trimestre.",
       });
     }
 
