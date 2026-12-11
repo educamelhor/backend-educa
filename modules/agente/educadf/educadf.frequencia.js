@@ -21,6 +21,11 @@
 
 import { loginEducaDF } from './educadf.login.js';
 import { TIMING } from './educadf.selectors.js';
+import {
+  componentesCorrespondemEducaDF,
+  textoContemComponenteEducaDF,
+  identificarOutroComponenteNoTexto,
+} from './educadf.pap.js';
 
 const DISCIPLINA_EDUCADF_MAP = {
   'PORTUGUES':                  'LÍNGUA PORTUGUESA',
@@ -70,6 +75,18 @@ const DISCIPLINA_EDUCADF_MAP = {
   'PD3':                        'PARTE DIVERSIFICADA III',
   'PD 3':                       'PARTE DIVERSIFICADA III',
   'PD III':                     'PARTE DIVERSIFICADA III',
+  'PRATICAS DE LEITURA E ESCRITA':                'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRÁTICAS DE LEITURA E ESCRITA':                'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRATICA DE LEITURA E ESCRITA':                 'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRÁTICA DE LEITURA E ESCRITA':                 'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRATICAS DE LEITURA ESCRITA E INTERPRETACAO':  'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRÁTICAS DE LEITURA, ESCRITA E INTERPRETAÇÃO': 'PRÁTICAS DE LEITURA E ESCRITA',
+  'PRATICAS DE MATEMATICA':                       'PRÁTICAS DE MATEMÁTICA',
+  'PRÁTICAS DE MATEMÁTICA':                       'PRÁTICAS DE MATEMÁTICA',
+  'PRATICA DE MATEMATICA':                        'PRÁTICAS DE MATEMÁTICA',
+  'PRÁTICA DE MATEMÁTICA':                        'PRÁTICAS DE MATEMÁTICA',
+  'PROJETO INTEGRADOR':                           'PROJETO INTEGRADOR',
+  'PROJETOS INTEGRADORES':                        'PROJETO INTEGRADOR',
   'MATEMATICA':                 'MATEMÁTICA',
   'MATEMÁTICA':                 'MATEMÁTICA',
   'HISTORIA':                   'HISTÓRIA',
@@ -548,42 +565,75 @@ async function navegarFullCalendarParaMesAno(page, session, anoAlvo, mesAlvo) {
 async function abrirEventoDaDataNoCalendario(page, dataIso, candidatosTurma, componenteEducaDF, eventoIdx = 0) {
   await aguardarSemOverlay(page);
 
+  const listaEventosDia = await page.evaluate((iso) => {
+    const cells = [...document.querySelectorAll(`[data-date="${iso}"]`)];
+    const eventos = [];
+    for (const cell of cells) {
+      const evs = [
+        ...cell.querySelectorAll(
+          'a.fc-event:not(.external-event), .fc-daygrid-event:not(.external-event), .fc-timegrid-event:not(.external-event), .fc-event:not(.external-event)'
+        ),
+      ];
+      for (const ev of evs) {
+        if (ev.offsetParent !== null && !eventos.includes(ev)) {
+          eventos.push(ev);
+        }
+      }
+    }
+    return eventos.map((ev, domIdx) => ({
+      domIdx,
+      texto: (ev.textContent || '').trim(),
+    }));
+  }, dataIso);
+
+  if (!listaEventosDia || listaEventosDia.length === 0) {
+    return { ok: false, motivo: 'SEM_EVENTO_NA_DATA' };
+  }
+
+  const normLocal = (s) =>
+    String(s || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const turmaTokensList = (candidatosTurma || [])
+    .map((c) => normLocal(c).split(' ').filter((t) => t.length > 0))
+    .filter((arr) => arr.length > 0);
+
+  const matchTurma = (txt) => {
+    const n = normLocal(txt);
+    if (!turmaTokensList.length) return true;
+    return turmaTokensList.some((tkns) => tkns.every((t) => n.includes(t)));
+  };
+
+  // Match determinístico de componente (Fail-Closed: nunca usa .includes() aberto nem clica em outro componente)
+  const matchComp = (txt) => {
+    if (!componenteEducaDF) return true;
+    if (textoContemComponenteEducaDF(txt, componenteEducaDF)) return true;
+    const outro = identificarOutroComponenteNoTexto(txt, componenteEducaDF);
+    if (outro) return false;
+    // Eventos que exibem apenas código de turma/horário sem nome de componente (lombada já filtrada)
+    return true;
+  };
+
+  const comTurmaEComp = listaEventosDia.filter((ev) => matchTurma(ev.texto) && matchComp(ev.texto));
+  const apenasComp = listaEventosDia.filter((ev) => matchComp(ev.texto));
+  const candidatos = comTurmaEComp.length > 0 ? comTurmaEComp : apenasComp;
+
+  if (candidatos.length === 0) {
+    return { ok: false, motivo: 'SEM_EVENTO_DO_COMPONENTE_NA_DATA' };
+  }
+
+  const alvoEv = candidatos[eventoIdx] || (eventoIdx === 0 ? candidatos[0] : null);
+  if (!alvoEv) {
+    return { ok: false, motivo: 'INDICE_EVENTO_ESGOTADO', totalEventosCompNoDia: candidatos.length };
+  }
+
   const clicou = await page.evaluate(
-    ({ iso, candsTurma, compAlvo, evIndex }) => {
-      const norm = (s) =>
-        String(s || '')
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .toUpperCase()
-          .replace(/[^A-Z0-9\s]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-      const compNorm = norm(compAlvo);
-      const compTkns = compNorm.split(' ').filter((t) => t.length > 1);
-      const romanosRe = /\b(III|II|I|IV|V)\b/g;
-      const romComp = (compNorm.match(romanosRe) || []).join(',');
-
-      const turmaTokensList = (candsTurma || [])
-        .map((c) => norm(c).split(' ').filter((t) => t.length > 0))
-        .filter((arr) => arr.length > 0);
-
-      const matchComp = (txt) => {
-        const n = norm(txt);
-        if (!n || !compNorm) return true;
-        const romEv = (n.match(romanosRe) || []).join(',');
-        if (romComp && romEv && romComp !== romEv) return false;
-        if (n.includes(compNorm)) return true;
-        return compTkns.length > 0 && compTkns.every((c) => n.includes(c));
-      };
-
-      const matchTurma = (txt) => {
-        const n = norm(txt);
-        if (!turmaTokensList.length) return true;
-        return turmaTokensList.some((tkns) => tkns.every((t) => n.includes(t)));
-      };
-
-      // Localiza todas as células ou containers da data exata YYYY-MM-DD
+    ({ iso, targetDomIdx, totalCands }) => {
       const cells = [...document.querySelectorAll(`[data-date="${iso}"]`)];
       const eventos = [];
       for (const cell of cells) {
@@ -598,33 +648,17 @@ async function abrirEventoDaDataNoCalendario(page, dataIso, candidatosTurma, com
           }
         }
       }
-
-      if (eventos.length === 0) {
-        return { ok: false, motivo: 'SEM_EVENTO_NA_DATA' };
-      }
-
-      // Filtra lista ordenada de eventos candidatos do dia
-      const candidatos =
-        eventos.filter((ev) => matchTurma(ev.textContent) && matchComp(ev.textContent)).length > 0
-          ? eventos.filter((ev) => matchTurma(ev.textContent) && matchComp(ev.textContent))
-          : eventos.filter((ev) => matchComp(ev.textContent)).length > 0
-          ? eventos.filter((ev) => matchComp(ev.textContent))
-          : eventos;
-
-      const escolhido = candidatos[evIndex] || (evIndex === 0 ? candidatos[0] : null);
-      if (!escolhido) {
-        return { ok: false, motivo: 'INDICE_EVENTO_ESGOTADO', totalEventosCompNoDia: candidatos.length };
-      }
-
+      const escolhido = eventos[targetDomIdx];
+      if (!escolhido) return { ok: false, motivo: 'FALHA_CLICK_EVENTO' };
       escolhido.scrollIntoView({ block: 'center' });
       escolhido.click();
       return {
         ok: true,
         texto: (escolhido.textContent || '').trim().substring(0, 80),
-        totalEventosCompNoDia: candidatos.length,
+        totalEventosCompNoDia: totalCands,
       };
     },
-    { iso: dataIso, candsTurma: candidatosTurma, compAlvo: componenteEducaDF, evIndex: eventoIdx }
+    { iso: dataIso, targetDomIdx: alvoEv.domIdx, totalCands: candidatos.length }
   );
 
   if (!clicou?.ok) {
@@ -639,6 +673,32 @@ async function abrirEventoDaDataNoCalendario(page, dataIso, candidatosTurma, com
 
   if (!abriuOffcanvas) {
     return { ok: false, motivo: 'OFFCANVAS_NAO_ABRIU' };
+  }
+
+  // Verificação Fail-Closed do cabeçalho real do diário aberto
+  if (componenteEducaDF) {
+    const tituloDiario = await page
+      .evaluate(() => {
+        const off = document.querySelector('ngb-offcanvas-panel');
+        if (!off) return '';
+        const el =
+          off.querySelector('.dc-diario-titulo, .offcanvas-title, h4, h5') ||
+          off.querySelector('.offcanvas-header');
+        return (el?.textContent || '').trim();
+      })
+      .catch(() => '');
+
+    if (tituloDiario) {
+      const outroComp = identificarOutroComponenteNoTexto(tituloDiario, componenteEducaDF);
+      if (outroComp && !textoContemComponenteEducaDF(tituloDiario, componenteEducaDF)) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await removerBackdrops(page);
+        return {
+          ok: false,
+          motivo: `DIARIO_DIVERGENTE_BLOQUEADO (${outroComp} != ${componenteEducaDF})`,
+        };
+      }
+    }
   }
 
   return { ok: true, texto: clicou.texto, totalEventosCompNoDia: clicou.totalEventosCompNoDia || 1 };
@@ -1122,9 +1182,30 @@ export async function exportarFrequenciaEducaDF(session, credentials, dadosChama
     }
 
     if (componenteEducaDF) {
-      const compOk = await selecionarLombada(page, 'Componente', componenteEducaDF);
+      let compOk = await selecionarLombada(
+        page,
+        'Componente',
+        componenteEducaDF,
+        10000,
+        componentesCorrespondemEducaDF
+      );
       if (!compOk) {
-        await selecionarLombada(page, 'Curricular', componenteEducaDF);
+        compOk = await selecionarLombada(
+          page,
+          'Curricular',
+          componenteEducaDF,
+          10000,
+          componentesCorrespondemEducaDF
+        );
+      }
+      if (!compOk) {
+        const opcoesComp = await page
+          .evaluate(() => window.__ultimasOpcoesLombada?.['Componente'] || window.__ultimasOpcoesLombada?.['Curricular'] || [])
+          .catch(() => []);
+        const detComp = opcoesComp.length ? ` (Disponíveis no EDUCADF: ${opcoesComp.join(', ')})` : '';
+        throw new Error(
+          `Componente curricular "${componenteEducaDF}" não encontrado para a turma "${dadosChamada.turmas}" no EDUCADF${detComp}.`
+        );
       }
       await page.waitForTimeout(500);
     }

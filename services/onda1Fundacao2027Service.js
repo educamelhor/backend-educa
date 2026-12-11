@@ -34,6 +34,9 @@ export const CATALOGO_CANONICO_BNCC = [
   { codigo: "PD_I",           area: "Parte Diversificada",   label: "Parte Diversificada I",                 rotulo: "Parte Diversificada I" },
   { codigo: "PD_II",          area: "Parte Diversificada",   label: "Parte Diversificada II",                rotulo: "Parte Diversificada II" },
   { codigo: "PD_III",         area: "Parte Diversificada",   label: "Parte Diversificada III",               rotulo: "Parte Diversificada III" },
+  { codigo: "PD_LEITURA",     area: "Parte Diversificada",   label: "Práticas de Leitura e Escrita",         rotulo: "Práticas de Leitura e Escrita" },
+  { codigo: "PD_MATEMATICA",  area: "Parte Diversificada",   label: "Práticas de Matemática",                rotulo: "Práticas de Matemática" },
+  { codigo: "PD_INTEGRADOR",  area: "Parte Diversificada",   label: "Projeto Integrador",                    rotulo: "Projeto Integrador" },
   { codigo: "IFA_ITINERARIO", area: "Itinerário Formativo",  label: "Itinerário Formativo / Aprofundamento", rotulo: "Itinerário Formativo / Aprofundamento" },
   { codigo: "ELETIVA_CUSTOM", area: "Autonomia da Escola",   label: "Eletiva / Projeto / Componente Próprio", rotulo: "Eletiva / Projeto / Componente Próprio" },
 ];
@@ -76,6 +79,31 @@ export function inferirCodigoCanonicoDisciplina({
   if (tipoUpper === "IFA" || tipoUpper === "PCA" || /^(?:IFA|PCA)\b/i.test(nLocal)) {
     return "IFA_ITINERARIO";
   }
+
+  const candidatos = [nLocal, normAscii(nome_oficial)].filter(Boolean);
+
+  // 1.5) Componentes específicos da Parte Diversificada (Práticas de Leitura e Escrita,
+  //      Práticas de Matemática e Projeto Integrador) — avaliados ANTES dos radicais BNCC
+  //      e independente de o secretário ter esquecido `tipo = 'REGULAR'` ou marcado `'PROJETO'`.
+  for (const n of candidatos) {
+    if (
+      /\bPRATICAS?\s+DE\s+(?:LEITURA|LINGUA\s+PORTUGUESA|PORTUGUES)\b/i.test(n) ||
+      /\bLEITURA\s+E\s+ESCRITA\b/i.test(n) ||
+      /\bOFICINA\s+DE\s+(?:LEITURA|(?:LINGUA\s+)?PORTUGU)/i.test(n)
+    ) {
+      return "PD_LEITURA";
+    }
+    if (
+      /\bPRATICAS?\s+DE\s+MATEM/i.test(n) ||
+      /\bOFICINA\s+DE\s+MATEM/i.test(n)
+    ) {
+      return "PD_MATEMATICA";
+    }
+    if (/\bPROJETOS?\s+INTEGRADOR(?:ES)?\b/i.test(n)) {
+      return "PD_INTEGRADOR";
+    }
+  }
+
   if (tipoUpper === "ELETIVA" || tipoUpper === "PROJETO" || /^ELETIVA\b/i.test(nLocal)) {
     return "ELETIVA_CUSTOM";
   }
@@ -87,8 +115,6 @@ export function inferirCodigoCanonicoDisciplina({
 
   // 2) Avalia primeiro nome local (para preservar Geometria antes de eventual mapeamento externo),
   //    e depois nome_oficial como reforço quando o nome local for sigla/abreviação.
-  const candidatos = [nLocal, normAscii(nome_oficial)].filter(Boolean);
-
   for (const n of candidatos) {
     if (/\bGEOMETR/i.test(n) || /\bDESENHO GEOMETRICO\b/i.test(n)) return "MAT_GEOM";
     if (/\bPROJETO DE VIDA\b/i.test(n) || /^PV$/i.test(n)) return "PV_VIDA";
@@ -100,23 +126,23 @@ export function inferirCodigoCanonicoDisciplina({
     }
 
     if (/\bFISIC/i.test(n) && /\b(?:ED|EDUC|EDUCACAO)\b/i.test(n)) return "LGG_EDF";
-    if ((/\bFISIC/i.test(n) || /^FIS$/i.test(n)) && !/\b(?:ED|EDUC|EDUCACAO)\b/i.test(n) && !/QUIM/i.test(n)) {
+    if ((/\bFISIC/i.test(n) || /^FIS$/i.test(n)) && !/\b(?:ED|EDUC|EDUCACAO|PRATICAS?)\b/i.test(n) && !/QUIM/i.test(n)) {
       return "CNT_FIS";
     }
-    if ((/\bQUIMIC/i.test(n) || /^QUI$/i.test(n)) && !/FISIC/i.test(n) && !/BIOQUIM/i.test(n)) {
+    if ((/\bQUIMIC/i.test(n) || /^QUI$/i.test(n)) && !/\bPRATICAS?\b/i.test(n) && !/FISIC/i.test(n) && !/BIOQUIM/i.test(n)) {
       return "CNT_QUI";
     }
-    if (/\bBIOL/i.test(n) || /^BIO$/i.test(n)) return "CNT_BIO";
-    if ((/\bPORTUGU/i.test(n) || /^LP$/i.test(n)) && !/\bOFICINA\b/i.test(n)) return "LGG_LP";
+    if ((/\bBIOL/i.test(n) || /^BIO$/i.test(n)) && !/\bPRATICAS?\b/i.test(n)) return "CNT_BIO";
+    if ((/\bPORTUGU/i.test(n) || /^LP$/i.test(n)) && !/\b(?:OFICINA|PRATICAS?)\b/i.test(n)) return "LGG_LP";
     if ((/\bREDACAO\b/i.test(n) || /\bPRODUCAO TEXTUAL\b/i.test(n)) && tipoUpper === "REGULAR") return "LGG_RED";
     if (/\bLITERATURA\b/i.test(n) && tipoUpper === "REGULAR") return "LGG_LIT";
-    if ((/\bINGL/i.test(n) || /^ING$/i.test(n)) && !/\bOFICINA\b/i.test(n)) return "LGG_ING";
-    if (/\bESPAN/i.test(n) || /^ESP$/i.test(n)) return "LGG_ESP";
-    if ((/\bARTES?\b/i.test(n) || /^ART$/i.test(n)) && !/HIST/i.test(n)) return "LGG_ART";
-    if ((/\bMATEM/i.test(n) || /^MAT$/i.test(n)) && !/\b(?:OFICINA|FINANCEIRA|APLICADA)\b/i.test(n)) {
+    if ((/\bINGL/i.test(n) || /^ING$/i.test(n)) && !/\b(?:OFICINA|PRATICAS?)\b/i.test(n)) return "LGG_ING";
+    if ((/\bESPAN/i.test(n) || /^ESP$/i.test(n)) && !/\b(?:OFICINA|PRATICAS?)\b/i.test(n)) return "LGG_ESP";
+    if ((/\bARTES?\b/i.test(n) || /^ART$/i.test(n)) && !/HIST/i.test(n) && !/\bPRATICAS?\b/i.test(n)) return "LGG_ART";
+    if ((/\bMATEM/i.test(n) || /^MAT$/i.test(n)) && !/\b(?:OFICINA|FINANCEIRA|APLICADA|PRATICAS?)\b/i.test(n)) {
       return "MAT_MAT";
     }
-    if ((/\bCIENC/i.test(n) || /^CN$/i.test(n)) && !/\b(?:SOCIAIS|COMPUTACAO|HUMANAS)\b/i.test(n)) {
+    if ((/\bCIENC/i.test(n) || /^CN$/i.test(n)) && !/\b(?:SOCIAIS|COMPUTACAO|HUMANAS|PRATICAS?)\b/i.test(n)) {
       return "CNT_CIE";
     }
     if ((/\bHIST/i.test(n) || /^HIS$/i.test(n)) && !/\bARTE/i.test(n)) return "CHS_HIS";
@@ -420,19 +446,41 @@ async function _executarMigracaoOnda1(db) {
       }
 
       const [pendentesDisc] = await db.query(
-        "SELECT id, nome, nome_oficial, tipo FROM disciplinas WHERE codigo_canonico IS NULL OR TRIM(codigo_canonico) = ''"
+        `SELECT id, nome, nome_oficial, tipo, codigo_canonico
+           FROM disciplinas
+          WHERE codigo_canonico IS NULL
+             OR TRIM(codigo_canonico) = ''
+             OR (
+               codigo_canonico IN ('MAT_MAT', 'LGG_LP', 'PD_I', 'ELETIVA_CUSTOM')
+               AND (
+                 UPPER(nome) LIKE '%PRATICA%'
+                 OR UPPER(nome) LIKE '%PRÁTICA%'
+                 OR UPPER(nome) LIKE '%INTEGRADOR%'
+                 OR UPPER(nome) LIKE '%OFICINA%'
+               )
+             )`
       );
       if (pendentesDisc.length > 0) {
         const porCodigo = new Map();
         for (const d of pendentesDisc) {
-          const cod = inferirCodigoCanonicoDisciplina(d);
-          if (!porCodigo.has(cod)) porCodigo.set(cod, []);
-          porCodigo.get(cod).push(Number(d.id));
+          const cod = inferirCodigoCanonicoDisciplina({
+            nome: d.nome,
+            nome_oficial: d.nome_oficial,
+            tipo: d.tipo,
+          });
+          if (cod !== d.codigo_canonico) {
+            if (!porCodigo.has(cod)) porCodigo.set(cod, []);
+            porCodigo.get(cod).push(Number(d.id));
+          }
         }
+        let corrigidas = 0;
         for (const [cod, ids] of porCodigo.entries()) {
           await db.query("UPDATE disciplinas SET codigo_canonico = ? WHERE id IN (?)", [cod, ids]);
+          corrigidas += ids.length;
         }
-        console.log(`[ONDA1-2027] Backfill codigo_canonico concluído em ${pendentesDisc.length} disciplina(s) ✅`);
+        if (corrigidas > 0) {
+          console.log(`[ONDA1-2027] Backfill codigo_canonico concluído em ${corrigidas} disciplina(s) ✅`);
+        }
       }
     }
   } catch (err) {
