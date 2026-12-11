@@ -111,8 +111,264 @@ const DISCIPLINA_EDUCADF_MAP = {
 };
 
 /**
- * Compara dois textos normalizados garantindo que algarismos romanos/ordinais
- * (ex: PARTE DIVERSIFICADA I vs PARTE DIVERSIFICADA II vs III) não colidam por substring.
+ * Normaliza o nome de um componente curricular para comparação canônica determinística:
+ * - Remove acentos, ordinais soltos, prefixos numéricos ("105 - FÍSICA") e sufixos de carga ("(2H)")
+ * - Converte pontuação em espaços simples e colapsa múltiplos espaços
+ */
+export function normalizarComponenteCanonica(texto) {
+  return String(texto || '')
+    .replace(/[°ºª]/g, ' ')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/^\s*\d{2,}\s*[-–:/]\s*/, '')
+    .replace(/\s*\(\s*\d+\s*H(?:ORAS?|\/A|A)?\s*\)\s*$/i, '')
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const GRUPOS_COMPONENTES_EDUCADF = [
+  {
+    chave: 'PD3',
+    canon: 'PARTE DIVERSIFICADA III',
+    frases: [
+      'PARTE DIVERSIFICADA III', 'PARTE DIVERSIFICADA 3',
+      'PRATICA DIVERSIFICADA III', 'PRATICAS DIVERSIFICADAS III',
+      'PRATICA DIVERSIFICADA 3', 'PRATICAS DIVERSIFICADAS 3',
+      'PARTE DIV III', 'PARTE DIV 3', 'PD III', 'PD 3', 'PD3',
+    ],
+  },
+  {
+    chave: 'PD2',
+    canon: 'PARTE DIVERSIFICADA II',
+    frases: [
+      'PARTE DIVERSIFICADA II', 'PARTE DIVERSIFICADA 2',
+      'PRATICA DIVERSIFICADA II', 'PRATICAS DIVERSIFICADAS II',
+      'PRATICA DIVERSIFICADA 2', 'PRATICAS DIVERSIFICADAS 2',
+      'PARTE DIV II', 'PARTE DIV 2', 'PD II', 'PD 2', 'PD2',
+    ],
+  },
+  {
+    chave: 'PD1',
+    canon: 'PARTE DIVERSIFICADA I',
+    frases: [
+      'PARTE DIVERSIFICADA I', 'PARTE DIVERSIFICADA 1',
+      'PRATICA DIVERSIFICADA I', 'PRATICAS DIVERSIFICADAS I',
+      'PRATICA DIVERSIFICADA 1', 'PRATICAS DIVERSIFICADAS 1',
+      'PARTE DIV I', 'PARTE DIV 1', 'PD I', 'PD 1', 'PD1',
+    ],
+  },
+  {
+    chave: 'EDF',
+    canon: 'EDUCAÇÃO FÍSICA',
+    frases: ['EDUCACAO FISICA', 'ED FISICA'],
+  },
+  {
+    chave: 'FIS',
+    canon: 'FÍSICA',
+    frases: ['FISICA'],
+  },
+  {
+    chave: 'QUI',
+    canon: 'QUÍMICA',
+    frases: ['QUIMICA'],
+  },
+  {
+    chave: 'BIO',
+    canon: 'BIOLOGIA',
+    frases: ['BIOLOGIA'],
+  },
+  {
+    chave: 'LP',
+    canon: 'LÍNGUA PORTUGUESA',
+    frases: ['LINGUA PORTUGUESA', 'PORTUGUES', 'L PORTUGUESA'],
+  },
+  {
+    chave: 'ING',
+    canon: 'LEM/INGLÊS',
+    frases: ['LEM INGLES', 'LINGUA INGLESA', 'LEM LINGUA INGLESA', 'LINGUA ESTRANGEIRA INGLES', 'INGLES'],
+  },
+  {
+    chave: 'ESP',
+    canon: 'LEM/ESPANHOL',
+    frases: ['LEM ESPANHOL', 'LINGUA ESPANHOLA', 'LEM LINGUA ESPANHOLA', 'LINGUA ESTRANGEIRA ESPANHOL', 'ESPANHOL'],
+  },
+  {
+    chave: 'MAT',
+    canon: 'MATEMÁTICA',
+    frases: ['MATEMATICA'],
+  },
+  {
+    chave: 'CIE',
+    canon: 'CIÊNCIAS NATURAIS',
+    frases: ['CIENCIAS NATURAIS', 'CIENCIAS DA NATUREZA', 'CIENCIAS'],
+  },
+  {
+    chave: 'HIS',
+    canon: 'HISTÓRIA',
+    frases: ['HISTORIA'],
+  },
+  {
+    chave: 'GEO',
+    canon: 'GEOGRAFIA',
+    frases: ['GEOGRAFIA'],
+  },
+  {
+    chave: 'ART',
+    canon: 'ARTES',
+    frases: ['ARTES', 'ARTE'],
+  },
+  {
+    chave: 'ER',
+    canon: 'ENSINO RELIGIOSO',
+    frases: ['ENSINO RELIGIOSO', 'ENS RELIGIOSO'],
+  },
+  {
+    chave: 'FIL',
+    canon: 'FILOSOFIA',
+    frases: ['FILOSOFIA'],
+  },
+  {
+    chave: 'SOC',
+    canon: 'SOCIOLOGIA',
+    frases: ['SOCIOLOGIA'],
+  },
+  {
+    chave: 'PV',
+    canon: 'PROJETO DE VIDA',
+    frases: ['PROJETO DE VIDA'],
+  },
+];
+
+const COMPOSTOS_DISTINTOS_EDUCADF = [
+  { chave: 'COMP_FISICO_QUIMICA',        canon: 'FÍSICO-QUÍMICA',               frases: ['FISICO QUIMICA'] },
+  { chave: 'COMP_BIOQUIMICA',            canon: 'BIOQUÍMICA',                   frases: ['BIOQUIMICA'] },
+  { chave: 'COMP_FISICA_EXPERIMENTAL',   canon: 'FÍSICA EXPERIMENTAL',          frases: ['FISICA EXPERIMENTAL', 'LABORATORIO DE FISICA', 'PRATICA DE FISICA'] },
+  { chave: 'COMP_QUIMICA_EXPERIMENTAL',  canon: 'QUÍMICA EXPERIMENTAL',         frases: ['QUIMICA EXPERIMENTAL', 'LABORATORIO DE QUIMICA'] },
+  { chave: 'COMP_HISTORIA_DA_ARTE',      canon: 'HISTÓRIA DA ARTE',             frases: ['HISTORIA DA ARTE'] },
+  { chave: 'COMP_ARTES_VISUAIS',         canon: 'ARTES VISUAIS',                frases: ['ARTES VISUAIS'] },
+  { chave: 'COMP_ARTES_CENICAS',         canon: 'ARTES CÊNICAS',                frases: ['ARTES CENICAS'] },
+  { chave: 'COMP_ARTE_EDUCACAO',         canon: 'ARTE EDUCAÇÃO',                frases: ['ARTE EDUCACAO'] },
+  { chave: 'COMP_GEOGRAFIA_DF',          canon: 'GEOGRAFIA DO DF',              frases: ['GEOGRAFIA DO DF', 'GEOGRAFIA DO DISTRITO FEDERAL'] },
+  { chave: 'COMP_HISTORIA_DF',           canon: 'HISTÓRIA DO DF',               frases: ['HISTORIA DO DF', 'HISTORIA DO DISTRITO FEDERAL'] },
+  { chave: 'COMP_CIENCIAS_SOCIAIS',      canon: 'CIÊNCIAS SOCIAIS',             frases: ['CIENCIAS SOCIAIS'] },
+  { chave: 'COMP_CIENCIA_COMPUTACAO',    canon: 'CIÊNCIA DA COMPUTAÇÃO',        frases: ['CIENCIA DA COMPUTACAO', 'CIENCIAS DA COMPUTACAO'] },
+  { chave: 'COMP_OFICINA_PORTUGUES',     canon: 'OFICINA DE LÍNGUA PORTUGUESA', frases: ['OFICINA DE LINGUA PORTUGUESA', 'OFICINA DE PORTUGUES'] },
+  { chave: 'COMP_OFICINA_MATEMATICA',    canon: 'OFICINA DE MATEMÁTICA',        frases: ['OFICINA DE MATEMATICA'] },
+  { chave: 'COMP_OFICINA_INGLES',        canon: 'OFICINA DE INGLÊS',            frases: ['OFICINA DE INGLES', 'OFICINA DE LINGUA INGLESA'] },
+  { chave: 'COMP_MATEMATICA_FINANCEIRA', canon: 'MATEMÁTICA FINANCEIRA',        frases: ['MATEMATICA FINANCEIRA', 'MATEMATICA APLICADA'] },
+];
+
+const TODOS_CATALOGOS_COMPONENTES = [
+  ...GRUPOS_COMPONENTES_EDUCADF,
+  ...COMPOSTOS_DISTINTOS_EDUCADF,
+];
+
+function obterGrupoComponenteEducaDF(normTexto) {
+  if (!normTexto) return null;
+  for (const g of TODOS_CATALOGOS_COMPONENTES) {
+    if (g.frases.includes(normTexto)) return g;
+  }
+  return null;
+}
+
+/**
+ * Compara determinísticamente um componente-alvo com o texto de uma opção de dropdown no EDUCADF.
+ * PROIBIDO usar .includes() aberto: "FÍSICA" jamais pode casar com "EDUCAÇÃO FÍSICA" ou "FÍSICO-QUÍMICA".
+ */
+export function componentesCorrespondemEducaDF(alvoComponente, opcaoTexto) {
+  const alvoNorm = normalizarComponenteCanonica(alvoComponente);
+  const opNorm   = normalizarComponenteCanonica(opcaoTexto);
+  if (!alvoNorm || !opNorm) return false;
+  if (opNorm === 'ESCOLHER' || opNorm.includes('NO ITEMS') || opNorm.includes('NENHUM ITEM')) return false;
+  if (alvoNorm === opNorm) return true;
+
+  const gAlvo = obterGrupoComponenteEducaDF(alvoNorm);
+  const gOp   = obterGrupoComponenteEducaDF(opNorm);
+  if (gAlvo || gOp) {
+    return Boolean(gAlvo && gOp && gAlvo.chave === gOp.chave);
+  }
+
+  // Para componentes customizados (Eletivas / IFA) fora do catálogo base:
+  // aceita apenas se um segmento estrutural completo (separado por " - " / ": " / " | ") for idêntico ao alvo.
+  const segmentos = String(opcaoTexto || '')
+    .split(/\s+[-–:|]\s+/)
+    .map(normalizarComponenteCanonica)
+    .filter(Boolean);
+  return segmentos.length > 1 && segmentos.some(seg => seg === alvoNorm);
+}
+
+/**
+ * Escaneia um texto composto (evento do FullCalendar ou cabeçalho .dc-diario-titulo)
+ * consumindo primeiro as expressões mais longas ("EDUCAÇÃO FÍSICA" antes de "FÍSICA",
+ * "HISTÓRIA DA ARTE" antes de "HISTÓRIA"/"ARTE", "PARTE DIVERSIFICADA II" antes de "I").
+ */
+export function escanearComponentesEmTextoComposto(textoBruto, componenteAlvo = '') {
+  const textoSeparado = String(textoBruto || '')
+    .replace(/[°ºª]/g, ' ')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/(\d)([A-Z])/g, '$1 $2')
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const alvoNorm = normalizarComponenteCanonica(componenteAlvo);
+  const gAlvo = obterGrupoComponenteEducaDF(alvoNorm);
+  const chaveAlvo = gAlvo ? gAlvo.chave : (alvoNorm ? 'CUSTOM_ALVO' : null);
+
+  if (!textoSeparado) {
+    return { chaveAlvo, encontrados: [] };
+  }
+
+  const entradas = [];
+  for (const g of TODOS_CATALOGOS_COMPONENTES) {
+    for (const f of g.frases) {
+      entradas.push({ frase: f, chave: g.chave, canon: g.canon });
+    }
+  }
+  if (alvoNorm) {
+    if (gAlvo && !gAlvo.frases.includes(alvoNorm)) {
+      entradas.push({ frase: alvoNorm, chave: gAlvo.chave, canon: gAlvo.canon });
+    } else if (!gAlvo) {
+      entradas.push({ frase: alvoNorm, chave: 'CUSTOM_ALVO', canon: String(componenteAlvo).trim() });
+    }
+  }
+
+  // Ordena da frase mais longa para a mais curta para consumir compostos antes de radicais simples
+  entradas.sort((a, b) => b.frase.length - a.frase.length);
+
+  let work = ` ${textoSeparado} `;
+  const encontradosMap = new Map();
+
+  for (const ent of entradas) {
+    const token = ` ${ent.frase} `;
+    if (work.includes(token)) {
+      if (!encontradosMap.has(ent.chave)) {
+        encontradosMap.set(ent.chave, { chave: ent.chave, canon: ent.canon, frase: ent.frase });
+      }
+      work = work.split(token).join(' #COMP# ');
+    }
+  }
+
+  return { chaveAlvo, encontrados: [...encontradosMap.values()] };
+}
+
+export function textoContemComponenteEducaDF(textoBruto, componenteAlvo) {
+  const { chaveAlvo, encontrados } = escanearComponentesEmTextoComposto(textoBruto, componenteAlvo);
+  if (!chaveAlvo) return false;
+  return encontrados.some(e => e.chave === chaveAlvo);
+}
+
+export function identificarOutroComponenteNoTexto(textoBruto, componenteAlvo) {
+  const { chaveAlvo, encontrados } = escanearComponentesEmTextoComposto(textoBruto, componenteAlvo);
+  const outro = encontrados.find(e => e.chave !== chaveAlvo);
+  return outro ? outro.canon : null;
+}
+
+/**
+ * Compara dois textos normalizados (uso restrito a Unidade Escolar e agrupamentos sem catálogo próprio),
+ * garantindo que algarismos romanos/ordinais não colidam por substring.
  */
 function textosCorrespondemSeguros(aNorm, bNorm) {
   if (!aNorm || !bNorm) return false;
@@ -743,12 +999,12 @@ async function selecionarNgSelect(page, placeholder, valor, timeout = 8000, fuzz
 
   const target = normalize(valor);
 
-  // Predicado de match — por padrão exato/contains seguro (protegido contra colisão I/II/III), mas permite fuzzy externo
+  // Predicado de match — quando fuzzyFn é fornecida (ex: Turma, Professor, Componente),
+  // ela governa exclusivamente a comparação (impedindo substring aberta em disciplinas).
   const isMatch = (t) => {
+    if (fuzzyFn) return Boolean(fuzzyFn(valor, t));
     const tn = normalize(t);
-    if (textosCorrespondemSeguros(tn, target)) return true;
-    if (fuzzyFn && fuzzyFn(t, valor)) return true;
-    return false;
+    return textosCorrespondemSeguros(tn, target);
   };
 
   // ── Estratégia 0: Já está selecionado? ────────────────────────────────────
@@ -1117,6 +1373,289 @@ async function selecionarLombada(page, labelPart, valorOuCandidatos, timeout = 1
   await page.keyboard.press('Escape').catch(() => {});
   console.warn(`[educadf.pap] ⚠️  Lombada "${labelPart}" = [${candidatos.map(c => `"${c}"`).join(', ')}] NÃO encontrada`);
   return false;
+}
+
+// ============================================================================
+// HELPER FAIL-CLOSED: Seleciona Componente Curricular sem permitir fallback
+// silencioso para outra disciplina (ex.: FÍSICA jamais prossegue em EDUCAÇÃO FÍSICA).
+// Suporta retry em ocorrências homônimas de Turma na lombada quando o mesmo
+// professor leciona componentes distintos em turnos diferentes de turmas homônimas.
+// ============================================================================
+async function selecionarComponenteObrigatorio(
+  page,
+  plano,
+  componenteEducaDF,
+  candidatosTurma = [],
+  isLombada = true,
+  erroPortalDetectado = null,
+  tag = 'educadf'
+) {
+  const candidatosComp = [...new Set(
+    [componenteEducaDF, plano?.disciplinaOficial, plano?.disciplina]
+      .map(s => String(s || '').trim())
+      .filter(Boolean)
+  )];
+
+  if (candidatosComp.length === 0) {
+    return { existiaFiltro: false, confirmado: false };
+  }
+
+  if (isLombada) {
+    await page.waitForTimeout(500);
+    const infoInicial = await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('button.dc-lombada-botao')];
+      const found = btns.find(b => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.querySelector('.dc-lombada-titulo')?.textContent || '')).toLowerCase();
+        return lbl.includes('componente') || lbl.includes('curricular');
+      });
+      if (!found) {
+        return { existe: false, valorAtual: '' };
+      }
+      return {
+        existe: true,
+        valorAtual: (found.querySelector('.dc-lombada-valor')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      };
+    }).catch(() => ({ existe: false, valorAtual: '' }));
+
+    if (!infoInicial.existe) {
+      console.log(`[${tag}] ℹ️ Barra dc-lombada sem filtro Componente (diário unidocente/etapa única).`);
+      return { existiaFiltro: false, confirmado: false };
+    }
+
+    let compOk = await selecionarLombada(page, 'Componente', candidatosComp, 10000, componentesCorrespondemEducaDF) ||
+                 await selecionarLombada(page, 'Curricular', candidatosComp, 10000, componentesCorrespondemEducaDF);
+
+    // Se falhou na 1ª ocorrência de uma turma homônima (ex.: professor leciona outro componente
+    // na 2ª Série B do Integral e Física na 2ª Série B do Noturno), testa demais ocorrências homônimas:
+    if (!compOk && candidatosTurma.length > 0) {
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(400);
+      for (let idx = 1; idx < 4 && !compOk; idx++) {
+        await page.evaluate(() => {
+          const b = [...document.querySelectorAll('button.dc-lombada-botao')]
+            .find(x => ((x.getAttribute('aria-label') || '') + ' ' + (x.textContent || '')).toLowerCase().includes('turma'));
+          if (b) b.click();
+        }).catch(() => {});
+        await page.waitForSelector('.ng-option:not(.ng-option-disabled)', { timeout: 8000 }).catch(() => null);
+        await page.waitForTimeout(400);
+        const handles = await page.$$('.ng-option:not(.ng-option-disabled)');
+        const iguais = [];
+        for (const h of handles) {
+          const t = ((await h.textContent().catch(() => '')) || '').trim();
+          if (candidatosTurma.some(c => turmasCorrespondemEducaDF(c, t))) iguais.push(h);
+        }
+        if (iguais.length <= 1 || idx >= iguais.length) {
+          await page.keyboard.press('Escape').catch(() => {});
+          break;
+        }
+        console.log(`[${tag}] 🔁 Componente não listado na ocorrência atual; testando turma homônima ${idx + 1}/${iguais.length}...`);
+        await iguais[idx].click();
+        await page.waitForTimeout(1200);
+        if (plano?.professorNome) {
+          const profOkHom = await selecionarLombada(page, 'Professor', plano.professorNome, 8000, nomesCorrespondem);
+          if (!profOkHom) continue;
+          await page.waitForTimeout(600);
+        }
+        compOk = await selecionarLombada(page, 'Componente', candidatosComp, 10000, componentesCorrespondemEducaDF) ||
+                 await selecionarLombada(page, 'Curricular', candidatosComp, 10000, componentesCorrespondemEducaDF);
+      }
+    }
+
+    if (compOk) {
+      return { existiaFiltro: true, confirmado: true };
+    }
+
+    const diagComp = await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('button.dc-lombada-botao')];
+      const found = btns.find(b => {
+        const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.querySelector('.dc-lombada-titulo')?.textContent || '')).toLowerCase();
+        return lbl.includes('componente') || lbl.includes('curricular');
+      });
+      const opcoesRaw = window.__ultimasOpcoesLombada?.['Componente'] || window.__ultimasOpcoesLombada?.['Curricular'] || [];
+      return {
+        semDados: !!window.__educaDFSemDados,
+        opcoes: opcoesRaw.filter(o => o && !/no items|nenhum/i.test(o)),
+        valorAtual: (found?.querySelector('.dc-lombada-valor')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      };
+    }).catch(() => ({ semDados: false, opcoes: [], valorAtual: '' }));
+
+    if (erroPortalDetectado?.erro || diagComp.semDados) {
+      throw Object.assign(
+        new Error(`EDUCADF não carregou os componentes curriculares disponíveis. O portal está com instabilidade. Tente novamente em alguns minutos.`),
+        { errorCode: 'PORTAL_INDISPONIVEL' }
+      );
+    }
+
+    const detalheDisp = diagComp.opcoes.length > 0
+      ? ` (componentes disponíveis no EDUCADF: ${diagComp.opcoes.slice(0, 15).join(', ')})`
+      : (diagComp.valorAtual && diagComp.valorAtual.toLowerCase() !== 'escolher'
+        ? ` (componente ativo no EDUCADF: "${diagComp.valorAtual}")`
+        : '');
+
+    throw Object.assign(
+      new Error(
+        `COMPONENTE_NAO_ENCONTRADO: A disciplina "${componenteEducaDF}" (plano: "${plano?.disciplina || componenteEducaDF}") ` +
+        `não foi encontrada para esta turma/professor no EDUCADF${detalheDisp}. ` +
+        `Operação bloqueada para evitar gravar em disciplina errada. Verifique o Padrão Oficial em Secretaria > Disciplinas ou a modulação no EDUCADF.`
+      ),
+      { errorCode: 'COMPONENTE_NAO_ENCONTRADO' }
+    );
+  }
+
+  // Fallback design legado (ng-select)
+  const placeholdersComp = ['Componente', 'Componente Curricular', 'Disciplina', 'Matéria'];
+  let existiaNgComp = false;
+  let compOkLegado = false;
+  for (const ph of placeholdersComp) {
+    const exists = (await page.locator(`ng-select[placeholder="${ph}"]`).count()) > 0;
+    if (!exists) continue;
+    existiaNgComp = true;
+    console.log(`[${tag}] Filtro Componente legado encontrado com placeholder: "${ph}"`);
+    for (const cand of candidatosComp) {
+      compOkLegado = await selecionarNgSelect(page, ph, cand, 8000, componentesCorrespondemEducaDF);
+      if (compOkLegado) break;
+    }
+    if (compOkLegado) break;
+  }
+
+  if (!existiaNgComp) {
+    return { existiaFiltro: false, confirmado: false };
+  }
+  if (compOkLegado) {
+    return { existiaFiltro: true, confirmado: true };
+  }
+
+  const semDadosLeg = await page.evaluate(() => !!window.__educaDFSemDados).catch(() => false);
+  if (erroPortalDetectado?.erro || semDadosLeg) {
+    throw Object.assign(
+      new Error(`EDUCADF não carregou os componentes curriculares disponíveis. Tente novamente em alguns minutos.`),
+      { errorCode: 'PORTAL_INDISPONIVEL' }
+    );
+  }
+
+  throw Object.assign(
+    new Error(
+      `COMPONENTE_NAO_ENCONTRADO: A disciplina "${componenteEducaDF}" (plano: "${plano?.disciplina || componenteEducaDF}") ` +
+      `não foi localizada no filtro Componente desta turma no EDUCADF. Operação bloqueada preventivamente.`
+    ),
+    { errorCode: 'COMPONENTE_NAO_ENCONTRADO' }
+  );
+}
+
+// ============================================================================
+// HELPER FAIL-CLOSED: Valida o cabeçalho do <ngb-offcanvas-panel> e a lombada
+// ativa após abrir a aula no FullCalendar, ANTES de criar colunas ou enviar CSV.
+// ============================================================================
+async function validarDiarioAbertoFailClosed(page, session, plano, componenteEducaDF, estadoFiltroComp, tag = 'educadf') {
+  if (!componenteEducaDF) return;
+
+  const infoDom = await page.evaluate(() => {
+    const offcanvas = document.querySelector('ngb-offcanvas-panel, .offcanvas.show');
+    const headerRoot = offcanvas?.querySelector('.offcanvas-header, .dc-diario-cabecalho, [class*="cabecalho"], [class*="header"]') || null;
+
+    const textosHeader = [];
+    const pushTxt = (el) => {
+      const t = (el?.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t && t.length <= 240 && !textosHeader.includes(t)) textosHeader.push(t);
+    };
+
+    if (offcanvas) {
+      offcanvas.querySelectorAll('.dc-diario-titulo, .dc-diario-subtitulo, [class*="diario-titulo"], [class*="diario-sub"], .offcanvas-title, h4, h5, h6').forEach(pushTxt);
+    } else {
+      document.querySelectorAll('.dc-diario-titulo, [class*="diario-titulo"]').forEach(pushTxt);
+    }
+    if (headerRoot) pushTxt(headerRoot);
+
+    let lombadaCompValor = '';
+    const btns = [...document.querySelectorAll('button.dc-lombada-botao')];
+    const btnComp = btns.find(b => {
+      const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.querySelector('.dc-lombada-titulo')?.textContent || '')).toLowerCase();
+      return lbl.includes('componente') || lbl.includes('curricular');
+    });
+    if (btnComp) {
+      lombadaCompValor = (btnComp.querySelector('.dc-lombada-valor')?.textContent || '').replace(/\s+/g, ' ').trim();
+    } else {
+      for (const ph of ['Componente', 'Componente Curricular', 'Disciplina', 'Matéria']) {
+        const ngVal = document.querySelector(`ng-select[placeholder="${ph}"] .ng-value-label`);
+        if (ngVal?.textContent?.trim()) {
+          lombadaCompValor = ngVal.textContent.trim();
+          break;
+        }
+      }
+    }
+
+    return {
+      temOffcanvas: !!offcanvas,
+      tituloPrincipal: textosHeader[0] || '',
+      cabecalhoConcat: textosHeader.join(' | '),
+      lombadaCompValor,
+    };
+  }).catch(() => ({ temOffcanvas: false, tituloPrincipal: '', cabecalhoConcat: '', lombadaCompValor: '' }));
+
+  console.log(
+    `[${tag}] 🛡️ Verificação Fail-Closed do Diário — esperado="${componenteEducaDF}" | ` +
+    `lombada="${infoDom.lombadaCompValor || '(n/a)'}" | cabeçalho="${infoDom.cabecalhoConcat || '(vazio)'}"`
+  );
+
+  // 1. Verifica lombada Componente ativa
+  const valorLombada = infoDom.lombadaCompValor;
+  if (valorLombada && valorLombada.toLowerCase() !== 'escolher') {
+    if (!componentesCorrespondemEducaDF(componenteEducaDF, valorLombada)) {
+      await session.screenshot(`${tag.replace(/\./g, '_')}_fail_closed_lombada`).catch(() => {});
+      throw Object.assign(
+        new Error(
+          `DIARIO_COMPONENTE_DIVERGENTE: Bloqueio de segurança — o filtro Componente ativo no EDUCADF está em "${valorLombada}", ` +
+          `mas o plano pertence a "${componenteEducaDF}" ("${plano?.disciplina || componenteEducaDF}"). Nenhuma alteração foi gravada.`
+        ),
+        { errorCode: 'DIARIO_COMPONENTE_DIVERGENTE' }
+      );
+    }
+  }
+
+  // Remove o nome do próprio professor antes de escanear o cabeçalho (evita falso-positivo caso sobrenome coincida com disciplina)
+  let cabecalhoLimpo = infoDom.cabecalhoConcat;
+  if (plano?.professorNome && cabecalhoLimpo) {
+    const profNorm = normalizarComponenteCanonica(plano.professorNome);
+    if (profNorm.length >= 4) {
+      cabecalhoLimpo = normalizarComponenteCanonica(cabecalhoLimpo).split(profNorm).join(' ');
+    }
+  }
+
+  // 2. Verifica se o cabeçalho do diário aberto identifica explicitamente outro componente (ex: EDUCAÇÃO FÍSICA vs FÍSICA)
+  const outroNoCabecalho = identificarOutroComponenteNoTexto(cabecalhoLimpo, componenteEducaDF);
+  const alvoNoCabecalho  = textoContemComponenteEducaDF(cabecalhoLimpo, componenteEducaDF);
+
+  if (outroNoCabecalho && !alvoNoCabecalho) {
+    await session.screenshot(`${tag.replace(/\./g, '_')}_fail_closed_cabecalho`).catch(() => {});
+    throw Object.assign(
+      new Error(
+        `DIARIO_COMPONENTE_DIVERGENTE: Bloqueio de segurança — o Diário aberto no EDUCADF ("${infoDom.tituloPrincipal || infoDom.cabecalhoConcat}") ` +
+        `pertence ao componente "${outroNoCabecalho}", divergindo da disciplina do plano "${componenteEducaDF}" ("${plano?.disciplina || componenteEducaDF}"). ` +
+        `Operação cancelada sem gravar dados.`
+      ),
+      { errorCode: 'DIARIO_COMPONENTE_DIVERGENTE' }
+    );
+  }
+
+  // 3. Confirmação positiva obrigatória quando a tela possui filtro de Componente
+  const confirmadoLombada = Boolean(
+    estadoFiltroComp?.confirmado &&
+    (!valorLombada || valorLombada.toLowerCase() === 'escolher' || componentesCorrespondemEducaDF(componenteEducaDF, valorLombada))
+  );
+
+  if (estadoFiltroComp?.existiaFiltro && !confirmadoLombada && !alvoNoCabecalho) {
+    await session.screenshot(`${tag.replace(/\./g, '_')}_fail_closed_sem_confirmacao`).catch(() => {});
+    throw Object.assign(
+      new Error(
+        `DIARIO_COMPONENTE_NAO_CONFIRMADO: Bloqueio de segurança — não foi possível confirmar que o Diário aberto ` +
+        `("${infoDom.tituloPrincipal || 'sem título'}") pertence à disciplina "${componenteEducaDF}" ("${plano?.disciplina || componenteEducaDF}"). ` +
+        `Operação abortada preventivamente.`
+      ),
+      { errorCode: 'DIARIO_COMPONENTE_NAO_CONFIRMADO' }
+    );
+  }
+
+  console.log(`[${tag}] ✅ Verificação Fail-Closed APROVADA para "${componenteEducaDF}".`);
 }
 
 // ============================================================================
@@ -1915,6 +2454,8 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
     // ── Detecta qual design de filtro está ativo ────────────────────────
     const isLombada = await aguardarBarraFiltros(page, session, 'educadf.pap');
 
+    let estadoFiltroCompPAP = { existiaFiltro: false, confirmado: false };
+
     if (isLombada) {
       // ══════════════════════════════════════════════════════════════════
       // NOVO DESIGN (2026): barra de filtros horizontal com lombada
@@ -1960,13 +2501,17 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
         await page.waitForTimeout(800);
       }
 
-      // ── Componente Curricular ─────────────────────────────────────────
-      // Pode aparecer (ou habilitar) só após a turma ser selecionada
+      // ── Componente Curricular (OBRIGATÓRIO / FAIL-CLOSED quando filtro existir) ──
       if (componenteEducaDF) {
-        await page.waitForTimeout(500);
-        const compOk = await selecionarLombada(page, 'Componente', componenteEducaDF) ||
-                       await selecionarLombada(page, 'Curricular', componenteEducaDF);
-        if (!compOk) console.warn(`[educadf.pap] ⚠️  Componente "${componenteEducaDF}" não selecionado — continuando`);
+        estadoFiltroCompPAP = await selecionarComponenteObrigatorio(
+          page,
+          plano,
+          componenteEducaDF,
+          candidatosTurma,
+          true,
+          erroPortalDetectado,
+          'educadf.pap'
+        );
       }
 
     } else {
@@ -2092,21 +2637,17 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       }
       await page.waitForTimeout(800);
 
-      // ── Componente ───────────────────────────────────────────────────
+      // ── Componente (OBRIGATÓRIO / FAIL-CLOSED quando filtro existir) ──
       if (componenteEducaDF) {
-        const placeholdersComp = ['Componente', 'Componente Curricular', 'Disciplina', 'Matéria'];
-        let compOk = false;
-        for (const ph of placeholdersComp) {
-          const exists = (await page.locator(`ng-select[placeholder="${ph}"]`).count()) > 0;
-          if (exists) {
-            console.log(`[educadf.pap] Filtro Componente encontrado com placeholder: "${ph}"`);
-            compOk = await selecionarNgSelect(page, ph, componenteEducaDF);
-            if (compOk) break;
-          }
-        }
-        if (!compOk) {
-          console.warn(`[educadf.pap] ⚠️  Componente "${componenteEducaDF}" não selecionado — continuando`);
-        }
+        estadoFiltroCompPAP = await selecionarComponenteObrigatorio(
+          page,
+          plano,
+          componenteEducaDF,
+          candidatosTurma,
+          false,
+          erroPortalDetectado,
+          'educadf.pap'
+        );
       }
     } // fim else (design antigo)
 
@@ -2304,36 +2845,24 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       await session.delay(500);
       await removerBackdrops(page);
 
-      // PASSO 8: Clicar em evento do calendário no mês (priorizando Turma + Componente + Data dentro do Bimestre na Governança)
+      // PASSO 8: Clicar em evento do calendário no mês (priorizando Turma + Componente canônico sem colisão por substring)
       const normCalP = s => String(s || '').toUpperCase()
         .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
         .replace(/[^A-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
       const turmaTknsListP = candidatosTurma.map(c => normCalP(c).split(' ').filter(t => t.length > 0)).filter(arr => arr.length > 0);
-      const compNormP  = normCalP(componenteEducaDF);
-      const compTknsP  = compNormP.split(' ').filter(t => t.length > 1);
-      const romanosReP = /\b(III|II|I|IV|V)\b/g;
-      const romCompP   = (compNormP.match(romanosReP) || []).join(',');
 
-      const matchCompP = (txt) => {
-        const n = normCalP(txt);
-        if (!n || !compNormP) return false;
-        const romEv = (n.match(romanosReP) || []).join(',');
-        if (romCompP && romEv && romCompP !== romEv) return false;
-        if (n.includes(compNormP)) return true;
-        return compTknsP.length > 0 && compTknsP.every(c => n.includes(c));
-      };
+      const matchCompP = (txt) => textoContemComponenteEducaDF(txt, componenteEducaDF);
+      const temOutroCompP = (txt) => Boolean(identificarOutroComponenteNoTexto(txt, componenteEducaDF));
       const okSoTurmaP = (txt) => {
         const n = normCalP(txt);
         return turmaTknsListP.some(tkns => tkns.every(t => n.includes(t)));
       };
-      const okTurmaCompP = (txt) => {
-        return okSoTurmaP(txt) && matchCompP(txt);
-      };
+      const okTurmaCompP = (txt) => okSoTurmaP(txt) && matchCompP(txt);
 
       const fcEvsP = page.locator('a.fc-event:not(.external-event), .fc-event:not(.external-event) a, .fc-daygrid-event:not(.external-event)');
       const totalEvsP = await fcEvsP.count().catch(() => 0);
 
-      // Tentativa 1A: Evento com Turma + Componente (e data dentro do bimestre da Governança)
+      // Tentativa 1A: Evento com Turma + Componente exato/canônico (e data dentro do bimestre da Governança)
       for (let i = 0; i < totalEvsP && !eventoClicado; i++) {
         const ev  = fcEvsP.nth(i);
         const txt = (await ev.textContent().catch(() => '')) || '';
@@ -2349,11 +2878,12 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
         } catch {}
       }
 
-      // Tentativa 1B: Evento com Componente ou Turma (e data dentro do bimestre da Governança)
+      // Tentativa 1B: Evento com Componente canônico OU Turma (NUNCA clicando em evento que mencione outro componente distinto!)
       if (!eventoClicado) {
         for (let i = 0; i < totalEvsP && !eventoClicado; i++) {
           const ev  = fcEvsP.nth(i);
           const txt = (await ev.textContent().catch(() => '')) || '';
+          if (temOutroCompP(txt) && !matchCompP(txt)) continue;
           if (!matchCompP(txt) && !okSoTurmaP(txt)) continue;
           const evDate = await ev.evaluate(el => el.closest('[data-date]')?.getAttribute('data-date') || '').catch(() => '');
           if (!verificarDataEventoNoBimestre(evDate, plano, mesTentativa)) continue;
@@ -2362,12 +2892,12 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
             await aguardarSemOverlay(page, 'pre-click-evento');
             await ev.click({ timeout: 5000 });
             eventoClicado = true;
-            console.log(`[educadf.pap] ✅ Evento [comp/turma] clicado (mês ${mesTentativa}, data=${evDate || 'n/a'}): "${txt.trim().substring(0, 60)}"`);
+            console.log(`[educadf.pap] ✅ Evento [comp/turma sem conflito] clicado (mês ${mesTentativa}, data=${evDate || 'n/a'}): "${txt.trim().substring(0, 60)}"`);
           } catch {}
         }
       }
 
-      // Tentativa 2: Playwright — primeiro fc-event que não seja legenda e respeite a janela do bimestre
+      // Tentativa 2: Playwright — primeiro fc-event real dentro do bimestre que NÃO mencione outro componente distinto
       for (const sel of FC_SELETORES) {
         if (eventoClicado) break;
         try {
@@ -2375,51 +2905,55 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
           const countSel = await locAll.count().catch(() => 0);
           for (let k = 0; k < countSel && !eventoClicado; k++) {
             const loc = locAll.nth(k);
+            const txt = (await loc.textContent().catch(() => '')) || '';
+            if (temOutroCompP(txt) && !matchCompP(txt)) continue;
             const evDate = await loc.evaluate(el => el.closest('[data-date]')?.getAttribute('data-date') || '').catch(() => '');
             if (!verificarDataEventoNoBimestre(evDate, plano, mesTentativa)) continue;
             await loc.scrollIntoViewIfNeeded().catch(() => {});
             await aguardarSemOverlay(page, 'pre-click-evento');
             await loc.click({ timeout: 5000 });
             eventoClicado = true;
-            const txt = (await loc.textContent().catch(() => '')) || '';
             console.log(`[educadf.pap] ✅ Evento clicado via "${sel}" (mês ${mesTentativa}, data=${evDate || 'n/a'}): "${txt.substring(0, 60)}"`);
           }
         } catch (err) {}
       }
 
-      // Estratégia 3: JS fallback — clica primeiro evento visível dentro da janela do bimestre (exclui legenda)
-      if (!eventoClicado) {
+      // Estratégia 3: JS fallback — somente quando o filtro de Componente já está confirmado (ou não existe na etapa)
+      if (!eventoClicado && (!estadoFiltroCompPAP.existiaFiltro || estadoFiltroCompPAP.confirmado)) {
         const periodoBimGov = plano?.governanca?.periodoBimestre || null;
-        const jsResult = await page.evaluate(({ periodoBim, mesAtual }) => {
+        const jsCandidates = await page.evaluate(({ periodoBim, mesAtual }) => {
           const mesIni = periodoBim?.dataInicio ? parseInt(periodoBim.dataInicio.slice(5, 7), 10) : 0;
           const mesFim = periodoBim?.dataFim ? parseInt(periodoBim.dataFim.slice(5, 7), 10) : 0;
           const filtrarData = !!(periodoBim?.dataInicio && periodoBim?.dataFim && mesAtual >= mesIni && mesAtual <= mesFim);
 
-          const candidatos = [...document.querySelectorAll('[class*="fc-event"]')].filter(el => {
+          return [...document.querySelectorAll('[class*="fc-event"]')].map((el, idx) => {
             const cls = el.className || '';
             if (typeof cls !== 'string' || !cls.includes('fc-event') || cls.includes('external-event') || el.offsetParent === null) {
-              return false;
+              return null;
             }
-            if (filtrarData) {
-              const dt = el.closest('[data-date]')?.getAttribute('data-date') || '';
-              if (/^\d{4}-\d{2}-\d{2}$/.test(dt) && (dt < periodoBim.dataInicio || dt > periodoBim.dataFim)) {
-                return false;
-              }
+            const dt = el.closest('[data-date]')?.getAttribute('data-date') || '';
+            if (filtrarData && /^\d{4}-\d{2}-\d{2}$/.test(dt) && (dt < periodoBim.dataInicio || dt > periodoBim.dataFim)) {
+              return null;
             }
-            return true;
-          });
-          if (!candidatos.length) return { ok: false, motivo: 'nenhum evento real visível no período' };
-          const el = candidatos[0];
-          const dt = el.closest('[data-date]')?.getAttribute('data-date') || '';
-          el.scrollIntoView({ block: 'center' });
-          el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-          return { ok: true, txt: (el.textContent || '').trim().substring(0, 60), dt };
-        }, { periodoBim: periodoBimGov, mesAtual: mesTentativa }).catch(e => ({ ok: false, motivo: e.message }));
+            el.setAttribute('data-fc-cand-idx', String(idx));
+            return { idx, txt: (el.textContent || '').trim(), dt };
+          }).filter(Boolean);
+        }, { periodoBim: periodoBimGov, mesAtual: mesTentativa }).catch(() => []);
 
-        if (jsResult.ok) {
-          eventoClicado = true;
-          console.log(`[educadf.pap] ✅ Evento clicado via JS (mês ${mesTentativa}, data=${jsResult.dt || 'n/a'}): "${jsResult.txt}"`);
-          await page.waitForTimeout(1000);
+        const escolhidoJs = jsCandidates.find(c => !(temOutroCompP(c.txt) && !matchCompP(c.txt)));
+        if (escolhidoJs) {
+          const clickedOk = await page.evaluate((idx) => {
+            const el = document.querySelector(`[data-fc-cand-idx="${idx}"]`);
+            if (!el) return false;
+            el.scrollIntoView({ block: 'center' });
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            return true;
+          }, escolhidoJs.idx).catch(() => false);
+          if (clickedOk) {
+            eventoClicado = true;
+            console.log(`[educadf.pap] ✅ Evento clicado via JS (mês ${mesTentativa}, data=${escolhidoJs.dt || 'n/a'}): "${escolhidoJs.txt.substring(0, 60)}"`);
+            await page.waitForTimeout(1000);
+          }
         }
       }
 
@@ -2439,9 +2973,10 @@ export async function exportarPAPEducaDF(session, credentials, plano) {
       );
     }
 
-    // Aguarda o diário carregar (exibe abas no topo)
+    // Aguarda o diário carregar (exibe abas no topo) e valida FAIL-CLOSED o componente do diário aberto
     await session.delay(TIMING.navigationDelay);
     await session.screenshot('pap_05_diario_aula');
+    await validarDiarioAbertoFailClosed(page, session, plano, componenteEducaDF, estadoFiltroCompPAP, 'educadf.pap');
 
     // ══════════════════════════════════════════════════════════════════════
     // PASSO 9: Clicar na aba "Registro de Procedimentos Avaliativos"
@@ -3066,6 +3601,8 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
     // ── Detecta qual design de filtro está ativo ────────────────────────
     const isLombadaN = await aguardarBarraFiltros(page, session, 'educadf.notas');
 
+    let estadoFiltroCompNotas = { existiaFiltro: false, confirmado: false };
+
     if (isLombadaN) {
       // ══════════════════════════════════════════════════════════════════
       // NOVO DESIGN (2026): barra de filtros horizontal com lombada
@@ -3098,10 +3635,15 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       }
 
       if (componenteEducaDF) {
-        await page.waitForTimeout(500);
-        const compOk = await selecionarLombada(page, 'Componente', componenteEducaDF) ||
-                       await selecionarLombada(page, 'Curricular', componenteEducaDF);
-        if (!compOk) console.warn(`[educadf.notas] ⚠️ Componente "${componenteEducaDF}" não selecionado — continuando`);
+        estadoFiltroCompNotas = await selecionarComponenteObrigatorio(
+          page,
+          plano,
+          componenteEducaDF,
+          candidatosTurmaN,
+          true,
+          null,
+          'educadf.notas'
+        );
       }
 
     } else {
@@ -3198,17 +3740,15 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       await page.waitForTimeout(800);
 
       if (componenteEducaDF) {
-        const placeholdersComp = ['Componente', 'Componente Curricular', 'Disciplina', 'Matéria'];
-        let compOk = false;
-        for (const ph of placeholdersComp) {
-          const exists = (await page.locator(`ng-select[placeholder="${ph}"]`).count()) > 0;
-          if (exists) {
-            console.log(`[educadf.notas] Filtro Componente encontrado com placeholder: "${ph}"`);
-            compOk = await selecionarNgSelect(page, ph, componenteEducaDF);
-            if (compOk) break;
-          }
-        }
-        if (!compOk) console.warn(`[educadf.notas] ⚠️ Componente "${componenteEducaDF}" não selecionado — continuando`);
+        estadoFiltroCompNotas = await selecionarComponenteObrigatorio(
+          page,
+          plano,
+          componenteEducaDF,
+          candidatosTurmaN,
+          false,
+          null,
+          'educadf.notas'
+        );
       }
     } // fim else (design antigo)
 
@@ -3291,24 +3831,15 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       `gov=${govBimLogN}): ${JSON.stringify(mesesParaTentarN)}`
     );
 
-    const compNorm  = normStr(mapearDisciplina(plano.disciplina, plano.disciplinaOficial));
-    const compTkns  = compNorm.split(' ').filter(t => t.length > 1);
-    const romanosRe = /\b(III|II|I|IV|V)\b/g;
-    const romComp   = (compNorm.match(romanosRe) || []).join(',');
     const bimNum    = String(plano.bimestre || '').replace(/\D/g, '');
 
     const okSoTurma = txt => {
       const n = normStr(txt);
       return turmaTknsListN.some(tkns => tkns.every(t => n.includes(t)));
     };
-    const okTurmaComp  = txt => {
-      if (!okSoTurma(txt)) return false;
-      const n = normStr(txt);
-      const romEv = (n.match(romanosRe) || []).join(',');
-      if (romComp && romEv && romComp !== romEv) return false;
-      if (n.includes(compNorm)) return true;
-      return compTkns.length > 0 && compTkns.every(c => n.includes(c));
-    };
+    const matchCompN   = txt => textoContemComponenteEducaDF(txt, componenteEducaDF);
+    const temOutroCompN = txt => Boolean(identificarOutroComponenteNoTexto(txt, componenteEducaDF));
+    const okTurmaComp  = txt => okSoTurma(txt) && matchCompN(txt);
 
     let eventoClicado = false;
 
@@ -3365,11 +3896,11 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
       await session.delay(800);
       await removerBackdrops(page);
 
-      // PASSO 5: Clicar num evento do calendário (respeitando a janela de datas do bimestre na Governança)
+      // PASSO 5: Clicar num evento do calendário (respeitando a janela de datas do bimestre e NUNCA abrindo componente conflitante)
       const fcEvs = page.locator('a.fc-event:not(.external-event), .fc-event:not(.external-event) a, .fc-daygrid-event:not(.external-event)');
       const total = await fcEvs.count();
 
-      // Tentativa 1: turma + componente + data dentro do bimestre
+      // Tentativa 1: turma + componente canônico + data dentro do bimestre
       for (let i = 0; i < total && !eventoClicado; i++) {
         const ev  = fcEvs.nth(i);
         const txt = (await ev.textContent().catch(() => '')) || '';
@@ -3383,33 +3914,35 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
         } catch {}
       }
 
-      // Tentativa 2: só turma + data dentro do bimestre
+      // Tentativa 2: só turma (ou só componente canônico) + data dentro do bimestre — RECUSA eventos que mencionem outro componente!
       if (!eventoClicado) {
         for (let i = 0; i < total && !eventoClicado; i++) {
           const ev  = fcEvs.nth(i);
           const txt = (await ev.textContent().catch(() => '')) || '';
-          if (!okSoTurma(txt)) continue;
+          if (temOutroCompN(txt) && !matchCompN(txt)) continue;
+          if (!okSoTurma(txt) && !matchCompN(txt)) continue;
           const evDate = await ev.evaluate(el => el.closest('[data-date]')?.getAttribute('data-date') || '').catch(() => '');
           if (!verificarDataEventoNoBimestre(evDate, plano, mesTent)) continue;
           try {
             await ev.scrollIntoViewIfNeeded().catch(() => {});
             await ev.click({ timeout: 10000 }); eventoClicado = true;
-            console.log(`[educadf.notas] ✅ Evento [só turma] clicado (mês ${mesTent}, data=${evDate || 'n/a'}): "${txt.substring(0,80)}"`);
+            console.log(`[educadf.notas] ✅ Evento [turma/comp sem conflito] clicado (mês ${mesTent}, data=${evDate || 'n/a'}): "${txt.substring(0,80)}"`);
           } catch {}
         }
       }
 
-      // Tentativa 3: primeiro evento visível dentro da janela do bimestre
-      if (!eventoClicado && total > 0) {
+      // Tentativa 3: primeiro evento visível dentro da janela do bimestre que NÃO mencione outro componente (só se filtro Componente foi confirmado)
+      if (!eventoClicado && total > 0 && (!estadoFiltroCompNotas.existiaFiltro || estadoFiltroCompNotas.confirmado)) {
         for (let i = 0; i < total && !eventoClicado; i++) {
           const ev  = fcEvs.nth(i);
+          const txt = (await ev.textContent().catch(() => '')) || '';
+          if (temOutroCompN(txt) && !matchCompN(txt)) continue;
           const evDate = await ev.evaluate(el => el.closest('[data-date]')?.getAttribute('data-date') || '').catch(() => '');
           if (!verificarDataEventoNoBimestre(evDate, plano, mesTent)) continue;
           try {
-            const txt = (await ev.textContent().catch(() => '')) || '';
             await ev.scrollIntoViewIfNeeded().catch(() => {});
             await ev.click({ timeout: 10000 }); eventoClicado = true;
-            console.log(`[educadf.notas] ✅ Evento [fallback-primeiro] clicado (mês ${mesTent}, data=${evDate || 'n/a'}): "${txt.substring(0,80)}"`);
+            console.log(`[educadf.notas] ✅ Evento [fallback-sem-conflito] clicado (mês ${mesTent}, data=${evDate || 'n/a'}): "${txt.substring(0,80)}"`);
           } catch {}
         }
       }
@@ -3424,13 +3957,14 @@ export async function exportarNotasEducaDF(session, credenciais, plano) {
 
     if (!eventoClicado) {
       throw new Error(
-        `Nenhum evento encontrado no calendário EDUCADF para a turma "${plano.turmas}". ` +
-        `Verifique se o professor já realizou lançamentos de aulas para essa turma no ${bimNumNav}º Bimestre.`
+        `Nenhum evento encontrado no calendário EDUCADF para a turma "${plano.turmas}" e componente "${componenteEducaDF}". ` +
+        `Verifique se o professor já realizou lançamentos de aulas para essa disciplina no ${bimNumNav}º Bimestre.`
       );
     }
 
     await session.delay(TIMING.navigationDelay);
     await session.screenshot('notas_05_diario');
+    await validarDiarioAbertoFailClosed(page, session, plano, componenteEducaDF, estadoFiltroCompNotas, 'educadf.notas');
 
     // PASSO 6: Aba "Registro de Procedimentos Avaliativos"
     console.log('[educadf.notas] 6/7 Abrindo aba Registro de Procedimentos Avaliativos...');

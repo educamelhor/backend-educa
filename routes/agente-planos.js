@@ -320,9 +320,20 @@ const DELAY_RETRY_PORTAL_MS = [15_000, 30_000, 60_000];
 const CODIGOS_RETRY = ['PORTAL_INDISPONIVEL', 'PORTAL_TIMEOUT', 'TIMEOUT_LOGIN', 'LOGIN_TIMEOUT'];
 const RE_MSG_RETRY = /net::ERR_|ERR_CONNECTION|ECONNRESET|ETIMEDOUT|Timeout \d+ms exceeded|portal pode estar lento|indispon[ií]vel|congestionad/i;
 
+const CODIGOS_NAO_RETENTAR = [
+  'INVALID_CREDENTIALS',
+  'COMPONENTE_NAO_ENCONTRADO',
+  'DIARIO_COMPONENTE_DIVERGENTE',
+  'DIARIO_COMPONENTE_NAO_CONFIRMADO',
+  'PROFESSOR_NAO_VINCULADO',
+  'DIARIO_FECHADO',
+  'ESTRUTURA_DIARIO',
+  'CONFIG_ESCOLA_AUSENTE',
+];
+
 function deveRetentar(resultado) {
   if (!resultado || resultado.ok) return false;
-  if (resultado.errorCode === 'INVALID_CREDENTIALS') return false;
+  if (CODIGOS_NAO_RETENTAR.includes(resultado.errorCode)) return false;
   return CODIGOS_RETRY.includes(resultado.errorCode) || RE_MSG_RETRY.test(String(resultado.message || ''));
 }
 
@@ -513,7 +524,7 @@ router.post('/:id/exportar-estrutura', async (req, res) => {
       `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
        FROM disciplinas d
        LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
-       WHERE d.nome = ? AND d.escola_id = ?
+       WHERE TRIM(d.nome) = TRIM(?) AND d.escola_id = ?
        ORDER BY (d.mesclada_em IS NULL) DESC, (TRIM(COALESCE(d.nome_oficial, '')) <> '') DESC, d.id DESC
        LIMIT 1`,
       [plano.disciplina, escolaId]
@@ -823,7 +834,7 @@ router.post('/:id/exportar-notas', async (req, res) => {
       `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
        FROM disciplinas d
        LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
-       WHERE d.nome = ? AND d.escola_id = ?
+       WHERE TRIM(d.nome) = TRIM(?) AND d.escola_id = ?
        ORDER BY (d.mesclada_em IS NULL) DESC, (TRIM(COALESCE(d.nome_oficial, '')) <> '') DESC, d.id DESC
        LIMIT 1`,
       [plano.disciplina, escolaId]
