@@ -5,8 +5,15 @@
 // - Respeita anualidade das turmas (turmas.regime <> 'semestral' -> semestre = 0 ANUAL),
 //   evitando saldo negativo (-30 aulas) no 2º Semestre do módulo Modulação
 // - Contorna armadilha do MySQL em UNIQUE KEY com etapa_id NULL (NULL != NULL)
-// - Auto-reparo idempotente de vínculos fragmentados em substituições já realizadas
+// - Versionado por `ano_letivo` (isolando 2026 e 2027 sem fusão indevida no boot)
 // ============================================================================
+
+import { getAnoLetivoAtual } from "./vigenciaHorariosHelper.js";
+
+function normAnoLetivo(ano) {
+  const n = Number(ano);
+  return Number.isInteger(n) && n >= 2020 && n <= 2100 ? n : getAnoLetivoAtual();
+}
 
 function normTurnoKey(turno) {
   return String(turno || "MATUTINO").trim().toLowerCase();
@@ -44,11 +51,12 @@ function somarValoresMapa(mapa) {
  */
 export async function upsertVinculoConsolidado(
   conn,
-  { escolaId, professorId, turno, disciplinaId, etapaId = null, aulas = 0, semestre = 0 }
+  { escolaId, professorId, turno, disciplinaId, etapaId = null, aulas = 0, semestre = 0, anoLetivo = null }
 ) {
   const escId = Number(escolaId);
   const profId = Number(professorId);
   const discId = Number(disciplinaId);
+  const anoVal = normAnoLetivo(anoLetivo);
   const turnoUpper = normTurnoUpper(turno);
   const turnoKey = normTurnoKey(turno);
   const semVal = Number(semestre) || 0;
@@ -60,22 +68,23 @@ export async function upsertVinculoConsolidado(
        FROM professor_vinculos
       WHERE professor_id = ?
         AND escola_id = ?
+        AND ano_letivo = ?
         AND disciplina_id = ?
         AND LOWER(TRIM(turno)) = ?
         AND COALESCE(semestre, 0) = ?
         AND (etapa_id <=> ?)
       ORDER BY id ASC
       FOR UPDATE`,
-    [profId, escId, discId, turnoKey, semVal, etapaVal]
+    [profId, escId, anoVal, discId, turnoKey, semVal, etapaVal]
   );
 
   if (existentes.length >= 1) {
     const keepId = existentes[0].id;
     await conn.query(
       `UPDATE professor_vinculos
-          SET turno = ?, aulas = ?, semestre = ?, status = 'ativo'
+          SET turno = ?, aulas = ?, semestre = ?, ano_letivo = ?, status = 'ativo'
         WHERE id = ? AND escola_id = ?`,
-      [turnoUpper, aulasVal, semVal, keepId, escId]
+      [turnoUpper, aulasVal, semVal, anoVal, keepId, escId]
     );
 
     if (existentes.length > 1) {
@@ -92,9 +101,9 @@ export async function upsertVinculoConsolidado(
 
   const [ins] = await conn.query(
     `INSERT INTO professor_vinculos
-       (professor_id, escola_id, turno, disciplina_id, etapa_id, aulas, semestre, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'ativo')`,
-    [profId, escId, turnoUpper, discId, etapaVal, aulasVal, semVal]
+       (professor_id, escola_id, ano_letivo, turno, disciplina_id, etapa_id, aulas, semestre, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ativo')`,
+    [profId, escId, anoVal, turnoUpper, discId, etapaVal, aulasVal, semVal]
   );
 
   return { id: ins?.insertId || null, updated: false, consolidatedDuplicates: 0 };
@@ -121,19 +130,23 @@ export async function sincronizarVinculosSubstituicao(
     professorDestinoId,
     modulacoesTransferidas = [],
     agrupamentosTransferidos = [],
+    anoLetivo = null,
   }
 ) {
   const escId = Number(escolaId);
   const origemId = Number(professorOrigemId);
   const destinoId = Number(professorDestinoId);
+  const anoVal = normAnoLetivo(
+    anoLetivo || modulacoesTransferidas?.[0]?.ano || agrupamentosTransferidos?.[0]?.ano_letivo
+  );
 
-  // 1. Consultar vínculos originais do titular para respeitar anualidade em escolas semestrais (FGB)
+  // 1. Consultar vínculos originais do titular no mesmo ano_letivo para respeitar anualidade em escolas semestrais (FGB)
   const [vinculosOrigem] = await conn
     .query(
       `SELECT turno, disciplina_id, aulas, COALESCE(semestre, 0) AS semestre
          FROM professor_vinculos
-        WHERE professor_id = ? AND escola_id = ?`,
-      [origemId, escId]
+        WHERE professor_id = ? AND escola_id = ? AND ano_letivo = ?`,
+      [origemId, escId, anoVal]
     )
     .catch(() => [[]]);
 
@@ -309,8 +322,9 @@ export async function sincronizarVinculosSubstituicao(
           WHERE m.escola_id = ?
             AND m.professor_id = ?
             AND m.disciplina_id = ?
+            AND CAST(t.ano AS UNSIGNED) = ?
             AND LOWER(TRIM(t.turno)) = ?`,
-        [escId, destinoId, bucket.disciplinaId, bucket.turnoKey]
+        [escId, destinoId, bucket.disciplinaId, anoVal, bucket.turnoKey]
       )
       .catch(() => [[]]);
 
@@ -341,17 +355,18 @@ export async function sincronizarVinculosSubstituicao(
         ? somarValoresMapa(destSem2)
         : Math.max(somarValoresMapa(destSem1), somarValoresMapa(destSem2));
 
-    // 3.2 Vínculos já existentes no substituto para (turnoKey, disciplinaId)
+    // 3.2 Vínculos já existentes no substituto para (anoVal, turnoKey, disciplinaId)
     const [vincDestinoRows] = await conn.query(
       `SELECT id, turno, aulas, COALESCE(semestre, 0) AS semestre, etapa_id
          FROM professor_vinculos
         WHERE professor_id = ?
           AND escola_id = ?
+          AND ano_letivo = ?
           AND disciplina_id = ?
           AND LOWER(TRIM(turno)) = ?
         ORDER BY id ASC
         FOR UPDATE`,
-      [destinoId, escId, bucket.disciplinaId, bucket.turnoKey]
+      [destinoId, escId, anoVal, bucket.disciplinaId, bucket.turnoKey]
     );
 
     let semAlvo = bucket.semestre;
@@ -404,9 +419,9 @@ export async function sincronizarVinculosSubstituicao(
     } else {
       await conn.query(
         `INSERT INTO professor_vinculos
-           (professor_id, escola_id, turno, disciplina_id, aulas, semestre, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'ativo')`,
-        [destinoId, escId, bucket.turnoUpper, bucket.disciplinaId, novoTotalAulas, semAlvo]
+           (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'ativo')`,
+        [destinoId, escId, anoVal, bucket.turnoUpper, bucket.disciplinaId, novoTotalAulas, semAlvo]
       );
     }
 
@@ -453,22 +468,23 @@ export async function sincronizarVinculosSubstituicao(
 export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
   let conn;
   try {
-    // Pré-checagem leve sem transação para não gerar overhead em boots subsequentes
+    // Pré-checagem leve sem transação (estritamente agrupada por ano_letivo para NUNCA fundir 2026 com 2027)
     const [dupGroups] = await pool.query(
-      `SELECT escola_id, professor_id, LOWER(TRIM(turno)) AS turno_key, disciplina_id
+      `SELECT escola_id, professor_id, ano_letivo, LOWER(TRIM(turno)) AS turno_key, disciplina_id
          FROM professor_vinculos
-        GROUP BY escola_id, professor_id, LOWER(TRIM(turno)), disciplina_id, COALESCE(etapa_id, 0), COALESCE(semestre, 0)
+        GROUP BY escola_id, professor_id, ano_letivo, LOWER(TRIM(turno)), disciplina_id, COALESCE(etapa_id, 0), COALESCE(semestre, 0)
        HAVING COUNT(*) > 1`
     );
 
     let subAnualDesalinhados = [];
     try {
       const [subRows] = await pool.query(
-        `SELECT DISTINCT pv.escola_id, pv.professor_id, LOWER(TRIM(pv.turno)) AS turno_key, pv.disciplina_id
+        `SELECT DISTINCT pv.escola_id, pv.professor_id, pv.ano_letivo, LOWER(TRIM(pv.turno)) AS turno_key, pv.disciplina_id
            FROM professor_vinculos pv
            JOIN grade_substituicoes_historico gsh
              ON gsh.escola_id = pv.escola_id
             AND gsh.professor_substituto_id = pv.professor_id
+            AND gsh.ano_letivo = pv.ano_letivo
           WHERE pv.semestre IN (1, 2)
             AND EXISTS (
               SELECT 1
@@ -477,6 +493,7 @@ export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
                WHERE m.escola_id = pv.escola_id
                  AND m.professor_id = pv.professor_id
                  AND m.disciplina_id = pv.disciplina_id
+                 AND CAST(t.ano AS UNSIGNED) = pv.ano_letivo
                  AND LOWER(TRIM(t.turno)) = LOWER(TRIM(pv.turno))
                  AND LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
             )
@@ -487,6 +504,7 @@ export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
                WHERE ms.escola_id = pv.escola_id
                  AND ms.professor_id = pv.professor_id
                  AND ms.disciplina_id = pv.disciplina_id
+                 AND CAST(ts.ano AS UNSIGNED) = pv.ano_letivo
                  AND LOWER(TRIM(ts.turno)) = LOWER(TRIM(pv.turno))
                  AND LOWER(COALESCE(ts.regime, 'anual')) = 'semestral'
             )`
@@ -498,10 +516,12 @@ export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
 
     const alvosMap = new Map();
     for (const r of [...(dupGroups || []), ...subAnualDesalinhados]) {
-      const key = `${r.escola_id}|${r.professor_id}|${r.turno_key}|${r.disciplina_id}`;
+      const anoAlvo = normAnoLetivo(r.ano_letivo);
+      const key = `${r.escola_id}|${r.professor_id}|${anoAlvo}|${r.turno_key}|${r.disciplina_id}`;
       alvosMap.set(key, {
         escolaId: Number(r.escola_id),
         professorId: Number(r.professor_id),
+        anoLetivo: anoAlvo,
         turnoKey: String(r.turno_key || "").trim().toLowerCase(),
         disciplinaId: Number(r.disciplina_id),
       });
@@ -521,11 +541,12 @@ export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
            FROM professor_vinculos
           WHERE escola_id = ?
             AND professor_id = ?
+            AND ano_letivo = ?
             AND disciplina_id = ?
             AND LOWER(TRIM(turno)) = ?
           ORDER BY id ASC
           FOR UPDATE`,
-        [alvo.escolaId, alvo.professorId, alvo.disciplinaId, alvo.turnoKey]
+        [alvo.escolaId, alvo.professorId, alvo.anoLetivo, alvo.disciplinaId, alvo.turnoKey]
       );
 
       if (!pvRows.length) continue;
@@ -546,8 +567,9 @@ export async function reconciliarVinculosFragmentadosSubstituicao(pool) {
           WHERE m.escola_id = ?
             AND m.professor_id = ?
             AND m.disciplina_id = ?
+            AND CAST(t.ano AS UNSIGNED) = ?
             AND LOWER(TRIM(t.turno)) = ?`,
-        [alvo.escolaId, alvo.professorId, alvo.disciplinaId, alvo.turnoKey]
+        [alvo.escolaId, alvo.professorId, alvo.disciplinaId, alvo.anoLetivo, alvo.turnoKey]
       );
 
       let qtdAnuais = 0;

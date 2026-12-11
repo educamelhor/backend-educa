@@ -1,6 +1,8 @@
 // preferencias.js
 import express from "express";
 import pool from "../db.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 
 const router = express.Router();
 
@@ -25,11 +27,12 @@ async function validarProfessorDaEscola(req, professorId) {
   return { ok: true, escolaId };
 }
 
-// GET /api/preferencias?professor_id=12&turno=Matutino
+// GET /api/preferencias?professor_id=12&turno=Matutino&ano_letivo=2027
 router.get("/", async (req, res) => {
   try {
     const professor_id = Number(req.query.professor_id || 0);
     const turno = norm(req.query.turno || "");
+    const ano_letivo = normalizarAnoLetivoParam(req.query.ano_letivo ?? req.query.ano, getAnoLetivoAtual());
     if (!professor_id || !turno) {
       return res.status(400).json({ error: "professor_id e turno são obrigatórios" });
     }
@@ -40,19 +43,20 @@ router.get("/", async (req, res) => {
     }
 
     const [rows] = await pool.query(
-      `SELECT professor_id, turno,
+      `SELECT professor_id, ano_letivo, turno,
               prefere_aula_dupla, prefere_aula_unica,
               evitar_janela_interna, janela_no_inicio_ok, janela_no_fim_ok,
               max_slots_mesma_turma_dia,
               COALESCE(JSON_EXTRACT(regras_json, '$'), JSON_OBJECT()) AS regras_json
          FROM grade_preferencias_professor
-        WHERE professor_id = ? AND turno = ?`,
-      [professor_id, turno]
+        WHERE professor_id = ? AND turno = ? AND ano_letivo = ?`,
+      [professor_id, turno, ano_letivo]
     );
 
     // Defaults se não houver registro
     const base = {
       professor_id,
+      ano_letivo,
       turno,
       prefere_aula_dupla: 0,
       prefere_aula_unica: 0,
@@ -100,6 +104,7 @@ router.post("/upsert", async (req, res) => {
     const body = req.body || {};
     const professor_id = Number(body.professor_id || 0);
     const turno = norm(body.turno || "");
+    const ano_letivo = normalizarAnoLetivoParam(body.ano_letivo ?? body.ano ?? req.query?.ano_letivo, getAnoLetivoAtual());
 
     if (!professor_id || !turno) {
       return res.status(400).json({ ok: false, error: "professor_id e turno são obrigatórios" });
@@ -125,12 +130,12 @@ router.post("/upsert", async (req, res) => {
     await pool.query(
       `
       INSERT INTO grade_preferencias_professor (
-        professor_id, turno,
+        professor_id, ano_letivo, turno,
         prefere_aula_dupla, prefere_aula_unica,
         evitar_janela_interna, janela_no_inicio_ok, janela_no_fim_ok,
         max_slots_mesma_turma_dia, regras_json
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON))
       ON DUPLICATE KEY UPDATE
         prefere_aula_dupla = VALUES(prefere_aula_dupla),
         prefere_aula_unica = VALUES(prefere_aula_unica),
@@ -142,6 +147,7 @@ router.post("/upsert", async (req, res) => {
       `,
       [
         professor_id,
+        ano_letivo,
         turno,
         prefere_aula_dupla,
         prefere_aula_unica,
@@ -153,7 +159,7 @@ router.post("/upsert", async (req, res) => {
       ]
     );
 
-    res.json({ ok: true });
+    res.json({ ok: true, ano_letivo });
   } catch (e) {
     console.error("POST /api/preferencias/upsert erro:", e);
     res.status(500).json({ ok: false, error: "Falha ao salvar preferências" });

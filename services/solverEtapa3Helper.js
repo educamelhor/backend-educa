@@ -480,9 +480,12 @@ export async function fetchRestricoesInterTurnosPorCpf(
     diasSemana = [1, 2, 3, 4, 5],
     periodosPorDia = 5,
     regrasGerais = {},
+    anoLetivo = null,
   }
 ) {
   const tAtual = normTurnoKey(turnoNorm);
+  const anoNum = Number(anoLetivo);
+  const anoFiltro = Number.isInteger(anoNum) && anoNum >= 2020 && anoNum <= 2100 ? anoNum : null;
   const regras = normalizarRegrasInterturno(regrasGerais);
   const targetProfIds = Array.from(new Set((profIds || []).map(Number).filter((n) => n > 0)));
 
@@ -546,16 +549,22 @@ export async function fetchRestricoesInterTurnosPorCpf(
 
     if (todosIdsEquivalentes.size === 0) return emptyResult;
 
-    // 2) Busca grades ativas (`rascunho` ou `publicado`) nos OUTROS turnos da escola
+    // 2) Busca grades ativas (`rascunho` ou `publicado`) nos OUTROS turnos da escola (isoladas por ano_letivo)
+    const paramsOutros = [Number(escolaId), tAtual];
+    let whereAnoOutros = "";
+    if (anoFiltro) {
+      whereAnoOutros = " AND gr.ano_letivo = ?";
+      paramsOutros.push(anoFiltro);
+    }
     const [resultadosOutros] = await pool.query(
       `SELECT gr.id, LOWER(gr.turno) AS turno, gr.status,
               (SELECT COUNT(*) FROM grade_slot gs0 WHERE gs0.resultado_id = gr.id) AS total_slots
          FROM grade_resultado gr
         WHERE gr.escola_id = ?
-          AND LOWER(gr.turno) <> ?
+          AND LOWER(gr.turno) <> ?${whereAnoOutros}
           AND gr.status IN ('rascunho', 'publicado')
         ORDER BY FIELD(gr.status, 'rascunho', 'publicado'), gr.id DESC`,
-      [Number(escolaId), tAtual]
+      paramsOutros
     );
 
     // Escolhe 1 grade ativa por outro turno (prioriza `rascunho` com slots > 0; senão `publicado` com slots > 0)
@@ -862,10 +871,12 @@ export async function ensureGradeSlotMultiTurmaSupport(conn) {
  * compartilhar o mesmo professor simultaneamente no turno (via `blocos_simultaneos`
  * ou `agrupamentos` ativos).
  */
-export async function carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm) {
+export async function carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm, anoLetivo = null) {
   const pares = new Set();
   if (!conn || !escolaId) return pares;
   const tKey = normTurnoKey(turnoNorm);
+  const anoNum = Number(anoLetivo);
+  const anoFiltro = Number.isInteger(anoNum) && anoNum >= 2020 && anoNum <= 2100 ? anoNum : null;
 
   const registrarGrupoTurmas = (turmaIds = []) => {
     const ids = Array.from(new Set(turmaIds.map(Number).filter((n) => n > 0))).sort((a, b) => a - b);
@@ -877,10 +888,15 @@ export async function carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoN
   };
 
   try {
-    const [[cfgRow]] = await conn.query(
-      `SELECT periodos FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1`,
-      [Number(escolaId)]
-    );
+    const [[cfgRow]] = anoFiltro
+      ? await conn.query(
+          `SELECT periodos FROM escola_configuracao_grade WHERE escola_id = ? AND ano_letivo = ? LIMIT 1`,
+          [Number(escolaId), anoFiltro]
+        )
+      : await conn.query(
+          `SELECT periodos FROM escola_configuracao_grade WHERE escola_id = ? ORDER BY ano_letivo DESC LIMIT 1`,
+          [Number(escolaId)]
+        );
     if (cfgRow?.periodos) {
       const parsed = typeof cfgRow.periodos === "string" ? JSON.parse(cfgRow.periodos) : cfgRow.periodos;
       const blocosCfg = parsed?._regras_gerais?.blocos_simultaneos;
@@ -901,15 +917,22 @@ export async function carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoN
   }
 
   try {
+    const paramsAgr = [Number(escolaId)];
+    let whereAnoAgr = "";
+    if (anoFiltro) {
+      whereAnoAgr = " AND g.ano_letivo = ?";
+      paramsAgr.push(anoFiltro);
+    }
+    paramsAgr.push(tKey, tKey);
     const [agrRows] = await conn.query(
       `SELECT g.id, GROUP_CONCAT(DISTINCT aa.turma_origem_id) AS turmas_csv
          FROM agrupamentos g
          JOIN agrupamento_alunos aa ON aa.agrupamento_id = g.id AND aa.ativo = 1
-        WHERE g.escola_id = ?
+        WHERE g.escola_id = ?${whereAnoAgr}
           AND COALESCE(g.status, 'ATIVO') <> 'ENCERRADO'
           AND (? = '' OR LOWER(g.turno) = ?)
         GROUP BY g.id`,
-      [Number(escolaId), tKey, tKey]
+      paramsAgr
     );
     for (const r of agrRows || []) {
       if (!r?.turmas_csv) continue;

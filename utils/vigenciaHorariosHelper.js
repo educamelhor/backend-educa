@@ -56,10 +56,12 @@ export async function resolverVigenciaLetiva(escolaId, semestreExplicito = null,
     Number.isInteger(anoExpNum) && anoExpNum >= 2020 && anoExpNum <= 2100
       ? anoExpNum
       : getAnoLetivoAtual();
+  const anoAtualRef = getAnoLetivoAtual();
+  const ehAnoFuturo = anoLetivo > anoAtualRef;
   const hojeIso = new Date().toISOString().slice(0, 10);
 
-  let semestreAtual = getSemestrePadraoCalendario();
-  let bimestreAtual = getBimestrePadraoCalendario();
+  let semestreAtual = ehAnoFuturo ? 1 : getSemestrePadraoCalendario();
+  let bimestreAtual = ehAnoFuturo ? 1 : getBimestrePadraoCalendario();
   let origem = "calendario_padrao";
   let periodoSemestre = null;
   let periodoBimestre = null;
@@ -269,8 +271,8 @@ export async function resolverHorariosReaisPorTurno(escolaId, anoLetivo = null, 
               TIME_FORMAT(hora_fim, '%H:%i') AS fim
          FROM grade_base
         WHERE escola_id = ?
-        ORDER BY turno ASC, dia_semana ASC, periodo_ordem ASC`,
-      [Number(escolaId)]
+        ORDER BY (COALESCE(ano_letivo, 0) = ?) DESC, COALESCE(ano_letivo, 0) DESC, turno ASC, dia_semana ASC, periodo_ordem ASC`,
+      [Number(escolaId), anoAlvo]
     );
 
     for (const gb of gbRows || []) {

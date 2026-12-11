@@ -21,13 +21,24 @@ function anoLetivoPadrao() {
   return mes <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
 }
 
-// CASE reutilizável — classifica série pelo nome da turma
+// CASE reutilizável — classifica série pela taxonomia canônica (serie_ordem / serie / nome)
 const CASE_SERIE = `CASE
-  WHEN t.nome LIKE '6%' THEN '6\xba Ano'
-  WHEN t.nome LIKE '7%' THEN '7\xba Ano'
-  WHEN t.nome LIKE '8%' THEN '8\xba Ano'
-  WHEN t.nome LIKE '9%' THEN '9\xba Ano'
-  ELSE 'Outra'
+  WHEN t.serie_ordem = 1 THEN '1\xba Per\xedodo'
+  WHEN t.serie_ordem = 2 THEN '2\xba Per\xedodo'
+  WHEN t.serie_ordem = 11 THEN '1\xba Ano'
+  WHEN t.serie_ordem = 12 THEN '2\xba Ano'
+  WHEN t.serie_ordem = 13 THEN '3\xba Ano'
+  WHEN t.serie_ordem = 14 THEN '4\xba Ano'
+  WHEN t.serie_ordem = 15 THEN '5\xba Ano'
+  WHEN t.serie_ordem = 16 OR t.nome LIKE '6%' THEN '6\xba Ano'
+  WHEN t.serie_ordem = 17 OR t.nome LIKE '7%' THEN '7\xba Ano'
+  WHEN t.serie_ordem = 18 OR t.nome LIKE '8%' THEN '8\xba Ano'
+  WHEN t.serie_ordem = 19 OR t.nome LIKE '9%' THEN '9\xba Ano'
+  WHEN t.serie_ordem = 21 OR UPPER(COALESCE(t.serie, '')) LIKE '1%S%RIE%' THEN '1\xaa S\xe9rie'
+  WHEN t.serie_ordem = 22 OR UPPER(COALESCE(t.serie, '')) LIKE '2%S%RIE%' THEN '2\xaa S\xe9rie'
+  WHEN t.serie_ordem = 23 OR UPPER(COALESCE(t.serie, '')) LIKE '3%S%RIE%' THEN '3\xaa S\xe9rie'
+  WHEN t.serie_ordem BETWEEN 31 AND 39 OR UPPER(COALESCE(t.etapa, '')) LIKE '%EJA%' THEN 'EJA'
+  ELSE COALESCE(NULLIF(TRIM(t.serie), ''), 'Outra')
 END`;
 
 // ============================================================================
@@ -64,11 +75,22 @@ router.get('/sintetico-matriculas', async (req, res) => {
       ) AS sub
       ORDER BY
         CASE serie
-          WHEN '6\xba Ano' THEN 1
-          WHEN '7\xba Ano' THEN 2
-          WHEN '8\xba Ano' THEN 3
-          WHEN '9\xba Ano' THEN 4
-          ELSE 5
+          WHEN '1\xba Per\xedodo' THEN 1
+          WHEN '2\xba Per\xedodo' THEN 2
+          WHEN '1\xba Ano' THEN 11
+          WHEN '2\xba Ano' THEN 12
+          WHEN '3\xba Ano' THEN 13
+          WHEN '4\xba Ano' THEN 14
+          WHEN '5\xba Ano' THEN 15
+          WHEN '6\xba Ano' THEN 16
+          WHEN '7\xba Ano' THEN 17
+          WHEN '8\xba Ano' THEN 18
+          WHEN '9\xba Ano' THEN 19
+          WHEN '1\xaa S\xe9rie' THEN 21
+          WHEN '2\xaa S\xe9rie' THEN 22
+          WHEN '3\xaa S\xe9rie' THEN 23
+          WHEN 'EJA' THEN 31
+          ELSE 99
         END,
         turno
     `;
@@ -444,6 +466,7 @@ router.get('/acompanhamento-notas', async (req, res) => {
                 AND pv0.disciplina_id = m.disciplina_id
                 AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                 AND pv0.escola_id = p.escola_id
+                AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
                 AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
             )
             AND NOT EXISTS (
@@ -452,6 +475,7 @@ router.get('/acompanhamento-notas', async (req, res) => {
                 AND pvs.disciplina_id = m.disciplina_id
                 AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                 AND pvs.escola_id = p.escola_id
+                AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
                 AND pvs.semestre IN (1, 2)
             )
             AND (

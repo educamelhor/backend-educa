@@ -26,7 +26,9 @@ import {
 import {
   resolverVigenciaLetiva,
   resolverHorariosReaisPorTurno,
+  getAnoLetivoAtual,
 } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 import {
   ensureGradeSlotMultiTurmaSupport,
   carregarParesTurmasUnidasPermitidas,
@@ -47,7 +49,7 @@ function requireEscola(req, res, next) {
 // POST /api/grade/rascunho
 router.post("/rascunho", requireEscola, async (req, res) => {
   try {
-    const { turno, turma_ids, turmaIds, slots } = req.body || {};
+    const { turno, turma_ids, turmaIds, slots, ano_letivo, ano, ano_ref } = req.body || {};
     const ids = Array.isArray(turmaIds) ? turmaIds : Array.isArray(turma_ids) ? turma_ids : [];
     if (!turno) return res.status(400).json({ error: "turno obrigatório." });
     if (!ids.length) return res.status(400).json({ error: "Informe turma_ids (mínimo 1)" });
@@ -58,6 +60,7 @@ router.post("/rascunho", requireEscola, async (req, res) => {
       turno,
       turmas: ids,
       slots,
+      ano_letivo: ano_letivo ?? ano ?? ano_ref ?? req.query?.ano_letivo ?? null,
     });
     return res.json({ ok: true, ...out });
   } catch (e) {
@@ -70,12 +73,13 @@ router.post("/rascunho", requireEscola, async (req, res) => {
   }
 });
 
-// GET /api/grade/rascunho?turno=Matutino
+// GET /api/grade/rascunho?turno=Matutino&ano_letivo=2027
 router.get("/rascunho", requireEscola, async (req, res) => {
   try {
     const turno = String(req.query.turno || "");
     if (!turno) return res.status(400).json({ error: "turno obrigatório." });
-    const data = await getRascunhoByTurno(pool, { escolaId: req.escolaId, turno });
+    const ano_letivo = req.query.ano_letivo ?? req.query.ano ?? req.query.ano_ref ?? null;
+    const data = await getRascunhoByTurno(pool, { escolaId: req.escolaId, turno, ano_letivo });
     if (!data) return res.json({ ok: true, resultado: null, slots: [] });
     return res.json({ ok: true, ...data });
   } catch (e) {
@@ -87,13 +91,19 @@ router.get("/rascunho", requireEscola, async (req, res) => {
 // POST /api/grade/publicar
 router.post("/publicar", requireEscola, async (req, res) => {
   try {
-    const { turno, descricao } = req.body || {};
+    const { turno, descricao, ano_letivo, ano, ano_ref } = req.body || {};
     if (!turno) return res.status(400).json({ error: "turno obrigatório." });
     const usuario = {
       id: req.user?.id || req.user?.usuario_id || null,
       nome: req.user?.nome || req.user?.name || req.user?.email || null,
     };
-    const out = await publicarRascunho(pool, { escolaId: req.escolaId, turno, descricao, usuario });
+    const out = await publicarRascunho(pool, {
+      escolaId: req.escolaId,
+      turno,
+      descricao,
+      usuario,
+      ano_letivo: ano_letivo ?? ano ?? ano_ref ?? req.query?.ano_letivo ?? null,
+    });
     return res.json({ ok: true, ...out });
   } catch (e) {
     console.error("POST /grade/publicar:", e);
@@ -101,12 +111,13 @@ router.post("/publicar", requireEscola, async (req, res) => {
   }
 });
 
-// GET /api/grade/publicado?turno=Matutino
+// GET /api/grade/publicado?turno=Matutino&ano_letivo=2027
 router.get("/publicado", requireEscola, async (req, res) => {
   try {
     const turno = String(req.query.turno || "");
     if (!turno) return res.status(400).json({ error: "turno obrigatório." });
-    const data = await getPublicadoByTurno(pool, { escolaId: req.escolaId, turno });
+    const ano_letivo = req.query.ano_letivo ?? req.query.ano ?? req.query.ano_ref ?? null;
+    const data = await getPublicadoByTurno(pool, { escolaId: req.escolaId, turno, ano_letivo });
     if (!data) return res.json({ ok: true, resultado: null, slots: [] });
     return res.json({ ok: true, ...data });
   } catch (e) {
@@ -127,7 +138,7 @@ router.post("/slot/upsert", requireEscola, async (req, res) => {
   try {
     const {
       turno, turma_id, dia, ordem, disciplina_id, professor_id,
-      origem, locked, permitir_turmas_unidas
+      origem, locked, permitir_turmas_unidas, ano_letivo, ano
     } = req.body || {};
 
     if (!turno) return res.status(400).json({ error: "turno é obrigatório" });
@@ -139,7 +150,8 @@ router.post("/slot/upsert", requireEscola, async (req, res) => {
       escolaId: req.escolaId,
       turno,
       turma_id, dia, ordem, disciplina_id, professor_id,
-      origem, locked, permitir_turmas_unidas
+      origem, locked, permitir_turmas_unidas,
+      ano_letivo: ano_letivo ?? ano ?? req.query?.ano_letivo ?? null,
     });
 
     return res.json({ ok: true, ...out });
@@ -159,13 +171,14 @@ router.post("/slot/upsert", requireEscola, async (req, res) => {
 // POST /api/grade/slot/remove
 router.post("/slot/remove", requireEscola, async (req, res) => {
   try {
-    const { turno, turma_id, dia, ordem } = req.body || {};
+    const { turno, turma_id, dia, ordem, ano_letivo, ano } = req.body || {};
     if (!turno) return res.status(400).json({ error: "turno é obrigatório" });
     if (!turma_id || !dia || !ordem) {
       return res.status(400).json({ error: "turma_id, dia e ordem são obrigatórios" });
     }
     const out = await removeDraftSlot(req.app.get("db") || req.app.locals.pool || req.pool || pool, {
-      escolaId: req.escolaId, turno, turma_id, dia, ordem
+      escolaId: req.escolaId, turno, turma_id, dia, ordem,
+      ano_letivo: ano_letivo ?? ano ?? req.query?.ano_letivo ?? null,
     });
     return res.json({ ok: true, ...out });
   } catch (e) {
@@ -241,8 +254,19 @@ router.post("/validate-slot", requireEscola, async (req, res) => {
     const origemDia = origem?.dia ? Number(origem.dia) : null;
     const origemOrdem = origem?.ordem ? Number(origem.ordem) : null;
 
-    // Garante rascunho do turno (fonte da verdade)
-    const resultadoId = await ensureRascunho(db, { escolaId: req.escolaId, turno: turnoNorm });
+    // Garante rascunho do turno (fonte da verdade) escopado pelo ano letivo da turma/request
+    const anoParamValidate = req.body?.ano_letivo ?? req.body?.ano ?? req.query?.ano_letivo ?? null;
+    const resultadoId = await ensureRascunho(db, {
+      escolaId: req.escolaId,
+      turno: turnoNorm,
+      ano_letivo: anoParamValidate,
+      turmaId,
+    });
+    const [[resRowAno]] = await db.query(
+      `SELECT ano_letivo FROM grade_resultado WHERE id = ? LIMIT 1`,
+      [resultadoId]
+    );
+    const anoValValidate = normalizarAnoLetivoParam(anoParamValidate ?? resRowAno?.ano_letivo, getAnoLetivoAtual());
 
     // -----------------------------------------------------------------------
     // H7 — Lock inviolável (origem)
@@ -330,7 +354,7 @@ router.post("/validate-slot", requireEscola, async (req, res) => {
       [resultadoId, profId, diaNum, ordemNum]
     );
 
-    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(db, req.escolaId, turnoNorm);
+    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(db, req.escolaId, turnoNorm, anoValValidate);
     const hasProfConflict = (profRows || []).some((r) => {
       const t = Number(r.turma_id);
       const d = Number(r.dia_semana);
@@ -361,12 +385,13 @@ router.post("/validate-slot", requireEscola, async (req, res) => {
       SELECT status, periodos
         FROM grade_disponibilidades
        WHERE escola_id = ?
+         AND ano_letivo = ?
          AND professor_id = ?
          AND turno = ?
          AND dia_semana = ?
        LIMIT 1
       `,
-      [req.escolaId, profId, turnoNorm, diaNum]
+      [req.escolaId, anoValValidate, profId, turnoNorm, diaNum]
     );
 
     if (disp) {
@@ -438,17 +463,18 @@ router.get("/manual", requireEscola, async (req, res) => {
     if (!turnoNorm) {
       return res.status(400).json({ ok: false, error: "Parâmetro turno é obrigatório." });
     }
+    const anoVal = normalizarAnoLetivoParam(req.query.ano_letivo ?? req.query.ano, getAnoLetivoAtual());
 
-    // Busca rascunho e publicado do turno
+    // Busca rascunho e publicado do turno e ano letivo
     const [resultados] = await db.query(
       `SELECT id, status, version, updated_at, published_at, created_at
          FROM (
            SELECT id, status, version, published_at AS updated_at, published_at, created_at
              FROM grade_resultado
-            WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')
+            WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')
          ) r
         ORDER BY FIELD(status, 'rascunho', 'publicado')`,
-      [req.escolaId, turnoNorm]
+      [req.escolaId, anoVal, turnoNorm]
     );
 
     // ETAPA 3: Carrega restrições inter-turnos por CPF para todos os professores da escola
@@ -456,8 +482,12 @@ router.get("/manual", requireEscola, async (req, res) => {
     let restricoesInterturno = null;
     try {
       const [[cfgRow]] = await db.query(
-        `SELECT dias_semana, periodos FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1`,
-        [req.escolaId]
+        `SELECT dias_semana, periodos
+           FROM escola_configuracao_grade
+          WHERE escola_id = ?
+          ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
+          LIMIT 1`,
+        [req.escolaId, anoVal]
       );
       let diasSemanaCfg = [1, 2, 3, 4, 5];
       let periodosDiaCfg = 5;
@@ -475,7 +505,7 @@ router.get("/manual", requireEscola, async (req, res) => {
         `SELECT id FROM professores WHERE escola_id = ?`,
         [req.escolaId]
       );
-      const horariosInfo = await resolverHorariosReaisPorTurno(req.escolaId, null, db);
+      const horariosInfo = await resolverHorariosReaisPorTurno(req.escolaId, anoVal, db);
       restricoesInterturno = await fetchRestricoesInterTurnosPorCpf(db, {
         escolaId: req.escolaId,
         turnoNorm,
@@ -484,13 +514,14 @@ router.get("/manual", requireEscola, async (req, res) => {
         diasSemana: diasSemanaCfg,
         periodosPorDia: periodosDiaCfg,
         regrasGerais: regrasGeraisCfg,
+        anoLetivo: anoVal,
       });
     } catch {
       restricoesInterturno = null;
     }
 
     if (!resultados || resultados.length === 0) {
-      return res.json({ ok: true, resultado_id: null, status: null, slots: [], restricoes_interturno: restricoesInterturno });
+      return res.json({ ok: true, ano_letivo: anoVal, resultado_id: null, status: null, slots: [], restricoes_interturno: restricoesInterturno });
     }
 
     // Prioriza rascunho se tiver slots; caso contrário usa publicado se tiver slots
@@ -539,6 +570,7 @@ router.get("/manual", requireEscola, async (req, res) => {
       if (slotsOutro.length > 0) {
         return res.json({
           ok: true,
+          ano_letivo: anoVal,
           resultado_id: outro.id,
           status: outro.status,
           slots: slotsOutro,
@@ -549,6 +581,7 @@ router.get("/manual", requireEscola, async (req, res) => {
 
     return res.json({
       ok: true,
+      ano_letivo: anoVal,
       resultado_id: escolhido.id,
       status: escolhido.status,
       slots: slotsEscolhido,
@@ -571,8 +604,11 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
       slots = [],
       substituir_conflitos = false,
       locked = true,
+      ano_letivo,
+      ano,
     } = req.body || {};
 
+    const anoVal = normalizarAnoLetivoParam(ano_letivo ?? ano ?? req.query?.ano_letivo, getAnoLetivoAtual());
     const isLockedFlag = locked !== false ? 1 : 0;
     const origemVal = isLockedFlag ? "manual" : "solver";
 
@@ -590,7 +626,7 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
     }
 
     await ensureGradeSlotMultiTurmaSupport(conn);
-    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, req.escolaId, turnoNorm);
+    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, req.escolaId, turnoNorm, anoVal);
 
     // Normaliza e deduplica slots preservando Turmas Unidas quando autorizadas no mesmo (dia, ordem)
     const mapaSlots = new Map();
@@ -616,22 +652,22 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
 
     await conn.beginTransaction();
 
-    // 1) Garante rascunho para (escolaId, turnoNorm)
+    // 1) Garante rascunho para (escolaId, anoVal, turnoNorm)
     let [[draft]] = await conn.query(
-      `SELECT id FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status = 'rascunho' LIMIT 1`,
-      [req.escolaId, turnoNorm]
+      `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status = 'rascunho' LIMIT 1`,
+      [req.escolaId, anoVal, turnoNorm]
     );
     const [[pub]] = await conn.query(
-      `SELECT id FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status = 'publicado' LIMIT 1`,
-      [req.escolaId, turnoNorm]
+      `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status = 'publicado' LIMIT 1`,
+      [req.escolaId, anoVal, turnoNorm]
     );
 
     let draftId = draft?.id || null;
     if (!draftId) {
       const [ins] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, turno, status, version, descricao)
-         VALUES (?, ?, 'rascunho', 1, 'Horário Manual')`,
-        [req.escolaId, turnoNorm]
+        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao)
+         VALUES (?, ?, ?, 'rascunho', 1, 'Horário Manual')`,
+        [req.escolaId, anoVal, turnoNorm]
       );
       draftId = ins.insertId;
 
@@ -755,9 +791,9 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
     let pubId = pub?.id || null;
     if (!pubId) {
       const [insPub] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, turno, status, version, descricao, published_at)
-         VALUES (?, ?, 'publicado', 1, 'Horário Manual', NOW())`,
-        [req.escolaId, turnoNorm]
+        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao, published_at)
+         VALUES (?, ?, ?, 'publicado', 1, 'Horário Manual', NOW())`,
+        [req.escolaId, anoVal, turnoNorm]
       );
       pubId = insPub.insertId;
     } else {
@@ -788,6 +824,7 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
 
     return res.json({
       ok: true,
+      ano_letivo: anoVal,
       resultado_id: draftId,
       publicado_id: pubId,
       professor_id: profId,
@@ -849,6 +886,8 @@ router.get("/meu-horario", requireEscola, async (req, res) => {
 
     const cleanCpf = String(cpf || "").replace(/\D/g, "");
     const queryProfId = Number(req.query.professor_id || 0);
+    const vigencia = await resolverVigenciaLetiva(escolaId, null, req.query.ano_letivo ?? req.query.ano ?? null);
+    const anoMeuHorario = Number(vigencia?.ano_letivo) || getAnoLetivoAtual();
 
     // 2) Se for perfil de gestão, carrega lista de professores da escola para permitir troca rápida
     let professoresEscola = [];
@@ -904,10 +943,10 @@ router.get("/meu-horario", requireEscola, async (req, res) => {
            FROM grade_slot gs
            JOIN grade_resultado gr ON gr.id = gs.resultado_id
            JOIN professores p ON p.id = gs.professor_id
-          WHERE gr.escola_id = ? AND p.escola_id = ?
+          WHERE gr.escola_id = ? AND gr.ano_letivo = ? AND p.escola_id = ?
           ORDER BY FIELD(gr.status, 'publicado', 'rascunho'), p.nome ASC
           LIMIT 1`,
-        [escolaId, escolaId]
+        [escolaId, anoMeuHorario, escolaId]
       );
       const firstId = profComSlot?.id || professoresEscola[0].id;
       const [[fallbackProf]] = await db.query(
@@ -952,23 +991,26 @@ router.get("/meu-horario", requireEscola, async (req, res) => {
       foto: profRows[0].foto || null,
     };
 
-    // 4) Busca dados da escola, configuração de grade, vigência e horários reais (Governança + fallback grade_base)
-    const [[[escolaRow]], [[cfgRow]], vigencia, [resultadosRows]] = await Promise.all([
+    // 4) Busca dados da escola, configuração de grade e horários reais (Governança + fallback grade_base)
+    const [[[escolaRow]], [[cfgRow]], [resultadosRows]] = await Promise.all([
       db.query(`SELECT id, nome, apelido FROM escolas WHERE id = ? LIMIT 1`, [escolaId]),
       db.query(
-        `SELECT turnos, dias_semana, periodos FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1`,
-        [escolaId]
+        `SELECT turnos, dias_semana, periodos
+           FROM escola_configuracao_grade
+          WHERE escola_id = ?
+          ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
+          LIMIT 1`,
+        [escolaId, anoMeuHorario]
       ).catch(() => [[null]]),
-      resolverVigenciaLetiva(escolaId),
       db.query(
         `SELECT id, LOWER(turno) AS turno, status, version, descricao,
                 published_at, updated_at,
                 DATE_FORMAT(published_at, '%d/%m/%Y %H:%i') AS publicado_em,
                 DATE_FORMAT(updated_at, '%d/%m/%Y %H:%i') AS atualizado_em
            FROM grade_resultado
-          WHERE escola_id = ? AND status IN ('publicado', 'rascunho')
+          WHERE escola_id = ? AND ano_letivo = ? AND status IN ('publicado', 'rascunho')
           ORDER BY turno, FIELD(status, 'publicado', 'rascunho'), id DESC`,
-        [escolaId]
+        [escolaId, anoMeuHorario]
       ),
     ]);
 

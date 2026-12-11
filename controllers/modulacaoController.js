@@ -233,7 +233,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
                  WHERE pv0.professor_id = p.id
                    AND pv0.disciplina_id = h.disciplina_id
                    AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
-                   AND pv0.escola_id = p.escola_id
+                   AND pv0.escola_id = p.escola_id AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
                    AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
                )
                AND NOT EXISTS (
@@ -241,7 +241,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
                  WHERE pvs.professor_id = p.id
                    AND pvs.disciplina_id = h.disciplina_id
                    AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
-                   AND pvs.escola_id = p.escola_id
+                   AND pvs.escola_id = p.escola_id AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
                    AND pvs.semestre IN (1, 2)
                )
                AND (

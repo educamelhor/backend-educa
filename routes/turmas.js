@@ -1,6 +1,7 @@
 // src/routes/turmas.js
 import express from "express";
 import pool from "../db.js";
+import { resolverEtapaIdESerieOrdem } from "../services/onda1Fundacao2027Service.js";
 
 const router = express.Router();
 
@@ -33,8 +34,10 @@ router.get("/", verificarEscola, async (req, res) => {
         t.nome AS turma,
         t.nome_oficial,
         t.etapa,
+        t.etapa_id,
         t.ano,
         t.serie,
+        t.serie_ordem,
         t.turno,
         COALESCE(t.regime, 'anual') AS regime,
         t.escola_id,
@@ -56,7 +59,7 @@ router.get("/", verificarEscola, async (req, res) => {
       params.push(likeFiltro, likeFiltro, likeFiltro);
     }
 
-    sql += " ORDER BY t.serie, t.nome";
+    sql += " ORDER BY COALESCE(t.serie_ordem, 99), t.serie, t.nome";
 
     const [rows] = await pool.query(sql, params);
     return res.status(200).json(rows);
@@ -78,15 +81,20 @@ router.get("/", verificarEscola, async (req, res) => {
  */
 router.post("/", verificarEscola, async (req, res) => {
   try {
-    const { nome, etapa, ano, serie, turno, regime = 'anual' } = req.body;
+    const { nome, etapa, etapa_id = null, ano, serie, turno, regime = 'anual' } = req.body;
     const { escola_id } = req.user;
     const regimeValido = ['anual', 'semestral'].includes(regime) ? regime : 'anual';
+    const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
+      pool,
+      escola_id,
+      { etapa, etapa_id, serie, nome }
+    );
 
     const [result] = await pool.query(
-      "INSERT INTO turmas (nome, etapa, ano, serie, turno, regime, escola_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      [nome, etapa, ano, serie, turno, regimeValido, escola_id]
+      "INSERT INTO turmas (nome, etapa, etapa_id, ano, serie, serie_ordem, turno, regime, escola_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [nome, etapa, etapaIdCanon, ano, serie, serieOrdemCanon, turno, regimeValido, escola_id]
     );
-    return res.status(201).json({ id: result.insertId });
+    return res.status(201).json({ id: result.insertId, etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon });
   } catch (err) {
     console.error("Erro ao criar turma:", err);
     return res.status(500).json({ error: "Não foi possível criar a turma" });
@@ -107,20 +115,33 @@ router.post("/", verificarEscola, async (req, res) => {
 router.put("/:id", verificarEscola, async (req, res) => {
   try {
     const { id } = req.params;
-    const { nome, etapa, ano, serie, turno, regime } = req.body;
+    const { nome, etapa, etapa_id = null, ano, serie, turno, regime } = req.body;
     const { escola_id } = req.user;
     const regimeValido = ['anual', 'semestral'].includes(regime) ? regime : 'anual';
+    const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
+      pool,
+      escola_id,
+      { etapa, etapa_id, serie, nome }
+    );
 
     const [result] = await pool.query(
-      "UPDATE turmas SET nome=?, etapa=?, ano=?, serie=?, turno=?, regime=? WHERE id=? AND escola_id=?",
-      [nome, etapa, ano, serie, turno, regimeValido, id, escola_id]
+      "UPDATE turmas SET nome=?, etapa=?, etapa_id=?, ano=?, serie=?, serie_ordem=?, turno=?, regime=? WHERE id=? AND escola_id=?",
+      [nome, etapa, etapaIdCanon, ano, serie, serieOrdemCanon, turno, regimeValido, id, escola_id]
     );
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ error: "Turma nÃ£o encontrada ou nÃ£o pertence Ã  sua escola" });
     }
 
-    return res.status(200).json({ message: "Turma atualizada com sucesso" });
+    // Sincroniza rótulo de turma/turno em planos_avaliacao vinculados por chave canônica turma_id
+    await pool
+      .query(
+        "UPDATE planos_avaliacao SET turmas = ?, turno = ? WHERE escola_id = ? AND turma_id = ?",
+        [nome, turno, escola_id, id]
+      )
+      .catch(() => {});
+
+    return res.status(200).json({ message: "Turma atualizada com sucesso", etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon });
   } catch (err) {
     console.error("Erro ao atualizar turma:", err);
     return res.status(500).json({ error: "NÃ£o foi possÃ­vel atualizar a turma" });

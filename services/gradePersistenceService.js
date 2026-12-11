@@ -20,9 +20,31 @@ import {
   ensureEtapa4Schema,
   registrarSnapshotPublicacaoAutomatica,
 } from "./gradeEtapa4Service.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "./onda1Fundacao2027Service.js";
 
 function normTurno(t) {
   return String(t || "").trim().toLowerCase();
+}
+
+async function resolverAnoGrade(connOrPool, { escolaId, anoLetivo = null, ano_letivo = null, turmaId = null, turmas = null } = {}) {
+  const explicito = anoLetivo ?? ano_letivo;
+  if (explicito !== null && explicito !== undefined && String(explicito).trim() !== "") {
+    return normalizarAnoLetivoParam(explicito, getAnoLetivoAtual());
+  }
+  const refTurmaId = Number(turmaId) || (Array.isArray(turmas) ? Number(turmas.find((x) => Number(x) > 0)) : 0);
+  if (refTurmaId > 0 && connOrPool && escolaId) {
+    try {
+      const [[tRow]] = await connOrPool.query(
+        `SELECT ano FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1`,
+        [refTurmaId, Number(escolaId)]
+      );
+      if (tRow?.ano) {
+        return normalizarAnoLetivoParam(tRow.ano, getAnoLetivoAtual());
+      }
+    } catch {}
+  }
+  return getAnoLetivoAtual();
 }
 
 // -----------------------------------------------------------------------------
@@ -76,21 +98,22 @@ async function hydrateDraftFromPublishedIfNeeded(conn, { draftId, pubId }) {
   );
 }
 
-async function ensureRascunhoConn(conn, { escolaId, turno }) {
+async function ensureRascunhoConn(conn, { escolaId, turno, anoLetivo = null, ano_letivo = null, turmaId = null }) {
   const turnoNorm = normTurno(turno);
+  const anoVal = await resolverAnoGrade(conn, { escolaId, anoLetivo, ano_letivo, turmaId });
 
   const [[draft]] = await conn.query(
     `SELECT id FROM grade_resultado
-      WHERE escola_id=? AND turno=? AND status='rascunho'
+      WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='rascunho'
       LIMIT 1`,
-    [escolaId, turnoNorm]
+    [escolaId, anoVal, turnoNorm]
   );
 
   const [[pub]] = await conn.query(
     `SELECT id, version FROM grade_resultado
-      WHERE escola_id=? AND turno=? AND status='publicado'
+      WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='publicado'
       LIMIT 1`,
-    [escolaId, turnoNorm]
+    [escolaId, anoVal, turnoNorm]
   );
 
   if (draft?.id) {
@@ -108,9 +131,9 @@ async function ensureRascunhoConn(conn, { escolaId, turno }) {
 
   const baseVersion = pub?.version ? Number(pub.version) : 1;
   const [ins] = await conn.query(
-    `INSERT INTO grade_resultado (escola_id, turno, status, version)
-     VALUES (?, ?, 'rascunho', ?)`,
-    [escolaId, turnoNorm, baseVersion]
+    `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version)
+     VALUES (?, ?, ?, 'rascunho', ?)`,
+    [escolaId, anoVal, turnoNorm, baseVersion]
   );
 
   const newDraftId = ins.insertId;
@@ -132,19 +155,20 @@ async function ensureTurmaNoEscopoConn(conn, { resultadoId, turmaId }) {
 // PASSO 1 — Persistência completa (rascunho → publicação)
 // -----------------------------------------------------------------------------
 
-export async function upsertRascunhoCompleto(pool, { escolaId, turno, turmas, slots }) {
+export async function upsertRascunhoCompleto(pool, { escolaId, turno, turmas, slots, anoLetivo = null, ano_letivo = null }) {
   const conn = await pool.getConnection();
   try {
     await ensureGradeSlotMultiTurmaSupport(conn);
     await conn.beginTransaction();
     const turnoNorm = normTurno(turno);
-    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm);
+    const anoVal = await resolverAnoGrade(conn, { escolaId, anoLetivo, ano_letivo, turmas });
+    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm, anoVal);
 
     // Reutiliza cabeçalho de rascunho existente (ou cria se não existir),
     // preservando horários manuais (locked=1) de outras turmas que não estejam no escopo atual
     const [olds] = await conn.query(
-      `SELECT id FROM grade_resultado WHERE escola_id=? AND turno=? AND status='rascunho' LIMIT 1`,
-      [escolaId, turnoNorm]
+      `SELECT id FROM grade_resultado WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='rascunho' LIMIT 1`,
+      [escolaId, anoVal, turnoNorm]
     );
 
     let resultadoId;
@@ -164,8 +188,8 @@ export async function upsertRascunhoCompleto(pool, { escolaId, turno, turmas, sl
       }
     } else {
       const [ins] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, turno, status, version) VALUES (?, ?, 'rascunho', 1)`,
-        [escolaId, turnoNorm]
+        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version) VALUES (?, ?, ?, 'rascunho', 1)`,
+        [escolaId, anoVal, turnoNorm]
       );
       resultadoId = ins.insertId;
     }
@@ -228,7 +252,7 @@ export async function upsertRascunhoCompleto(pool, { escolaId, turno, turmas, sl
     }
 
     await conn.commit();
-    return { resultado_id: resultadoId, status: "rascunho" };
+    return { resultado_id: resultadoId, ano_letivo: anoVal, status: "rascunho" };
   } catch (e) {
     await conn.rollback();
     throw e;
@@ -237,15 +261,16 @@ export async function upsertRascunhoCompleto(pool, { escolaId, turno, turmas, sl
   }
 }
 
-export async function getRascunhoByTurno(pool, { escolaId, turno }) {
+export async function getRascunhoByTurno(pool, { escolaId, turno, anoLetivo = null, ano_letivo = null }) {
   const turnoNorm = normTurno(turno);
+  const anoVal = normalizarAnoLetivoParam(anoLetivo ?? ano_letivo, getAnoLetivoAtual());
 
   const [[res]] = await pool.query(
-    `SELECT id, escola_id, turno, status, version, descricao, published_at, created_at
+    `SELECT id, escola_id, ano_letivo, turno, status, version, descricao, published_at, created_at
        FROM grade_resultado
-      WHERE escola_id=? AND turno=? AND status='rascunho'
+      WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='rascunho'
       LIMIT 1`,
-    [escolaId, turnoNorm]
+    [escolaId, anoVal, turnoNorm]
   );
   if (!res) return null;
 
@@ -264,6 +289,7 @@ export async function getRascunhoByTurno(pool, { escolaId, turno }) {
   return {
     resultado: {
       id: res.id,
+      ano_letivo: Number(res.ano_letivo) || anoVal,
       turno: res.turno,
       status: res.status,
       turmas: turmas.map((t) => t.turma_id),
@@ -276,25 +302,26 @@ export async function getRascunhoByTurno(pool, { escolaId, turno }) {
   };
 }
 
-export async function publicarRascunho(pool, { escolaId, turno, descricao, usuario = null }) {
+export async function publicarRascunho(pool, { escolaId, turno, descricao, usuario = null, anoLetivo = null, ano_letivo = null }) {
   const conn = await pool.getConnection();
   try {
     await ensureEtapa4Schema(conn);
     await ensureGradeSlotMultiTurmaSupport(conn);
     await conn.beginTransaction();
     const turnoNorm = normTurno(turno);
+    const anoVal = normalizarAnoLetivoParam(anoLetivo ?? ano_letivo, getAnoLetivoAtual());
 
     // Existe rascunho?
     const [[ras]] = await conn.query(
-      `SELECT id, version FROM grade_resultado WHERE escola_id=? AND turno=? AND status='rascunho' LIMIT 1`,
-      [escolaId, turnoNorm]
+      `SELECT id, version FROM grade_resultado WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='rascunho' LIMIT 1`,
+      [escolaId, anoVal, turnoNorm]
     );
     if (!ras?.id) throw new Error("Não há rascunho para publicar.");
 
     // Arquivar publicado atual (se houver) + salvar snapshot automático em grade_cenarios (ETAPA 4)
     const [[pub]] = await conn.query(
-      `SELECT id, version, descricao FROM grade_resultado WHERE escola_id=? AND turno=? AND status='publicado' LIMIT 1`,
-      [escolaId, turnoNorm]
+      `SELECT id, version, descricao FROM grade_resultado WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='publicado' LIMIT 1`,
+      [escolaId, anoVal, turnoNorm]
     );
     let nextVersion = Math.max(1, Number(ras.version) || 1);
     if (pub?.id) {
@@ -307,6 +334,7 @@ export async function publicarRascunho(pool, { escolaId, turno, descricao, usuar
       await registrarSnapshotPublicacaoAutomatica(conn, {
         escolaId,
         turno: turnoNorm,
+        anoLetivo: anoVal,
         pubRow: pub,
         slots: oldPubSlots || [],
         usuario,
@@ -328,7 +356,7 @@ export async function publicarRascunho(pool, { escolaId, turno, descricao, usuar
     );
 
     await conn.commit();
-    return { resultado_id: ras.id, status: "publicado", version: nextVersion };
+    return { resultado_id: ras.id, ano_letivo: anoVal, status: "publicado", version: nextVersion };
   } catch (e) {
     await conn.rollback();
     throw e;
@@ -337,15 +365,16 @@ export async function publicarRascunho(pool, { escolaId, turno, descricao, usuar
   }
 }
 
-export async function getPublicadoByTurno(pool, { escolaId, turno }) {
+export async function getPublicadoByTurno(pool, { escolaId, turno, anoLetivo = null, ano_letivo = null }) {
   const turnoNorm = normTurno(turno);
+  const anoVal = normalizarAnoLetivoParam(anoLetivo ?? ano_letivo, getAnoLetivoAtual());
 
   const [[res]] = await pool.query(
-    `SELECT id, escola_id, turno, status, version, descricao, published_at, created_at
+    `SELECT id, escola_id, ano_letivo, turno, status, version, descricao, published_at, created_at
        FROM grade_resultado
-      WHERE escola_id=? AND turno=? AND status='publicado'
+      WHERE escola_id=? AND ano_letivo=? AND turno=? AND status='publicado'
       LIMIT 1`,
-    [escolaId, turnoNorm]
+    [escolaId, anoVal, turnoNorm]
   );
   if (!res) return null;
 
@@ -364,6 +393,7 @@ export async function getPublicadoByTurno(pool, { escolaId, turno }) {
   return {
     resultado: {
       id: res.id,
+      ano_letivo: Number(res.ano_letivo) || anoVal,
       turno: res.turno,
       status: res.status,
       turmas: turmas.map((t) => t.turma_id),
@@ -380,12 +410,12 @@ export async function getPublicadoByTurno(pool, { escolaId, turno }) {
 // PASSO 2.1 — Operações incrementais de rascunho (slot)
 // -----------------------------------------------------------------------------
 
-/** Garante que existe um rascunho para (escola, turno). Retorna resultado_id. */
-export async function ensureRascunho(pool, { escolaId, turno }) {
+/** Garante que existe um rascunho para (escola, ano, turno). Retorna resultado_id. */
+export async function ensureRascunho(pool, { escolaId, turno, anoLetivo = null, ano_letivo = null, turmaId = null }) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno });
+    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno, anoLetivo, ano_letivo, turmaId });
     await conn.commit();
     return resultadoId;
   } catch (e) {
@@ -418,6 +448,8 @@ export async function upsertDraftSlot(
     origem = "manual",
     locked = false,
     permitir_turmas_unidas = false,
+    anoLetivo = null,
+    ano_letivo = null,
   }
 ) {
   // ---------------------------------------------------------------------------
@@ -428,9 +460,10 @@ export async function upsertDraftSlot(
     await ensureGradeSlotMultiTurmaSupport(conn);
     await conn.beginTransaction();
 
-    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno });
+    const anoVal = await resolverAnoGrade(conn, { escolaId, anoLetivo, ano_letivo, turmaId: turma_id });
+    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno, anoLetivo: anoVal, turmaId: turma_id });
     await ensureTurmaNoEscopoConn(conn, { resultadoId, turmaId: turma_id });
-    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turno);
+    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turno, anoVal);
 
     const profId = Number(professor_id);
     const diaNum = Number(dia);
@@ -507,11 +540,12 @@ export async function upsertDraftSlot(
 }
 
 /** Remove 1 slot do rascunho. */
-export async function removeDraftSlot(pool, { escolaId, turno, turma_id, dia, ordem }) {
+export async function removeDraftSlot(pool, { escolaId, turno, turma_id, dia, ordem, anoLetivo = null, ano_letivo = null }) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno });
+    const anoVal = await resolverAnoGrade(conn, { escolaId, anoLetivo, ano_letivo, turmaId: turma_id });
+    const resultadoId = await ensureRascunhoConn(conn, { escolaId, turno, anoLetivo: anoVal, turmaId: turma_id });
     const [res] = await conn.query(
       `DELETE FROM grade_slot
         WHERE resultado_id=? AND turma_id=? AND dia_semana=? AND periodo_ordem=?`,

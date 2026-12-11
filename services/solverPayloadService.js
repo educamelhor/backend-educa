@@ -11,7 +11,8 @@
 // =====================================================
 
 import pool from "../db.js";
-import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno } from "../utils/vigenciaHorariosHelper.js";
+import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno, getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "./onda1Fundacao2027Service.js";
 import {
   buildBlocosSimultaneosConsolidados,
   fetchRestricoesInterTurnosPorCpf,
@@ -32,16 +33,33 @@ function normAnoRef(v) {
 }
 
 // ---------------------- grade_base -------------------
-async function fetchGradeBase(escolaId, turno) {
-  const [rows] = await pool.query(
+async function fetchGradeBase(escolaId, turno, anoLetivo = null) {
+  const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
+  let [rows] = await pool.query(
     `SELECT dia_semana, periodo_ordem,
             TIME_FORMAT(hora_inicio,'%H:%i') AS hora_inicio,
             TIME_FORMAT(hora_fim,'%H:%i')   AS hora_fim
        FROM grade_base
-      WHERE escola_id=? AND turno=?
+      WHERE escola_id=? AND ano_letivo=? AND turno=?
       ORDER BY dia_semana, periodo_ordem`,
-    [escolaId, turno]
+    [escolaId, anoVal, turno]
   );
+
+  if (!rows.length) {
+    const [fbRows] = await pool.query(
+      `SELECT dia_semana, periodo_ordem,
+              TIME_FORMAT(hora_inicio,'%H:%i') AS hora_inicio,
+              TIME_FORMAT(hora_fim,'%H:%i')   AS hora_fim
+         FROM grade_base
+        WHERE escola_id=? AND turno=?
+          AND ano_letivo = (
+            SELECT MAX(gb2.ano_letivo) FROM grade_base gb2 WHERE gb2.escola_id=? AND gb2.turno=?
+          )
+        ORDER BY dia_semana, periodo_ordem`,
+      [escolaId, turno, escolaId, turno]
+    );
+    rows = fbRows;
+  }
 
   const base = {};
   for (const r of rows) {
@@ -148,6 +166,7 @@ async function fetchModulacao(escolaId, turmaIds, semestre = 1) {
                 AND pv0.disciplina_id = m.disciplina_id
                 AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                 AND pv0.escola_id = p.escola_id
+                AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
                 AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
             )
             AND NOT EXISTS (
@@ -156,6 +175,7 @@ async function fetchModulacao(escolaId, turmaIds, semestre = 1) {
                 AND pvs.disciplina_id = m.disciplina_id
                 AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                 AND pvs.escola_id = p.escola_id
+                AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
                 AND pvs.semestre IN (1, 2)
             )
           )
@@ -173,15 +193,16 @@ async function fetchModulacao(escolaId, turmaIds, semestre = 1) {
 }
 
 // ---------------------- disponibilidades -------------
-async function fetchDisponibilidades(escolaId, turno, profIdsOpt = []) {
+async function fetchDisponibilidades(escolaId, turno, profIdsOpt = [], anoLetivo = null) {
+  const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
   let sql = `
     SELECT professor_id,
            dia_semana AS dia,
            COALESCE(status,'livre') AS status_padrao,
            periodos AS periodos_json
       FROM grade_disponibilidades
-     WHERE escola_id=? AND LOWER(turno)=LOWER(?)`;
-  const params = [escolaId, turno];
+     WHERE escola_id=? AND ano_letivo=? AND LOWER(turno)=LOWER(?)`;
+  const params = [escolaId, anoVal, turno];
 
   if (Array.isArray(profIdsOpt) && profIdsOpt.length) {
     const placeholders = profIdsOpt.map(() => "?").join(",");
@@ -224,15 +245,16 @@ async function fetchDisponibilidades(escolaId, turno, profIdsOpt = []) {
 }
 
 // ---------------------- preferencias -----------------
-async function fetchPreferencias(escolaId, turno, profIdsOpt = []) {
+async function fetchPreferencias(escolaId, turno, profIdsOpt = [], anoLetivo = null) {
+  const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
   let sql = `
     SELECT professor_id,
            prefere_aula_unica,
            evitar_janela_interna,
            COALESCE(JSON_EXTRACT(regras_json,'$'), JSON_OBJECT()) AS regras_json
       FROM grade_preferencias_professor
-     WHERE LOWER(turno)=LOWER(?)`;
-  const params = [turno];
+     WHERE ano_letivo=? AND LOWER(turno)=LOWER(?)`;
+  const params = [anoVal, turno];
 
   if (Array.isArray(profIdsOpt) && profIdsOpt.length) {
     const placeholders = profIdsOpt.map(() => "?").join(",");
@@ -265,14 +287,16 @@ async function fetchPreferencias(escolaId, turno, profIdsOpt = []) {
 }
 
 // ---------------------- config da escola (turnos, dias, periodos, regras_gerais) -----
-async function fetchEscolaConfigGrade(escolaId, turnoNorm) {
+async function fetchEscolaConfigGrade(escolaId, turnoNorm, anoLetivo = null) {
   try {
+    const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
     const [[row]] = await pool.query(
-      `SELECT turnos, dias_semana, periodos
+      `SELECT ano_letivo, turnos, dias_semana, periodos
          FROM escola_configuracao_grade
         WHERE escola_id = ?
+        ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
         LIMIT 1`,
-      [escolaId]
+      [escolaId, anoVal]
     );
     if (!row) {
       return {
@@ -293,7 +317,10 @@ async function fetchEscolaConfigGrade(escolaId, turnoNorm) {
 
     const diasSemana = parseSafe(row.dias_semana, [1, 2, 3, 4, 5]);
     const periodosObj = parseSafe(row.periodos, {});
-    const regrasGerais = periodosObj?._regras_gerais || null;
+    let regrasGerais = periodosObj?._regras_gerais || null;
+    if (regrasGerais && Number(row.ano_letivo) !== anoVal) {
+      regrasGerais = { ...regrasGerais, blocos_simultaneos: [] };
+    }
     const periodosPorDia = toInt(periodosObj?.[turnoNorm], 0) || 6;
 
     return {
@@ -311,14 +338,15 @@ async function fetchEscolaConfigGrade(escolaId, turnoNorm) {
 }
 
 // ---------------------- slots fixos (Horário Manual / locked=1) -------------
-async function fetchSlotsFixos(escolaId, turnoNorm, turmaIds) {
+async function fetchSlotsFixos(escolaId, turnoNorm, turmaIds, anoLetivo = null) {
   try {
+    const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
     const [resultados] = await pool.query(
       `SELECT id, status
          FROM grade_resultado
-        WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')
+        WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')
         ORDER BY FIELD(status, 'rascunho', 'publicado')`,
-      [escolaId, turnoNorm]
+      [escolaId, anoVal, turnoNorm]
     );
     if (!resultados || resultados.length === 0) return [];
 
@@ -427,10 +455,10 @@ async function fetchConfigPedagogica(escolaId, turnoNorm, anoRefNorm, nivel = "f
 }
 
 // ---------------------- agrupamentos (IFA / PCA / Eletiva / PD) ------------
-export async function fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semestre = 1) {
+export async function fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semestre = 1, anoLetivo = null) {
   try {
     const semNum = toInt(semestre, 1) || 1;
-    const anoAtual = new Date().getMonth() === 0 ? new Date().getFullYear() - 1 : new Date().getFullYear();
+    const anoAtual = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
 
     const [agrRows] = await pool.query(
       `SELECT id, nome, tipo, turno, semestre, etapa_id, origem_disciplina_legada_id, status
@@ -524,15 +552,19 @@ export async function buildSolverPayload({
   turmaIds,
   anoRef,
   ano_ref,
+  anoLetivo,
+  ano_letivo,
   semestre = null,
   respeitarHorarioManual = true,
 }) {
   const turnoNorm = normTurno(turno);
 
-  // aceitamos anoRef (camel) e ano_ref (snake) para robustez
-  const anoRefNorm = normAnoRef(anoRef ?? ano_ref);
-  const vigencia = await resolverVigenciaLetiva(escolaId, semestre);
+  // aceitamos anoRef (camel), ano_ref (snake), anoLetivo e ano_letivo para robustez
+  const anoInput = anoRef ?? ano_ref ?? anoLetivo ?? ano_letivo;
+  const anoRefNorm = normAnoRef(anoInput);
+  const vigencia = await resolverVigenciaLetiva(escolaId, semestre, anoInput);
   const semEfetivo = vigencia.semestre_referencia;
+  const anoVal = normalizarAnoLetivoParam(anoInput, vigencia.ano_letivo);
 
   const [
     grade_base,
@@ -545,15 +577,15 @@ export async function buildSolverPayload({
     agrupamentos,
     horariosReaisInfo,
   ] = await Promise.all([
-    fetchGradeBase(escolaId, turnoNorm),
+    fetchGradeBase(escolaId, turnoNorm, anoVal),
     fetchTurmas(escolaId, turnoNorm, turmaIds),
     fetchDemanda(escolaId, turnoNorm, turmaIds, semEfetivo),
     fetchModulacao(escolaId, turmaIds, semEfetivo),
-    fetchEscolaConfigGrade(escolaId, turnoNorm),
-    fetchConfigPedagogica(escolaId, turnoNorm, anoRefNorm, "fundamental_II"),
-    respeitarHorarioManual ? fetchSlotsFixos(escolaId, turnoNorm, turmaIds) : Promise.resolve([]),
-    fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semEfetivo),
-    resolverHorariosReaisPorTurno(escolaId, anoRefNorm || vigencia.ano_letivo),
+    fetchEscolaConfigGrade(escolaId, turnoNorm, anoVal),
+    fetchConfigPedagogica(escolaId, turnoNorm, anoRefNorm || String(anoVal), "fundamental_II"),
+    respeitarHorarioManual ? fetchSlotsFixos(escolaId, turnoNorm, turmaIds, anoVal) : Promise.resolve([]),
+    fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semEfetivo, anoVal),
+    resolverHorariosReaisPorTurno(escolaId, anoVal),
   ]);
 
   // Mescla modulação regular com modulação de Agrupamentos (IFA / PCA / Eletiva / PD)
@@ -601,8 +633,8 @@ export async function buildSolverPayload({
   ).filter(Boolean);
 
   const [disponibilidades, preferenciasMap, restricoes_interturno] = await Promise.all([
-    fetchDisponibilidades(escolaId, turnoNorm, profIds),
-    fetchPreferencias(escolaId, turnoNorm, profIds),
+    fetchDisponibilidades(escolaId, turnoNorm, profIds, anoVal),
+    fetchPreferencias(escolaId, turnoNorm, profIds, anoVal),
     fetchRestricoesInterTurnosPorCpf(pool, {
       escolaId,
       turnoNorm,
@@ -611,6 +643,7 @@ export async function buildSolverPayload({
       diasSemana: escolaCfg.dias_semana,
       periodosPorDia: escolaCfg.periodos_por_dia,
       regrasGerais: escolaCfg.regras_gerais || {},
+      anoLetivo: anoVal,
     }),
   ]);
 

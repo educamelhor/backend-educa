@@ -7,6 +7,8 @@
 
 import express from "express";
 import pool from "../db.js"; // <- padrão do seu projeto
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 
 const router = express.Router();
 
@@ -30,23 +32,44 @@ router.get("/base", async (req, res) => {
   try {
     const escolaId = getEscolaId(req);
     const { turno } = req.query;
+    const anoLetivo = normalizarAnoLetivoParam(req.query.ano_letivo ?? req.query.ano, getAnoLetivoAtual());
 
     if (!escolaId) return res.status(400).json({ ok: false, error: "escola_id ausente (login)." });
     if (!turno || !isTurnoValido(turno)) return res.status(400).json({ ok: false, error: "turno inválido." });
 
-    const [rows] = await pool.execute(
+    let [rows] = await pool.execute(
       `SELECT id,
+              ano_letivo,
               dia_semana,
               periodo_ordem,
               TIME_FORMAT(hora_inicio, '%H:%i') AS hora_inicio,
               TIME_FORMAT(hora_fim,   '%H:%i') AS hora_fim
          FROM grade_base
-        WHERE escola_id = ? AND turno = ?
+        WHERE escola_id = ? AND ano_letivo = ? AND turno = ?
         ORDER BY dia_semana, periodo_ordem`,
-      [escolaId, turno]
+      [escolaId, anoLetivo, turno]
     );
 
-    return res.json({ ok: true, turno, itens: rows });
+    if (!rows.length) {
+      const [fallbackRows] = await pool.execute(
+        `SELECT id,
+                ano_letivo,
+                dia_semana,
+                periodo_ordem,
+                TIME_FORMAT(hora_inicio, '%H:%i') AS hora_inicio,
+                TIME_FORMAT(hora_fim,   '%H:%i') AS hora_fim
+           FROM grade_base
+          WHERE escola_id = ? AND turno = ?
+            AND ano_letivo = (
+              SELECT MAX(gb2.ano_letivo) FROM grade_base gb2 WHERE gb2.escola_id = ? AND gb2.turno = ?
+            )
+          ORDER BY dia_semana, periodo_ordem`,
+        [escolaId, turno, escolaId, turno]
+      );
+      rows = fallbackRows;
+    }
+
+    return res.json({ ok: true, turno, ano_letivo: anoLetivo, itens: rows });
   } catch (err) {
     console.error("GET /api/grade/base error:", err);
     return res.status(500).json({ ok: false, error: "Falha ao consultar grade_base." });
@@ -66,7 +89,8 @@ router.get("/base", async (req, res) => {
 // -----------------------------------------------------------------------------
 router.put("/base", async (req, res) => {
   const escolaId = getEscolaId(req);
-  const { turno, itens } = req.body || {};
+  const { turno, itens, ano_letivo, ano } = req.body || {};
+  const anoLetivo = normalizarAnoLetivoParam(ano_letivo ?? ano ?? req.query?.ano_letivo, getAnoLetivoAtual());
 
   if (!escolaId) return res.status(400).json({ ok: false, error: "escola_id ausente (login)." });
   if (!turno || !isTurnoValido(turno)) return res.status(400).json({ ok: false, error: "turno inválido." });
@@ -93,6 +117,7 @@ router.put("/base", async (req, res) => {
     for (const it of itens) {
       const params = [
         escolaId,
+        anoLetivo,
         turno,
         it.dia_semana,
         it.periodo_ordem,
@@ -100,11 +125,11 @@ router.put("/base", async (req, res) => {
         it.hora_fim + ":00",
       ];
 
-      // UNIQUE (escola_id, turno, dia_semana, periodo_ordem)
+      // UNIQUE (escola_id, ano_letivo, turno, dia_semana, periodo_ordem)
       const [r] = await conn.execute(
         `INSERT INTO grade_base
-           (escola_id, turno, dia_semana, periodo_ordem, hora_inicio, hora_fim)
-         VALUES (?, ?, ?, ?, ?, ?)
+           (escola_id, ano_letivo, turno, dia_semana, periodo_ordem, hora_inicio, hora_fim)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            hora_inicio = VALUES(hora_inicio),
            hora_fim    = VALUES(hora_fim)`,
@@ -114,7 +139,7 @@ router.put("/base", async (req, res) => {
     }
 
     await conn.commit();
-    return res.json({ ok: true, turno, afetados });
+    return res.json({ ok: true, turno, ano_letivo: anoLetivo, afetados });
   } catch (err) {
     console.error("PUT /api/grade/base error:", err);
     if (conn) try { await conn.rollback(); } catch {}

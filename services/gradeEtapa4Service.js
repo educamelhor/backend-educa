@@ -10,6 +10,7 @@ import { buildSolverPayload } from "./solverPayloadService.js";
 import {
   resolverVigenciaLetiva,
   resolverHorariosReaisPorTurno,
+  getAnoLetivoAtual,
 } from "../utils/vigenciaHorariosHelper.js";
 import {
   normTurnoKey,
@@ -529,10 +530,11 @@ export function avaliarQualidadePedagogicaSlots({ slots = [], payload = null, tu
 // ============================================================================
 // 3. CENÁRIOS A-B-C, SNAPSHOTS AUTOMÁTICOS DE PUBLICAÇÃO E RESTAURAÇÃO SEGURA
 // ============================================================================
-async function buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semestre) {
+async function buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semestre, anoLetivo = null) {
+  const anoFiltro = Number(anoLetivo) || getAnoLetivoAtual();
   const [turmasRows] = await pool.query(
-    `SELECT id FROM turmas WHERE escola_id = ? AND LOWER(turno) = ? ORDER BY id`,
-    [Number(escolaId), turnoNorm]
+    `SELECT id FROM turmas WHERE escola_id = ? AND LOWER(turno) = ? AND ano = ? ORDER BY id`,
+    [Number(escolaId), turnoNorm, anoFiltro]
   );
   const turmaIds = (turmasRows || []).map((r) => Number(r.id)).filter((n) => n > 0);
   if (!turmaIds.length) return null;
@@ -541,6 +543,7 @@ async function buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semestre) {
       escolaId: Number(escolaId),
       turno: turnoNorm,
       turmaIds,
+      anoRef: anoFiltro,
       semestre,
       respeitarHorarioManual: true,
     });
@@ -552,12 +555,12 @@ async function buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semestre) {
 
 export async function registrarSnapshotPublicacaoAutomatica(
   conn,
-  { escolaId, turno, pubRow, slots, usuario = null }
+  { escolaId, turno, anoLetivo = null, pubRow, slots, usuario = null }
 ) {
   if (!conn || !pubRow?.id || !Array.isArray(slots) || slots.length === 0) return null;
   await ensureEtapa4Schema(conn);
   const turnoNorm = normTurnoKey(turno);
-  const vigencia = await resolverVigenciaLetiva(escolaId, null);
+  const vigencia = await resolverVigenciaLetiva(escolaId, null, anoLetivo);
   const verNum = Number(pubRow.version) || 1;
   const metricas = avaliarQualidadePedagogicaSlots({ slots, payload: null, turno: turnoNorm });
 
@@ -592,21 +595,21 @@ export async function registrarSnapshotPublicacaoAutomatica(
   return ins?.insertId || null;
 }
 
-export async function listarCenariosTurno(pool, { escolaId, turno, semestre = null }) {
+export async function listarCenariosTurno(pool, { escolaId, turno, semestre = null, ano_letivo = null }) {
   await ensureEtapa4Schema(pool);
   const turnoNorm = normTurnoKey(turno);
-  const vigencia = await resolverVigenciaLetiva(escolaId, semestre);
+  const vigencia = await resolverVigenciaLetiva(escolaId, semestre, ano_letivo);
   const semRef = Number(vigencia.semestre_referencia) || 1;
-  const anoLetivo = Number(vigencia.ano_letivo) || new Date().getFullYear();
+  const anoLetivo = Number(vigencia.ano_letivo) || getAnoLetivoAtual();
 
   const [payload, [ativosRows], [cenariosRows], [profsRows], [discsRows], [turmasRows]] = await Promise.all([
-    buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semRef),
+    buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semRef, anoLetivo),
     pool.query(
       `SELECT id, status, version, descricao, published_at, created_at
          FROM grade_resultado
-        WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')
+        WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')
         ORDER BY FIELD(status, 'rascunho', 'publicado'), id DESC`,
-      [Number(escolaId), turnoNorm]
+      [Number(escolaId), anoLetivo, turnoNorm]
     ),
     pool.query(
       `SELECT id, escola_id, turno, ano_letivo, semestre, codigo_cenario, nome, descricao,
@@ -738,6 +741,7 @@ export async function salvarCenarioGrade(
     escolaId,
     turno,
     semestre = null,
+    ano_letivo = null,
     codigo_cenario = null,
     nome,
     descricao = null,
@@ -751,9 +755,9 @@ export async function salvarCenarioGrade(
 ) {
   await ensureEtapa4Schema(pool);
   const turnoNorm = normTurnoKey(turno);
-  const vigencia = await resolverVigenciaLetiva(escolaId, semestre);
+  const vigencia = await resolverVigenciaLetiva(escolaId, semestre, ano_letivo);
   const semRef = Number(vigencia.semestre_referencia) || 1;
-  const anoLetivo = Number(vigencia.ano_letivo) || new Date().getFullYear();
+  const anoLetivo = Number(vigencia.ano_letivo) || getAnoLetivoAtual();
 
   let slotsFonte = [];
   if (Array.isArray(slots_custom) && slots_custom.length > 0) {
@@ -761,8 +765,8 @@ export async function salvarCenarioGrade(
   } else {
     const statusAlvo = origem_dados === "publicado" ? "publicado" : "rascunho";
     const [[resRow]] = await pool.query(
-      `SELECT id FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status = ? LIMIT 1`,
-      [Number(escolaId), turnoNorm, statusAlvo]
+      `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status = ? LIMIT 1`,
+      [Number(escolaId), anoLetivo, turnoNorm, statusAlvo]
     );
     if (!resRow?.id) {
       throw new Error(
@@ -784,7 +788,7 @@ export async function salvarCenarioGrade(
     throw new Error("A grade selecionada está vazia (0 aulas alocadas).");
   }
 
-  const payload = await buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semRef);
+  const payload = await buildPayloadParaAvaliacao(pool, escolaId, turnoNorm, semRef, anoLetivo);
   const metricas = avaliarQualidadePedagogicaSlots({
     slots: slotsFonte,
     payload,
@@ -955,6 +959,7 @@ export async function aplicarCenarioNaGrade(
     if (!cenario) throw new Error("Cenário não encontrado.");
 
     const turnoNorm = normTurnoKey(cenario.turno);
+    const anoCenario = Number(cenario.ano_letivo) || getAnoLetivoAtual();
     const slotsCenario = safeJsonParse(cenario.slots_json, []);
     if (!Array.isArray(slotsCenario) || slotsCenario.length === 0) {
       throw new Error("Este cenário não possui aulas válidas para restauração.");
@@ -962,8 +967,8 @@ export async function aplicarCenarioNaGrade(
 
     // 1) Cria backup automático de segurança do rascunho atual (se existir e tiver slots)
     const [[rasAtual]] = await conn.query(
-      `SELECT id FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status = 'rascunho' LIMIT 1`,
-      [Number(escolaId), turnoNorm]
+      `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status = 'rascunho' LIMIT 1`,
+      [Number(escolaId), anoCenario, turnoNorm]
     );
     let backupId = null;
 
@@ -1007,9 +1012,9 @@ export async function aplicarCenarioNaGrade(
     let draftId = rasAtual?.id || null;
     if (!draftId) {
       const [insRas] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, turno, status, version, descricao)
-         VALUES (?, ?, 'rascunho', 1, ?)`,
-        [Number(escolaId), turnoNorm, String(cenario.nome).slice(0, 115)]
+        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao)
+         VALUES (?, ?, ?, 'rascunho', 1, ?)`,
+        [Number(escolaId), anoCenario, turnoNorm, String(cenario.nome).slice(0, 115)]
       );
       draftId = insRas.insertId;
     } else {
@@ -1062,8 +1067,8 @@ export async function aplicarCenarioNaGrade(
     let publicadoId = null;
     if (publicarDireto) {
       const [[pubAnt]] = await conn.query(
-        `SELECT id, version, descricao FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status = 'publicado' LIMIT 1`,
-        [Number(escolaId), turnoNorm]
+        `SELECT id, version, descricao FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status = 'publicado' LIMIT 1`,
+        [Number(escolaId), anoCenario, turnoNorm]
       );
       let nextVersion = 1;
       if (pubAnt?.id) {
@@ -1076,6 +1081,7 @@ export async function aplicarCenarioNaGrade(
         await registrarSnapshotPublicacaoAutomatica(conn, {
           escolaId,
           turno: turnoNorm,
+          anoLetivo: anoCenario,
           pubRow: pubAnt,
           slots: pubSlotsAnt,
           usuario,
@@ -1084,9 +1090,9 @@ export async function aplicarCenarioNaGrade(
       }
 
       const [insPub] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, turno, status, version, descricao, published_at)
-         VALUES (?, ?, 'publicado', ?, ?, NOW())`,
-        [Number(escolaId), turnoNorm, nextVersion, String(cenario.nome).slice(0, 115)]
+        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao, published_at)
+         VALUES (?, ?, ?, 'publicado', ?, ?, NOW())`,
+        [Number(escolaId), anoCenario, turnoNorm, nextVersion, String(cenario.nome).slice(0, 115)]
       );
       publicadoId = insPub.insertId;
 
@@ -1132,6 +1138,7 @@ export async function simularSubstituicaoProfessor(
     escolaId,
     turno,
     semestre = null,
+    ano_letivo = null,
     professor_titular_id,
     professor_substituto_id,
     turma_ids_filtro = null, // Array opcional de turma_ids (se vazio/null, considera todas do titular no turno)
@@ -1149,8 +1156,8 @@ export async function simularSubstituicaoProfessor(
     throw new Error("O professor substituto deve ser diferente do professor titular.");
   }
 
-  const vigencia = await resolverVigenciaLetiva(escolaId, semestre);
-  const anoLetivo = Number(vigencia.ano_letivo) || new Date().getFullYear();
+  const vigencia = await resolverVigenciaLetiva(escolaId, semestre, ano_letivo);
+  const anoLetivo = Number(vigencia.ano_letivo) || getAnoLetivoAtual();
   const semRef = Number(vigencia.semestre_referencia) || 1;
 
   const [[[titular]], [[substituto]]] = await Promise.all([
@@ -1172,11 +1179,11 @@ export async function simularSubstituicaoProfessor(
       ? new Set(turma_ids_filtro.map(Number).filter((n) => n > 0))
       : null;
 
-  // 1) Grades ativas do turno (rascunho e publicado)
+  // 1) Grades ativas do turno (rascunho e publicado) escopadas pelo ano letivo
   const [resRows] = await pool.query(
     `SELECT id, status, version FROM grade_resultado
-      WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
-    [Number(escolaId), turnoNorm]
+      WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
+    [Number(escolaId), anoLetivo, turnoNorm]
   );
   const resIds = (resRows || []).map((r) => Number(r.id));
   const resStatusById = new Map((resRows || []).map((r) => [Number(r.id), r.status]));
@@ -1299,7 +1306,7 @@ export async function simularSubstituicaoProfessor(
   }
 
   // 4) Checagem de Colisão H2 no mesmo turno + Inter-Turnos CPF + Disponibilidade do Substituto
-  const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(pool, escolaId, turnoNorm);
+  const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(pool, escolaId, turnoNorm, anoLetivo);
   const subSlotIndex = new Map();
   for (const ss of slotsSubstitutoMesmoTurno) {
     const k = `${ss.resultado_id}|${ss.dia}|${ss.ordem}`;
@@ -1318,17 +1325,18 @@ export async function simularSubstituicaoProfessor(
     diasSemana: [1, 2, 3, 4, 5, 6],
     periodosPorDia: turnoNorm === "noturno" ? 5 : 6,
     regrasGerais: {},
+    anoLetivo,
   });
   const interSubMap = new Map();
   for (const it of restricoesInterSub?.slots || []) {
     interSubMap.set(`${it.dia}|${it.ordem}`, it);
   }
 
-  // Disponibilidade do substituto no turno
+  // Disponibilidade do substituto no turno e ano letivo
   const [dispSubRows] = await pool
     .query(
-      `SELECT dia_semana AS dia, periodos FROM grade_disponibilidades WHERE escola_id = ? AND LOWER(turno) = ? AND professor_id = ?`,
-      [Number(escolaId), turnoNorm, substitutoId]
+      `SELECT dia_semana AS dia, periodos FROM grade_disponibilidades WHERE escola_id = ? AND ano_letivo = ? AND LOWER(turno) = ? AND professor_id = ?`,
+      [Number(escolaId), anoLetivo, turnoNorm, substitutoId]
     )
     .catch(() => [[]]);
   const dispSubMap = new Map();
@@ -1477,6 +1485,7 @@ export async function executarSubstituicaoProfessor(
     escolaId,
     turno,
     semestre = null,
+    ano_letivo = null,
     professor_titular_id,
     professor_substituto_id,
     turma_ids_filtro = null,
@@ -1496,6 +1505,7 @@ export async function executarSubstituicaoProfessor(
     escolaId,
     turno,
     semestre,
+    ano_letivo,
     professor_titular_id,
     professor_substituto_id,
     turma_ids_filtro,
@@ -1536,13 +1546,13 @@ export async function executarSubstituicaoProfessor(
       throw new Error("O professor substituto está inativo. Ative o cadastro dele antes de substituir.");
     }
 
-    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm);
+    const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm, simulacao.ano_letivo);
 
-    // 1) Snapshot e atualização atômica dos slots em grade_slot (rascunho + publicado do turno)
+    // 1) Snapshot e atualização atômica dos slots em grade_slot (rascunho + publicado do turno no ano letivo)
     const [resRows] = await conn.query(
       `SELECT id, status FROM grade_resultado
-        WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
-      [Number(escolaId), turnoNorm]
+        WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
+      [Number(escolaId), simulacao.ano_letivo, turnoNorm]
     );
     const resIds = (resRows || []).map((r) => Number(r.id));
     const snapshotSlots = [];
@@ -1631,13 +1641,14 @@ export async function executarSubstituicaoProfessor(
         agrRows = agrRes || [];
       }
 
-      // Garante vínculo consolidado em professor_vinculos (soma aulas por disciplina e preserva ANUAL=0)
+      // Garante vínculo consolidado em professor_vinculos (soma aulas por disciplina e preserva ANUAL=0 no ano letivo)
       await sincronizarVinculosSubstituicao(conn, {
         escolaId: Number(escolaId),
         professorOrigemId: titularId,
         professorDestinoId: substitutoId,
         modulacoesTransferidas: modsFiltradas,
         agrupamentosTransferidos: agrRows,
+        anoLetivo: simulacao.ano_letivo,
       });
 
       for (const m of modsFiltradas) {
@@ -1811,13 +1822,18 @@ export async function executarSubstituicaoProfessor(
   }
 }
 
-export async function listarHistoricoSubstituicoes(pool, { escolaId, turno = null }) {
+export async function listarHistoricoSubstituicoes(pool, { escolaId, turno = null, ano_letivo = null }) {
   await ensureEtapa4Schema(pool);
   const params = [Number(escolaId)];
   let whereTurno = "";
   if (turno && String(turno).trim().toLowerCase() !== "todos") {
     whereTurno = " AND turno = ?";
     params.push(normTurnoKey(turno));
+  }
+  const anoNum = Number(ano_letivo);
+  if (Number.isInteger(anoNum) && anoNum >= 2020 && anoNum <= 2100) {
+    whereTurno += " AND ano_letivo = ?";
+    params.push(anoNum);
   }
 
   const [rows] = await pool.query(
@@ -1929,9 +1945,10 @@ export async function reverterSubstituicaoProfessor(
     );
 
     let slotsRestaurados = 0;
+    const anoHist = Number(hist.ano_letivo) || getAnoLetivoAtual();
     const [resRows] = await conn.query(
-      `SELECT id FROM grade_resultado WHERE escola_id = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
-      [Number(escolaId), turnoNorm]
+      `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND status IN ('rascunho', 'publicado')`,
+      [Number(escolaId), anoHist, turnoNorm]
     );
     const resIds = (resRows || []).map((r) => Number(r.id));
 
@@ -1945,7 +1962,7 @@ export async function reverterSubstituicaoProfessor(
         [...resIds, substitutoId, ...turmasEscopoIds]
       );
 
-      const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm);
+      const paresUnidosSet = await carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoNorm, anoHist);
       for (const s of slotsAtuaisSub || []) {
         const [confTit] = await conn.query(
           `SELECT turma_id FROM grade_slot

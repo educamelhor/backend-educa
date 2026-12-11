@@ -14,6 +14,8 @@
 
 import express from "express";
 import pool from "../db.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 
 const router = express.Router();
 
@@ -56,6 +58,7 @@ router.get("/", exigirEscola, async (req, res) => {
 
     const professorId = req.query.professor_id ? Number(req.query.professor_id) : null;
     const diaSemana = req.query.dia_semana ? Number(req.query.dia_semana) : null;
+    const anoLetivo = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, getAnoLetivoAtual());
 
     let sql = `
       SELECT professor_id,
@@ -63,10 +66,11 @@ router.get("/", exigirEscola, async (req, res) => {
              COALESCE(status,'livre') AS status_padrao,
              periodos                 AS periodos_json
         FROM grade_disponibilidades
-       WHERE escola_id = ?
-         AND turno     = ?
+       WHERE escola_id  = ?
+         AND ano_letivo = ?
+         AND turno      = ?
     `;
-    const params = [escola_id, turnoNorm];
+    const params = [escola_id, anoLetivo, turnoNorm];
 
     if (Number.isFinite(professorId) && professorId > 0) {
       sql += " AND professor_id = ?";
@@ -124,7 +128,10 @@ router.post("/upsert", exigirEscola, async (req, res) => {
       dia_semana,
       status_padrao = "livre",
       periodos,
+      ano_letivo,
+      ano,
     } = req.body || {};
+    const anoLetivoAlvo = normalizarAnoLetivoParam(ano_letivo || ano || req.query.ano_letivo, getAnoLetivoAtual());
 
     if (!professor_id || !turno || !dia_semana || !Array.isArray(periodos)) {
       return res.status(400).json({
@@ -161,18 +168,19 @@ router.post("/upsert", exigirEscola, async (req, res) => {
 
     await conn.beginTransaction();
 
-    // Existe?
+    // Existe no ano_letivo alvo?
     const [[existe]] = await conn.query(
       `
       SELECT id
         FROM grade_disponibilidades
        WHERE escola_id = ?
+         AND ano_letivo = ?
          AND professor_id = ?
          AND turno = ?
          AND dia_semana = ?
        LIMIT 1
       `,
-      [escola_id, profId, turnoNorm, dia]
+      [escola_id, anoLetivoAlvo, profId, turnoNorm, dia]
     );
 
     let id;
@@ -191,14 +199,14 @@ router.post("/upsert", exigirEscola, async (req, res) => {
       id = existe.id;
       atualizado = true;
     } else {
-      // INSERT (sem created_at/updated_at)
+      // INSERT escopado por ano_letivo
       const [ins] = await conn.query(
         `
         INSERT INTO grade_disponibilidades
-          (escola_id, professor_id, turno, dia_semana, status, periodos)
-        VALUES (?, ?, ?, ?, ?, ?)
+          (escola_id, ano_letivo, professor_id, turno, dia_semana, status, periodos)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         `,
-        [escola_id, profId, turnoNorm, dia, statusDefault, periodosJson]
+        [escola_id, anoLetivoAlvo, profId, turnoNorm, dia, statusDefault, periodosJson]
       );
       id = ins.insertId;
     }

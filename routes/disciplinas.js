@@ -1,6 +1,10 @@
 // api/routes/disciplinas.js
 import { Router } from "express";
 import pool from "../db.js";
+import {
+  CATALOGO_CANONICO_BNCC,
+  inferirCodigoCanonicoDisciplina,
+} from "../services/onda1Fundacao2027Service.js";
 
 const router = Router();
 
@@ -29,6 +33,14 @@ const resolverModoOferta = (modo, tipo) => {
 };
 
 /**
+ * GET /api/disciplinas/catalogo-canonico
+ * Retorna a taxonomia canônica nacional (BNCC / Parte Diversificada / Itinerários)
+ */
+router.get("/catalogo-canonico", verificarEscola, (_req, res) => {
+  res.json(CATALOGO_CANONICO_BNCC);
+});
+
+/**
  * GET /api/disciplinas
  * Lista todas as disciplinas da escola do usuário
  */
@@ -45,6 +57,7 @@ router.get("/", verificarEscola, async (req, res) => {
         nome AS disciplina,
         abreviatura,
         nome_oficial,
+        codigo_canonico,
         tipo,
         modo_oferta,
         etapa,
@@ -132,14 +145,21 @@ router.post("/", verificarEscola, async (req, res) => {
       });
     }
 
+    const codigoCanonicoFinal = inferirCodigoCanonicoDisciplina({
+      nome: nomeNormalizado,
+      nome_oficial: nomeOficialFinal,
+      tipo: tipoNovo,
+      codigo_canonico: req.body.codigo_canonico,
+    });
+
     const [result] = await pool.query(
-      `INSERT INTO disciplinas (nome, abreviatura, nome_oficial, tipo, modo_oferta, etapa, turno, carga, escola_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-      [nomeNormalizado, abreviaturaFinal, nomeOficialFinal, tipoNovo, resolverModoOferta(req.body.modo_oferta, tipoNovo), etapaFinal, turnoFinal, carga, escola_id]
+      `INSERT INTO disciplinas (nome, abreviatura, nome_oficial, codigo_canonico, tipo, modo_oferta, etapa, turno, carga, escola_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+      [nomeNormalizado, abreviaturaFinal, nomeOficialFinal, codigoCanonicoFinal, tipoNovo, resolverModoOferta(req.body.modo_oferta, tipoNovo), etapaFinal, turnoFinal, carga, escola_id]
     );
 
     const [rows] = await pool.query(
-      `SELECT id, nome AS disciplina, abreviatura, nome_oficial, tipo, modo_oferta, etapa, turno, carga, escola_id
+      `SELECT id, nome AS nome, nome AS disciplina, abreviatura, nome_oficial, codigo_canonico, tipo, modo_oferta, etapa, turno, carga, escola_id
        FROM disciplinas
        WHERE id = ?`,
       [result.insertId]
@@ -223,13 +243,27 @@ router.put("/:id", verificarEscola, async (req, res) => {
     }
 
     const tipoFinal = req.body.tipo || 'REGULAR';
-    let updateSql = `UPDATE disciplinas SET nome = ?, abreviatura = ?, tipo = ?, etapa = ?, turno = ?, carga = ?`;
-    const updateParams = [nomeNormalizado, abreviaturaFinal, tipoFinal, etapaFinal, turnoFinal, carga];
+    const [[atualRow]] = await pool.query(
+      "SELECT nome_oficial, codigo_canonico FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1",
+      [id, escola_id]
+    );
+    const nomeOficialEfetivo =
+      nome_oficial !== undefined
+        ? (typeof nome_oficial === 'string' && nome_oficial.trim() ? nome_oficial.trim() : null)
+        : (atualRow?.nome_oficial || null);
+    const codigoCanonicoFinal = inferirCodigoCanonicoDisciplina({
+      nome: nomeNormalizado,
+      nome_oficial: nomeOficialEfetivo,
+      tipo: tipoFinal,
+      codigo_canonico: req.body.codigo_canonico !== undefined ? req.body.codigo_canonico : "",
+    });
+
+    let updateSql = `UPDATE disciplinas SET nome = ?, abreviatura = ?, codigo_canonico = ?, tipo = ?, etapa = ?, turno = ?, carga = ?`;
+    const updateParams = [nomeNormalizado, abreviaturaFinal, codigoCanonicoFinal, tipoFinal, etapaFinal, turnoFinal, carga];
 
     if (nome_oficial !== undefined) {
-      const nomeOficialFinal = typeof nome_oficial === 'string' && nome_oficial.trim() ? nome_oficial.trim() : null;
-      updateSql = `UPDATE disciplinas SET nome = ?, abreviatura = ?, nome_oficial = ?, tipo = ?, etapa = ?, turno = ?, carga = ?`;
-      updateParams.splice(2, 0, nomeOficialFinal);
+      updateSql += `, nome_oficial = ?`;
+      updateParams.push(nomeOficialEfetivo);
     }
 
     // modo_oferta: respeita o enviado; se só o tipo veio, deriva do tipo; senão não altera
@@ -247,7 +281,15 @@ router.put("/:id", verificarEscola, async (req, res) => {
       return res.status(404).json({ message: "Disciplina não encontrada ou não pertence à sua escola." });
     }
 
-    return res.json({ message: "Disciplina atualizada com sucesso." });
+    // Mantém rótulo textual sincronizado em planos_avaliacao vinculados por disciplina_id
+    await pool
+      .query(
+        "UPDATE planos_avaliacao SET disciplina = ? WHERE escola_id = ? AND disciplina_id = ?",
+        [nomeNormalizado, escola_id, id]
+      )
+      .catch(() => {});
+
+    return res.json({ message: "Disciplina atualizada com sucesso.", codigo_canonico: codigoCanonicoFinal });
   } catch (err) {
     console.error("Erro ao atualizar disciplina:", err);
     res.status(500).json({ message: "Erro ao atualizar disciplina." });
@@ -266,9 +308,19 @@ router.patch("/:id/nome-oficial", verificarEscola, async (req, res) => {
     const { nome_oficial } = req.body;
     const { escola_id } = req.user;
 
+    const [[discAtual]] = await pool.query(
+      "SELECT nome, tipo, codigo_canonico FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1",
+      [id, escola_id]
+    );
+    const novoCodCanon = inferirCodigoCanonicoDisciplina({
+      nome: discAtual?.nome || "",
+      nome_oficial,
+      tipo: discAtual?.tipo || "REGULAR",
+      codigo_canonico: discAtual?.codigo_canonico === "ELETIVA_CUSTOM" ? "" : (discAtual?.codigo_canonico || ""),
+    });
     await pool.query(
-      "UPDATE disciplinas SET nome_oficial = ? WHERE id = ? AND escola_id = ?",
-      [nome_oficial, id, escola_id]
+      "UPDATE disciplinas SET nome_oficial = ?, codigo_canonico = ? WHERE id = ? AND escola_id = ?",
+      [nome_oficial, novoCodCanon, id, escola_id]
     );
 
     return res.status(200).json({ success: true, message: "Nome oficial da disciplina atualizado com sucesso." });

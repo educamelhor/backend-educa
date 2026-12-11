@@ -141,6 +141,8 @@ import bnccCascadeRouter from "./routes/bncc_cascade.js"; // ✅ import estátic
 import bibliotecaRouter from "./routes/biblioteca.js"; // ✅ Módulo BIBLIOTECA
 import secretariaAgenteRouter from "./routes/secretaria-agente.js"; // ✅ Agente Secretaria (SEEDF PDF Parser)
 import secretariaFaltasRouter from "./routes/secretaria-faltas.js"; // ✅ Submódulo FALTAS Secretaria
+import secretariaViradaAnoRouter from "./routes/secretaria-virada-ano.js"; // ✅ Onda 1: Assistente de Virada de Ano Letivo (2026 -> 2027)
+import { ensureOnda1Schema2027 } from "./services/onda1Fundacao2027Service.js"; // ✅ Onda 1: Identidade Canônica & Versionamento Multi-Ano
 import merendaRouter from "./routes/merenda.js"; // ✅ Módulo MERENDA
 import aphRoutes from "./routes/aph.js"; // ✅ Módulo APH
 import administrativoRouter, { ensureAdministrativoTables } from "./routes/administrativo.js"; // ✅ Módulo ADMINISTRATIVO
@@ -2056,6 +2058,9 @@ async function bootstrap() {
   // Governança de módulos por perfil (Camada 2: Diretor configura para cada perfil)
   app.use("/api/direcao/modulos", autenticarToken, verificarEscola, direcaoModulosRouter);
 
+  // ✅ ONDA 1 (FUNDAÇÃO 2027): Identidade Canônica (BNCC/INEP), Vínculos Relacionais e Versionamento por Ano Letivo
+  await ensureOnda1Schema2027(pool);
+
   // ✅ MÓDULO ADMINISTRATIVO — Quadro de Servidores, Ocorrências, Cabeçalho SEEDF e Ponto
   await ensureAdministrativoTables(pool);
   app.use(
@@ -2109,6 +2114,9 @@ async function bootstrap() {
 
   // ✅ SUBMÓDULO FALTAS DA SECRETARIA
   app.use("/api/secretaria/faltas", autenticarToken, verificarEscola, secretariaFaltasRouter);
+
+  // ✅ ASSISTENTE DE VIRADA DE ANO LETIVO (Clonagem Estrutural 2026 -> 2027)
+  app.use("/api/secretaria/virada-ano", autenticarToken, verificarEscola, secretariaViradaAnoRouter);
 
   // ✅ Relatórios Pedagógicos (Plano de Avaliação, etc.)
   app.use("/api/pedagogico/relatorios", autenticarToken, verificarEscola, pedagogicoRelatoriosRouter);

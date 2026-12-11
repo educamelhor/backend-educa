@@ -176,25 +176,30 @@ async function lerConfigAgente(db, escolaId) {
   };
 }
 
-async function buscarTurmasOficiaisPlano(db, escolaId, nomeTurmaPlano, turnoPlano) {
+async function buscarTurmasOficiaisPlano(db, escolaId, nomeTurmaPlano, turnoPlano, turmaIdPlano = null, anoPlano = null) {
   const normTurma = (s) => String(s || '')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/[°ºª]/g, '').replace(/\s*-\s*/g, ' ').replace(/\s+/g, ' ').toUpperCase().trim();
 
   const alvoNorm = normTurma(nomeTurmaPlano);
   const turnoLow = String(turnoPlano || '').trim().toLowerCase();
+  const tIdNum = turmaIdPlano ? Number(turmaIdPlano) : 0;
+  const anoNum = anoPlano ? Number(anoPlano) : 0;
 
   const [todasTurmas] = await db.query(
     `SELECT nome, nome_oficial, regime, turno, ano, id
      FROM turmas
      WHERE escola_id = ?
-     ORDER BY (LOWER(TRIM(COALESCE(turno, ''))) = ?) DESC,
+     ORDER BY (id = ?) DESC,
+              (? > 0 AND CAST(ano AS UNSIGNED) = ?) DESC,
+              (LOWER(TRIM(COALESCE(turno, ''))) = ?) DESC,
               (TRIM(COALESCE(nome_oficial, '')) <> '') DESC,
               ano DESC, id DESC`,
-    [escolaId, turnoLow]
+    [escolaId, tIdNum, anoNum, anoNum, turnoLow]
   );
 
   const turmasRows = (todasTurmas || []).filter(r => {
+    if (tIdNum > 0 && Number(r.id) === tIdNum) return true;
     if (String(r.nome || '').trim() === String(nomeTurmaPlano || '').trim()) return true;
     return alvoNorm && normTurma(r.nome) === alvoNorm;
   });
@@ -207,9 +212,33 @@ async function buscarTurmasOficiaisPlano(db, escolaId, nomeTurmaPlano, turnoPlan
   const turmaDb = turmasRows[0] || null;
   return {
     turmasOficiais,
-    turmaOficial: turmasOficiais[0] || nomeTurmaPlano,
+    turmaOficial: turmasOficiais[0] || turmaDb?.nome || nomeTurmaPlano,
     regimeTurma: turmaDb?.regime || 'anual',
   };
+}
+
+async function buscarDisciplinaOficialPlano(db, escolaId, nomeDiscPlano, disciplinaIdPlano = null) {
+  if (disciplinaIdPlano) {
+    const [[byId]] = await db.query(
+      `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
+         FROM disciplinas d
+         LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
+        WHERE d.id = ? AND d.escola_id = ?
+        LIMIT 1`,
+      [Number(disciplinaIdPlano), escolaId]
+    );
+    if (byId?.nome_oficial) return String(byId.nome_oficial).trim();
+  }
+  const [[discDb]] = await db.query(
+    `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
+       FROM disciplinas d
+       LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
+      WHERE TRIM(d.nome) = TRIM(?) AND d.escola_id = ?
+      ORDER BY (d.mesclada_em IS NULL) DESC, (TRIM(COALESCE(d.nome_oficial, '')) <> '') DESC, d.id DESC
+      LIMIT 1`,
+    [nomeDiscPlano, escolaId]
+  );
+  return discDb?.nome_oficial || null;
 }
 
 function toIsoDateOnly(val) {
@@ -514,22 +543,13 @@ router.post('/:id/exportar-estrutura', async (req, res) => {
     const perfil        = PERFIL_MAP[cred.perfil_id] || 'professor';
     const professorNome = await buscarNomeProfessor(db, planoId, usuarioId, perfil);
 
-    // Busca todos os nomes oficiais da turma mapeados pela Secretaria (com fallback normalizado e priorização por turno)
+    // Busca nomes oficiais da turma e disciplina priorizando chaves relacionais imutáveis (turma_id / disciplina_id)
     const { turmasOficiais, turmaOficial, regimeTurma } = await buscarTurmasOficiaisPlano(
-      db, escolaId, plano.turmas, plano.turno
+      db, escolaId, plano.turmas, plano.turno, plano.turma_id, plano.ano
     );
-
-    // Busca nome oficial da disciplina (prioriza disciplina ativa mesclada_em IS NULL, ou herda da disciplina destino se mesclada)
-    const [[discDb]] = await db.query(
-      `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
-       FROM disciplinas d
-       LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
-       WHERE TRIM(d.nome) = TRIM(?) AND d.escola_id = ?
-       ORDER BY (d.mesclada_em IS NULL) DESC, (TRIM(COALESCE(d.nome_oficial, '')) <> '') DESC, d.id DESC
-       LIMIT 1`,
-      [plano.disciplina, escolaId]
+    const disciplinaOficial = await buscarDisciplinaOficialPlano(
+      db, escolaId, plano.disciplina, plano.disciplina_id
     );
-    const disciplinaOficial = discDb?.nome_oficial || null;
 
     const configAgente = await lerConfigAgente(db, escolaId);
 
@@ -824,22 +844,13 @@ router.post('/:id/exportar-notas', async (req, res) => {
     const perfil        = PERFIL_MAP[cred.perfil_id] || 'professor';
     const professorNome = await buscarNomeProfessor(db, planoId, usuarioId, perfil);
 
-    // Busca todos os nomes oficiais da turma mapeados pela Secretaria (com fallback normalizado e priorização por turno)
+    // Busca nomes oficiais da turma e disciplina priorizando chaves relacionais imutáveis (turma_id / disciplina_id)
     const { turmasOficiais, turmaOficial, regimeTurma } = await buscarTurmasOficiaisPlano(
-      db, escolaId, plano.turmas, plano.turno
+      db, escolaId, plano.turmas, plano.turno, plano.turma_id, plano.ano
     );
-
-    // Busca nome oficial da disciplina (prioriza disciplina ativa mesclada_em IS NULL, ou herda da disciplina destino se mesclada)
-    const [[discDb]] = await db.query(
-      `SELECT COALESCE(NULLIF(TRIM(d_ativa.nome_oficial), ''), NULLIF(TRIM(d.nome_oficial), '')) AS nome_oficial
-       FROM disciplinas d
-       LEFT JOIN disciplinas d_ativa ON d_ativa.id = d.mesclada_em
-       WHERE TRIM(d.nome) = TRIM(?) AND d.escola_id = ?
-       ORDER BY (d.mesclada_em IS NULL) DESC, (TRIM(COALESCE(d.nome_oficial, '')) <> '') DESC, d.id DESC
-       LIMIT 1`,
-      [plano.disciplina, escolaId]
+    const disciplinaOficial = await buscarDisciplinaOficialPlano(
+      db, escolaId, plano.disciplina, plano.disciplina_id
     );
-    const disciplinaOficial = discDb?.nome_oficial || null;
 
     const configAgente = await lerConfigAgente(db, escolaId);
     const governanca = await lerPeriodosGovernanca(db, escolaId, plano.ano || new Date().getFullYear(), plano.bimestre);

@@ -41,7 +41,11 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
+    const vigencia = await resolverVigenciaLetiva(
+      escola_id,
+      req.query.semestre,
+      req.query.ano || req.query.ano_letivo
+    );
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
@@ -73,8 +77,7 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       [escola_id, escola_id, escola_id, turno, anoAtual, semestre]
     );
 
-    // 2) OFERTA: professores ATIVOS nesse turno e semestre (por disciplina)
-    //    NOVO MODELO: baseia-se em professor_vinculos.
+    // 2) OFERTA: professores ATIVOS nesse turno, ano_letivo e semestre (por disciplina)
     const [ofertaRows] = await pool.query(
       `
       SELECT
@@ -84,12 +87,13 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       FROM professor_vinculos pv
       JOIN professores p ON p.id = pv.professor_id
       WHERE pv.escola_id = ?
+        AND pv.ano_letivo = ?
         AND p.status != 'inativo'
         AND LOWER(pv.turno) = LOWER(?)
         AND (pv.semestre IS NULL OR pv.semestre = 0 OR pv.semestre = ?)
       GROUP BY pv.disciplina_id
       `,
-      [escola_id, turno, semestre]
+      [escola_id, anoAtual, turno, semestre]
     );
 
     // Indexar oferta por disciplina_id para merge rápido
@@ -186,7 +190,11 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
+    const vigencia = await resolverVigenciaLetiva(
+      escola_id,
+      req.query.semestre,
+      req.query.ano || req.query.ano_letivo
+    );
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
@@ -225,6 +233,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
                  AND pv0.disciplina_id = m.disciplina_id
                  AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                  AND pv0.escola_id = p.escola_id
+                 AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
                  AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
              )
              AND NOT EXISTS (
@@ -233,6 +242,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
                  AND pvs.disciplina_id = m.disciplina_id
                  AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                  AND pvs.escola_id = p.escola_id
+                 AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
                  AND pvs.semestre IN (1, 2)
              )
            )
@@ -255,17 +265,18 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
            '$[*]' COLUMNS (status VARCHAR(20) PATH '$.status')
          ) AS jt
        WHERE gd.escola_id = ?
+         AND gd.ano_letivo = ?
          AND gd.turno = LOWER(?)
        GROUP BY gd.professor_id`,
-      [escola_id, turno]
+      [escola_id, anoAtual, turno]
     );
 
     // 3) Professores que têm disponibilidade cadastrada (qualquer status)
     const [comDisp] = await pool.query(
       `SELECT DISTINCT professor_id
        FROM grade_disponibilidades
-       WHERE escola_id = ? AND turno = LOWER(?)`,
-      [escola_id, turno]
+       WHERE escola_id = ? AND ano_letivo = ? AND turno = LOWER(?)`,
+      [escola_id, anoAtual, turno]
     );
     const idsComDisp = new Set(comDisp.map((r) => Number(r.professor_id)));
 
@@ -291,8 +302,11 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
     let periodosDiaCfg = 5;
     try {
       const [[cfgRow]] = await pool.query(
-        `SELECT dias_semana, periodos FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1`,
-        [escola_id]
+        `SELECT dias_semana, periodos FROM escola_configuracao_grade
+          WHERE escola_id = ?
+          ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
+          LIMIT 1`,
+        [escola_id, anoAtual]
       );
       if (cfgRow) {
         const ds = typeof cfgRow.dias_semana === "string" ? JSON.parse(cfgRow.dias_semana) : cfgRow.dias_semana;
@@ -496,7 +510,11 @@ router.get("/diagnostico/turmas-descobertas", verificarEscola, async (req, res) 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
-    const vigencia = await resolverVigenciaLetiva(escola_id, req.query.semestre, req.query.ano);
+    const vigencia = await resolverVigenciaLetiva(
+      escola_id,
+      req.query.semestre,
+      req.query.ano || req.query.ano_letivo
+    );
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
@@ -541,6 +559,7 @@ router.get("/diagnostico/turmas-descobertas", verificarEscola, async (req, res) 
                     AND pv0.disciplina_id = m.disciplina_id
                     AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
                     AND pv0.escola_id = p.escola_id
+                    AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
                     AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
                 )
               )

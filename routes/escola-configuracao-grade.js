@@ -7,29 +7,42 @@
 import express from 'express';
 import pool from '../db.js';
 import {
+  getAnoLetivoAtual,
   resolverVigenciaLetiva,
   resolverHorariosReaisPorTurno,
 } from '../utils/vigenciaHorariosHelper.js';
+import { normalizarAnoLetivoParam } from '../services/onda1Fundacao2027Service.js';
 
 const router = express.Router();
 
-// GET /api/escola/configuracao-grade
-// Retorna a configuracao atual da escola do usuario logado + vigencia academica + horarios reais (HH:MM) da Governanca
+// GET /api/escola/configuracao-grade?ano_letivo=2027
+// Retorna a configuracao do ano solicitado + vigencia academica + horarios reais (HH:MM) da Governanca.
+// Se o ano futuro ainda nao tiver registro proprio, herda em memoria o template estrutural do ano anterior (limpando blocos_simultaneos).
 router.get('/', async (req, res) => {
   try {
     const { escola_id } = req.user;
-    const [[[row]], vigencia, [[escolaRow]]] = await Promise.all([
+    const anoSolicitado = normalizarAnoLetivoParam(
+      req.query.ano_letivo || req.query.ano,
+      getAnoLetivoAtual()
+    );
+    const [[rowsCfg], vigencia, [[escolaRow]]] = await Promise.all([
       pool.query(
-        `SELECT id, turnos, dias_semana, periodos, criado_em, atualizado_em
+        `SELECT id, ano_letivo, turnos, dias_semana, periodos, criado_em, atualizado_em
          FROM escola_configuracao_grade
-         WHERE escola_id = ? LIMIT 1`,
-        [escola_id]
+         WHERE escola_id = ?
+         ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
+         LIMIT 2`,
+        [escola_id, anoSolicitado]
       ),
-      resolverVigenciaLetiva(escola_id),
+      resolverVigenciaLetiva(escola_id, req.query.semestre, anoSolicitado),
       pool
         .query(`SELECT id, nome, apelido FROM escolas WHERE id = ? LIMIT 1`, [escola_id])
         .catch(() => [[null]]),
     ]);
+
+    const rowExata = (rowsCfg || []).find((r) => Number(r.ano_letivo) === Number(anoSolicitado));
+    const rowFallback = !rowExata && (rowsCfg || []).length > 0 ? rowsCfg[0] : null;
+    const row = rowExata || rowFallback;
     if (!row) return res.json(null);
 
     const horariosInfo = await resolverHorariosReaisPorTurno(
@@ -39,11 +52,16 @@ router.get('/', async (req, res) => {
     );
 
     const parsedPeriodos = parseJson(row.periodos, {});
-    const regras_gerais = parsedPeriodos._regras_gerais || {};
+    const regras_gerais = { ...(parsedPeriodos._regras_gerais || {}) };
     delete parsedPeriodos._regras_gerais;
+    if (!rowExata && Array.isArray(regras_gerais.blocos_simultaneos)) {
+      // Nao herda turma_ids de outro ano letivo em blocos simultaneos
+      regras_gerais.blocos_simultaneos = [];
+    }
 
     return res.json({
-      id:           row.id,
+      id:           rowExata ? row.id : null,
+      herdado_ano_anterior: !rowExata,
       escola: escolaRow
         ? {
             id: escolaRow.id,
@@ -71,11 +89,12 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/escola/configuracao-grade
-// Cria ou atualiza a configuracao da escola
+// Cria ou atualiza a configuracao da escola escopada por ano_letivo
 router.post('/', async (req, res) => {
   try {
     const { escola_id } = req.user;
-    const { turnos, dias_semana, periodos, regras_gerais } = req.body || {};
+    const { turnos, dias_semana, periodos, regras_gerais, ano_letivo, ano } = req.body || {};
+    const anoAlvo = normalizarAnoLetivoParam(ano_letivo || ano || req.query.ano_letivo, getAnoLetivoAtual());
 
     if (!Array.isArray(turnos) || turnos.length === 0)
       return res.status(400).json({ message: 'Informe ao menos um turno.' });
@@ -87,31 +106,30 @@ router.post('/', async (req, res) => {
     const turnosJson   = JSON.stringify(turnos.map(t => String(t).toLowerCase()));
     const diasJson     = JSON.stringify(dias_semana.map(Number));
     
-    // Anexa as regras gerais no JSON de períodos para evitar necessidade de ALTER TABLE imediato
     const periodosPayload = { ...periodos, _regras_gerais: regras_gerais || {} };
     const periodosJson = JSON.stringify(periodosPayload);
 
     const [[exists]] = await pool.query(
-      'SELECT id FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1',
-      [escola_id]
+      'SELECT id FROM escola_configuracao_grade WHERE escola_id = ? AND ano_letivo = ? LIMIT 1',
+      [escola_id, anoAlvo]
     );
 
     if (exists && exists.id) {
       await pool.query(
         `UPDATE escola_configuracao_grade
          SET turnos = ?, dias_semana = ?, periodos = ?, atualizado_em = NOW()
-         WHERE escola_id = ?`,
-        [turnosJson, diasJson, periodosJson, escola_id]
+         WHERE id = ? AND escola_id = ?`,
+        [turnosJson, diasJson, periodosJson, exists.id, escola_id]
       );
-      return res.json({ ok: true, atualizado: true, id: exists.id });
+      return res.json({ ok: true, atualizado: true, id: exists.id, ano_letivo: anoAlvo });
     } else {
       const [ins] = await pool.query(
         `INSERT INTO escola_configuracao_grade
-           (escola_id, turnos, dias_semana, periodos, criado_em, atualizado_em)
-         VALUES (?, ?, ?, ?, NOW(), NOW())`,
-        [escola_id, turnosJson, diasJson, periodosJson]
+           (escola_id, ano_letivo, turnos, dias_semana, periodos, criado_em, atualizado_em)
+         VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+        [escola_id, anoAlvo, turnosJson, diasJson, periodosJson]
       );
-      return res.json({ ok: true, atualizado: false, id: ins.insertId });
+      return res.json({ ok: true, atualizado: false, id: ins.insertId, ano_letivo: anoAlvo });
     }
   } catch (err) {
     console.error('[escola-config] POST erro:', err);

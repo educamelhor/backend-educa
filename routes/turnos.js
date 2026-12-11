@@ -1,5 +1,7 @@
 import { Router } from "express";
 import pool from "../db.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 
 const router = Router();
 
@@ -11,14 +13,24 @@ function verificarEscola(req, res, next) {
   next();
 }
 
-// GET /api/turnos - Lista todos os turnos únicos cadastrados nas turmas da escola do usuário
+// GET /api/turnos - Lista todos os turnos únicos cadastrados nas turmas da escola (filtrando por ano quando informado)
 router.get("/", verificarEscola, async (req, res) => {
   try {
     const { escola_id } = req.user;
-    const [rows] = await pool.query(
-      "SELECT DISTINCT turno FROM turmas WHERE escola_id = ? ORDER BY turno",
-      [escola_id]
-    );
+    const rawAno = req.query.ano_letivo || req.query.ano;
+    let rows;
+    if (rawAno) {
+      const anoAlvo = normalizarAnoLetivoParam(rawAno, getAnoLetivoAtual());
+      [rows] = await pool.query(
+        "SELECT DISTINCT turno FROM turmas WHERE escola_id = ? AND CAST(ano AS UNSIGNED) = ? ORDER BY turno",
+        [escola_id, anoAlvo]
+      );
+    } else {
+      [rows] = await pool.query(
+        "SELECT DISTINCT turno FROM turmas WHERE escola_id = ? ORDER BY turno",
+        [escola_id]
+      );
+    }
     const turnos = rows.map(r => r.turno);
     res.json(turnos);
   } catch (e) {

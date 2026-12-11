@@ -34,6 +34,8 @@ import {
   isPerfilDiretorOuVice,
 } from "../utils/diarioBloqueioHelper.js";
 import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
+import { ensureOnda1Schema2027, normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
 import { decrypt } from "../modules/agente/agente.crypt.js";
 import { EducaDFBrowser } from "../modules/agente/educadf/educadf.browser.js";
 import { exportarFrequenciaEducaDF } from "../modules/agente/educadf/educadf.frequencia.js";
@@ -45,15 +47,9 @@ const __dirname = _dirname(__filename);
 
 const router = express.Router();
 
-// Auto-migration: garante que as colunas de semestralidade existam
+// Auto-migration: garante schema Onda 1 (ano_letivo em professor_vinculos) ANTES do auto-reparo
 (async () => {
-  try {
-    await pool.query(
-      "ALTER TABLE professor_vinculos ADD COLUMN IF NOT EXISTS semestre TINYINT NOT NULL DEFAULT 0 COMMENT '0=Anual, 1=1º Semestre, 2=2º Semestre'"
-    );
-  } catch (err) {
-    try { await pool.query("ALTER TABLE professor_vinculos ADD COLUMN semestre TINYINT DEFAULT NULL"); } catch (e) {}
-  }
+  await ensureOnda1Schema2027(pool);
   try {
     await pool.query(
       "ALTER TABLE turmas ADD COLUMN IF NOT EXISTS regime VARCHAR(20) DEFAULT 'anual' COMMENT 'anual | semestral'"
@@ -344,10 +340,12 @@ router.get("/", verificarEscola, async (req, res) => {
     // Os vínculos (turno + disciplina + aulas) vêm em professor.vinculos[]
     // Suporta ?turno=X para retornar apenas professores com vínculo no turno
     const turnoFiltro = req.query.turno ? String(req.query.turno).toLowerCase() : null;
+    const anoPadrao = getAnoLetivoAtual();
+    const anoFiltro = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, anoPadrao);
 
     let rows;
     if (turnoFiltro) {
-      // Filtra no banco: só professores que têm ao menos 1 vínculo no turno informado
+      // Filtra no banco: só professores que têm ao menos 1 vínculo no turno e ano_letivo informados
       [rows] = await pool.query(
         `SELECT
           p.id,
@@ -366,11 +364,12 @@ router.get("/", verificarEscola, async (req, res) => {
             SELECT 1 FROM professor_vinculos pv
             WHERE pv.professor_id = p.id
               AND pv.escola_id = p.escola_id
+              AND pv.ano_letivo = ?
               AND LOWER(pv.turno) = ?
           )
         GROUP BY p.id
         ORDER BY p.nome`,
-        [escola_id, turnoFiltro]
+        [escola_id, anoFiltro, turnoFiltro]
       );
     } else {
       [rows] = await pool.query(
@@ -392,27 +391,27 @@ router.get("/", verificarEscola, async (req, res) => {
       );
     }
 
-    // Busca vínculos de todos os professores de uma vez (performance)
+    // Busca vínculos de todos os professores no ano_letivo solicitado de uma vez (performance)
     const profIds = rows.map(r => r.id);
     let vinculosMap = {};
     if (profIds.length) {
       const ph = profIds.map(() => "?").join(",");
       const [vinRows] = await pool.query(
-        `SELECT pv.id, pv.professor_id, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
+        `SELECT pv.id, pv.professor_id, pv.ano_letivo, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
                 d.nome AS disciplina_nome
            FROM professor_vinculos pv
            LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
-          WHERE pv.professor_id IN (${ph}) AND pv.escola_id = ?
+          WHERE pv.professor_id IN (${ph}) AND pv.escola_id = ? AND pv.ano_letivo = ?
           ORDER BY pv.turno, pv.semestre, d.nome, pv.id`,
-        [...profIds, escola_id]
-      ).catch(() => [[]]); // tabela ainda pode não existir durante transição
+        [...profIds, escola_id, anoFiltro]
+      ).catch(() => [[]]);
       for (const v of vinRows) {
         if (!vinculosMap[v.professor_id]) vinculosMap[v.professor_id] = [];
         vinculosMap[v.professor_id].push(v);
       }
 
-      // Fallback: se professor_vinculos ainda não existir, usa dados legados de professores
-      if (Object.keys(vinculosMap).length === 0) {
+      // Fallback legado somente para o ano letivo vigente/anterior (jamais projeta legado em ano futuro antes da clonagem)
+      if (Object.keys(vinculosMap).length === 0 && anoFiltro <= anoPadrao) {
         const [legRows] = await pool.query(
           `SELECT p.id AS professor_id, p.turno, p.disciplina_id, p.aulas, p.status AS vinculo_status,
                   d.nome AS disciplina_nome
@@ -449,6 +448,7 @@ router.get("/:id/modulacoes", autenticarToken, verificarEscola, async (req, res)
   try {
     const { id } = req.params;
     const escolaId = req.user?.escola_id || req.escola_id;
+    const anoMod = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, getAnoLetivoAtual());
 
     const [rows] = await pool.query(
       `SELECT m.id, m.turma_id, m.disciplina_id, m.aulas,
@@ -457,9 +457,9 @@ router.get("/:id/modulacoes", autenticarToken, verificarEscola, async (req, res)
          FROM modulacao m
          JOIN turmas t ON t.id = m.turma_id
          LEFT JOIN disciplinas d ON d.id = m.disciplina_id
-        WHERE m.professor_id = ? AND m.escola_id = ?
+        WHERE m.professor_id = ? AND m.escola_id = ? AND CAST(t.ano AS UNSIGNED) = ?
         ORDER BY t.nome, d.nome`,
-      [Number(id), Number(escolaId)]
+      [Number(id), Number(escolaId), anoMod]
     );
 
     return res.json({ ok: true, modulacoes: rows });
@@ -482,8 +482,11 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
       professor_destino_id,
       inativar_origem = true,
       remover_alocacoes_origem = true,
-      motivo = ""
+      motivo = "",
+      ano_letivo = null,
+      ano = null,
     } = req.body;
+    const anoSubstituicao = normalizarAnoLetivoParam(ano_letivo || ano, getAnoLetivoAtual());
 
     if (!professor_origem_id || !professor_destino_id) {
       connection.release();
@@ -529,7 +532,7 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
       return res.status(400).json({ ok: false, message: "O professor substituto precisa estar com status 'ativo'." });
     }
 
-    // 2. Buscar Alocações Atuais do Professor de Origem (preservando semestre e regime da turma)
+    // 2. Buscar Alocações Atuais do Professor de Origem no ano_letivo alvo (preservando semestre e regime da turma)
     const [modulacoesOrigem] = await connection.query(
       `SELECT m.id, m.escola_id, m.professor_id, m.turma_id, m.disciplina_id, m.aulas, COALESCE(m.semestre, 0) AS semestre,
               t.turno, t.ano, t.regime, t.nome AS turma_nome,
@@ -544,8 +547,8 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
          FROM modulacao m
          JOIN turmas t ON t.id = m.turma_id
          LEFT JOIN disciplinas d ON d.id = m.disciplina_id
-        WHERE m.professor_id = ? AND m.escola_id = ?`,
-      [Number(professor_origem_id), Number(escolaId)]
+        WHERE m.professor_id = ? AND m.escola_id = ? AND CAST(t.ano AS UNSIGNED) = ?`,
+      [Number(professor_origem_id), Number(escolaId), anoSubstituicao]
     );
 
     const [agrupamentosOrigem] = await connection
@@ -556,8 +559,8 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
            FROM agrupamento_modulacao am
            JOIN agrupamentos a ON a.id = am.agrupamento_id
            LEFT JOIN disciplinas d ON d.id = am.disciplina_id
-          WHERE am.escola_id = ? AND am.professor_id = ? AND a.status <> 'ENCERRADO'`,
-        [Number(escolaId), Number(professor_origem_id)]
+          WHERE am.escola_id = ? AND am.professor_id = ? AND a.ano_letivo = ? AND a.status <> 'ENCERRADO'`,
+        [Number(escolaId), Number(professor_origem_id), anoSubstituicao]
       )
       .catch(() => [[]]);
 
@@ -581,6 +584,7 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
       professorDestinoId: Number(professor_destino_id),
       modulacoesTransferidas: modulacoesOrigem,
       agrupamentosTransferidos: agrupamentosOrigem,
+      anoLetivo: anoSubstituicao,
     });
 
     // 4. Transferir / Clonar Modulação (modulacao) preservando semestre e evitando duplicidade em turmas anuais
@@ -630,12 +634,16 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
       detalhes.push(label);
     }
 
-    // Se remover_alocacoes_origem === true: Remover alocações da tabela modulacao para o professor de origem
+    // Se remover_alocacoes_origem === true: Remover apenas as alocações do ano_letivo transferido
     if (remover_alocacoes_origem && modulacoesOrigem.length > 0) {
-      await connection.query(
-        `DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ?`,
-        [Number(professor_origem_id), Number(escolaId)]
-      );
+      const modIdsOrig = modulacoesOrigem.map((m) => Number(m.id)).filter(Boolean);
+      if (modIdsOrig.length > 0) {
+        const phMod = modIdsOrig.map(() => "?").join(",");
+        await connection.query(
+          `DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ? AND id IN (${phMod})`,
+          [Number(professor_origem_id), Number(escolaId), ...modIdsOrig]
+        );
+      }
     }
 
     // Transferir também eventuais agrupamentos (Eletivas / Projetos / IFAs)
@@ -661,8 +669,8 @@ router.post("/substituir", autenticarToken, verificarEscola, async (req, res) =>
     let slotsTransferidos = 0;
     try {
       const [resRows] = await connection.query(
-        `SELECT id FROM grade_resultado WHERE escola_id = ? AND status IN ('rascunho', 'publicado')`,
-        [Number(escolaId)]
+        `SELECT id FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ? AND status IN ('rascunho', 'publicado')`,
+        [Number(escolaId), anoSubstituicao]
       );
       const resIds = (resRows || []).map((r) => Number(r.id));
       if (resIds.length > 0 && remover_alocacoes_origem) {
@@ -909,6 +917,7 @@ router.get("/me/turmas", autenticarToken, verificarEscola, async (req, res) => {
             AND pv0.disciplina_id = m.disciplina_id
             AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
             AND pv0.escola_id = p.escola_id
+            AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
             AND pv0.semestre = 0
         )
         AND NOT EXISTS (
@@ -917,6 +926,7 @@ router.get("/me/turmas", autenticarToken, verificarEscola, async (req, res) => {
             AND pvs.disciplina_id = m.disciplina_id
             AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
             AND pvs.escola_id = p.escola_id
+            AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
             AND pvs.semestre IN (1, 2)
         )
       )
@@ -1503,16 +1513,26 @@ async function carregarGradeHorariaProfessorChamada(
   const profIds = Array.from(new Set(profRows.map((p) => Number(p.id)).filter(Boolean)));
   const professorNome = profRows[0]?.nome || null;
 
-  // 2) Busca os resultados ativos de grade_resultado por turno (prioriza 'publicado', fallback 'rascunho')
+  // 2) Busca os resultados ativos de grade_resultado por turno no ano letivo da turma/chamada (isola 2026 de rascunhos de 2027)
   let resultadosAtivos = [];
   try {
+    let anoChamada = getAnoLetivoAtual();
+    if (turmaIdFiltro > 0) {
+      if (isAgrupamentoFiltro) {
+        const [[agRow]] = await pool.query("SELECT ano_letivo FROM agrupamentos WHERE id = ? AND escola_id = ? LIMIT 1", [turmaIdFiltro, escolaId]);
+        if (agRow?.ano_letivo) anoChamada = normalizarAnoLetivoParam(agRow.ano_letivo, anoChamada);
+      } else {
+        const [[tRow]] = await pool.query("SELECT ano FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1", [turmaIdFiltro, escolaId]);
+        if (tRow?.ano) anoChamada = normalizarAnoLetivoParam(tRow.ano, anoChamada);
+      }
+    }
     const [resRows] = await pool.query(
       `SELECT id, LOWER(turno) AS turno, status, version,
               DATE_FORMAT(COALESCE(published_at, updated_at), '%d/%m/%Y %H:%i') AS atualizado_em_fmt
          FROM grade_resultado
-        WHERE escola_id = ? AND status IN ('publicado', 'rascunho')
+        WHERE escola_id = ? AND ano_letivo = ? AND status IN ('publicado', 'rascunho')
         ORDER BY turno ASC, FIELD(status, 'publicado', 'rascunho'), id DESC`,
-      [escolaId]
+      [escolaId, anoChamada]
     );
     resultadosAtivos = resRows || [];
   } catch (_) {
@@ -3281,14 +3301,15 @@ router.get("/por-cpf/:cpf", verificarEscola, async (req, res) => {
     if (!prof) return res.status(404).json({ message: "Professor não encontrado." });
 
     // Busca vínculos atuais
+    const anoVincCpf = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, getAnoLetivoAtual());
     const [vinculos] = await pool.query(
-      `SELECT pv.id, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
+      `SELECT pv.id, pv.ano_letivo, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
               d.nome AS disciplina_nome
          FROM professor_vinculos pv
          LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
-        WHERE pv.professor_id = ? AND pv.escola_id = ?
+        WHERE pv.professor_id = ? AND pv.escola_id = ? AND pv.ano_letivo = ?
         ORDER BY pv.turno, d.nome`,
-      [prof.id, escola_id]
+      [prof.id, escola_id, anoVincCpf]
     ).catch(() => [[]]);
 
     return res.json({ ...prof, vinculos });
@@ -3403,6 +3424,7 @@ router.get("/me/turmas/:turmaId/disciplinas", autenticarToken, verificarEscola, 
             AND pv0.disciplina_id = m.disciplina_id
             AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
             AND pv0.escola_id = p.escola_id
+            AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
             AND pv0.semestre = 0
         )
         AND NOT EXISTS (
@@ -3411,6 +3433,7 @@ router.get("/me/turmas/:turmaId/disciplinas", autenticarToken, verificarEscola, 
             AND pvs.disciplina_id = m.disciplina_id
             AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
             AND pvs.escola_id = p.escola_id
+            AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
             AND pvs.semestre IN (1, 2)
         )
       )
@@ -4062,6 +4085,7 @@ router.post("/", verificarEscola, async (req, res) => {
 
     // Se vieram dados de vínculo no body, cria o primeiro vínculo automaticamente (sem duplicar quando etapa_id é NULL)
     if (disciplina_id && turno) {
+      const anoNovoVinc = normalizarAnoLetivoParam(req.body.ano_letivo || req.body.ano, getAnoLetivoAtual());
       const connVinc = await pool.getConnection();
       try {
         await connVinc.beginTransaction();
@@ -4073,6 +4097,7 @@ router.post("/", verificarEscola, async (req, res) => {
           etapaId: null,
           aulas: Number(aulas) || 0,
           semestre: semVal ?? 0,
+          anoLetivo: anoNovoVinc,
         });
         await connVinc.commit();
       } catch {
@@ -4108,7 +4133,9 @@ router.post("/:id/vinculos", verificarEscola, async (req, res) => {
   try {
     const profId = Number(req.params.id);
     const { escola_id } = req.user;
-    const { turno, disciplina_id, etapa_id = null, aulas = 0, semestre = 0 } = req.body;
+    const { turno, disciplina_id, etapa_id = null, aulas = 0, semestre = 0, ano_letivo = null, ano = null } = req.body;
+    const anoPadraoVinc = getAnoLetivoAtual();
+    const anoVinc = normalizarAnoLetivoParam(ano_letivo || ano, anoPadraoVinc);
 
     if (!turno || !disciplina_id) {
       return res.status(400).json({ message: "turno e disciplina_id são obrigatórios." });
@@ -4127,7 +4154,7 @@ router.post("/:id/vinculos", verificarEscola, async (req, res) => {
     const semVal = Number(semestre) || 0;
     const etapaVal = etapa_id ? Number(etapa_id) : null;
 
-    // Insere ou atualiza o vínculo sem gerar linhas duplicadas quando etapa_id é NULL
+    // Insere ou atualiza o vínculo no ano_letivo solicitado sem gerar linhas duplicadas quando etapa_id é NULL
     const connVinc = await pool.getConnection();
     try {
       await connVinc.beginTransaction();
@@ -4139,6 +4166,7 @@ router.post("/:id/vinculos", verificarEscola, async (req, res) => {
         etapaId: etapaVal,
         aulas: Number(aulas) || 0,
         semestre: semVal,
+        anoLetivo: anoVinc,
       });
       await connVinc.commit();
     } catch (vErr) {
@@ -4148,11 +4176,13 @@ router.post("/:id/vinculos", verificarEscola, async (req, res) => {
       connVinc.release();
     }
 
-    // Atualiza legado (compatibilidade com módulos que ainda leem professores.disciplina_id)
-    await pool.query(
-      `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
-      [disciplina_id, turno, aulas, profId, escola_id]
-    );
+    // Atualiza legado somente quando editando o ano vigente/anterior (preserva 2026 intacto durante planejamento 2027)
+    if (anoVinc <= anoPadraoVinc) {
+      await pool.query(
+        `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
+        [disciplina_id, turno, aulas, profId, escola_id]
+      );
+    }
 
     res.status(201).json({ message: "Vínculo adicionado com sucesso." });
   } catch (err) {

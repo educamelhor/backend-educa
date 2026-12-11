@@ -45,15 +45,17 @@ function extrairUsuario(req) {
 // 1. CENÁRIOS A-B-C & HISTÓRICO DE VERSÕES PUBLICADAS
 // ----------------------------------------------------------------------------
 
-// GET /api/grade/cenarios?turno=matutino&semestre=1
+// GET /api/grade/cenarios?turno=matutino&semestre=1&ano_letivo=2027
 router.get("/cenarios", requireEscola, async (req, res) => {
   try {
     const turno = String(req.query.turno || "matutino").trim();
     const semestre = req.query.semestre ? Number(req.query.semestre) : null;
+    const ano_letivo = req.query.ano_letivo ?? req.query.ano ?? null;
     const data = await listarCenariosTurno(pool, {
       escolaId: req.escolaId,
       turno,
       semestre,
+      ano_letivo,
     });
     return res.json({ ok: true, ...data });
   } catch (err) {
@@ -68,6 +70,8 @@ router.post("/cenarios", requireEscola, async (req, res) => {
     const {
       turno,
       semestre,
+      ano_letivo,
+      ano,
       codigo_cenario,
       nome,
       descricao,
@@ -86,6 +90,7 @@ router.post("/cenarios", requireEscola, async (req, res) => {
       escolaId: req.escolaId,
       turno,
       semestre,
+      ano_letivo: ano_letivo ?? ano ?? req.query?.ano_letivo ?? null,
       codigo_cenario,
       nome,
       descricao,
@@ -176,13 +181,15 @@ router.post("/qualidade/avaliar", requireEscola, async (req, res) => {
 // 2. SUBSTITUIÇÃO DE PROFESSORES COM PRESERVAÇÃO DE DIÁRIOS E REVERSÃO
 // ----------------------------------------------------------------------------
 
-// GET /api/grade/substituicoes?turno=matutino
+// GET /api/grade/substituicoes?turno=matutino&ano_letivo=2027
 router.get("/substituicoes", requireEscola, async (req, res) => {
   try {
     const turno = req.query.turno ? String(req.query.turno) : null;
+    const ano_letivo = req.query.ano_letivo ?? req.query.ano ?? null;
     const historico = await listarHistoricoSubstituicoes(pool, {
       escolaId: req.escolaId,
       turno,
+      ano_letivo,
     });
     return res.json({ ok: true, historico });
   } catch (err) {
@@ -197,6 +204,8 @@ router.post("/substituicoes/simular", requireEscola, async (req, res) => {
     const {
       turno = "matutino",
       semestre = null,
+      ano_letivo = null,
+      ano = null,
       professor_titular_id,
       professor_substituto_id,
       turma_ids_filtro = null,
@@ -206,6 +215,7 @@ router.post("/substituicoes/simular", requireEscola, async (req, res) => {
       escolaId: req.escolaId,
       turno,
       semestre,
+      ano_letivo: ano_letivo ?? ano ?? req.query?.ano_letivo ?? null,
       professor_titular_id,
       professor_substituto_id,
       turma_ids_filtro,
@@ -223,6 +233,8 @@ router.post("/substituicoes/executar", requireEscola, async (req, res) => {
     const {
       turno = "matutino",
       semestre = null,
+      ano_letivo = null,
+      ano = null,
       professor_titular_id,
       professor_substituto_id,
       turma_ids_filtro = null,
@@ -240,6 +252,7 @@ router.post("/substituicoes/executar", requireEscola, async (req, res) => {
       escolaId: req.escolaId,
       turno,
       semestre,
+      ano_letivo: ano_letivo ?? ano ?? req.query?.ano_letivo ?? null,
       professor_titular_id,
       professor_substituto_id,
       turma_ids_filtro,

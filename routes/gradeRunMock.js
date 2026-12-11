@@ -7,6 +7,8 @@ import express from "express";
 import pool from "../db.js";
 import { buildSolverPayload } from "../services/solverPayloadService.js";
 import { runGreedySolver } from "../services/mockGreedySolver.js";
+import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
 import {
   buildBlocosSimultaneosConsolidados,
   calcularDescontoAulasUnidasPorProfessor,
@@ -216,12 +218,13 @@ async function assembleEnrichedSolverPayload({
     respeitarHorarioManual,
   });
 
-  payload.ano_ref = anoRef;
+  const anoVal = normalizarAnoLetivoParam(anoRef, Number(payload.ano_ref) || getAnoLetivoAtual());
+  payload.ano_ref = anoRef ?? anoVal;
 
   const configPersistida = await loadConfigPedagogica({
     escolaId,
     turno: turnoNorm,
-    anoRef,
+    anoRef: anoRef ?? anoVal,
     nivel,
   });
 
@@ -239,8 +242,12 @@ async function assembleEnrichedSolverPayload({
   // Injeta regras_gerais (globais da escola) no payload caso ainda não estejam presentes
   try {
     const [[escolaCfg]] = await pool.query(
-      "SELECT periodos FROM escola_configuracao_grade WHERE escola_id = ? LIMIT 1",
-      [escolaId]
+      `SELECT ano_letivo, periodos
+         FROM escola_configuracao_grade
+        WHERE escola_id = ?
+        ORDER BY (ano_letivo = ?) DESC, ano_letivo DESC
+        LIMIT 1`,
+      [escolaId, anoVal]
     );
     if (escolaCfg && escolaCfg.periodos) {
       let parsedPeriodos =
@@ -250,8 +257,12 @@ async function assembleEnrichedSolverPayload({
       }
 
       if (parsedPeriodos && parsedPeriodos._regras_gerais) {
+        const rgBase =
+          Number(escolaCfg.ano_letivo) === anoVal
+            ? parsedPeriodos._regras_gerais
+            : { ...parsedPeriodos._regras_gerais, blocos_simultaneos: [] };
         payload.config_pedagogica.regras_gerais = {
-          ...parsedPeriodos._regras_gerais,
+          ...rgBase,
           _intervalos_governanca:
             payload.intervalos_por_turno ||
             payload.config_pedagogica?.regras_gerais?._intervalos_governanca ||
@@ -321,6 +332,7 @@ async function assembleEnrichedSolverPayload({
       diasSemana: payload.dias_semana || [1, 2, 3, 4, 5],
       periodosPorDia,
       regrasGerais: regrasGeraisFinais,
+      anoLetivo: anoVal,
     });
   }
 
@@ -390,10 +402,11 @@ router.post("/solver-payload", requireEscola, async (req, res) => {
       return res.status(400).json({ error: "turma_ids inválido (ex: '147,148' ou [147,148])." });
     }
 
+    const rawAnoSolver = req.body?.ano_ref ?? req.body?.ano_letivo ?? req.body?.ano;
     const anoRef =
-      req.body?.ano_ref === null || req.body?.ano_ref === undefined || req.body?.ano_ref === ""
+      rawAnoSolver === null || rawAnoSolver === undefined || rawAnoSolver === ""
         ? null
-        : Number(req.body?.ano_ref);
+        : Number(rawAnoSolver);
 
     const nivel =
       typeof req.body?.nivel === "string" && req.body.nivel.trim()
@@ -454,10 +467,11 @@ router.post("/run-mock", requireEscola, async (req, res) => {
       return res.status(400).json({ error: "turma_ids inválido (ex: '147,148' ou [147,148])." });
     }
 
+    const rawAnoSolver = req.body?.ano_ref ?? req.body?.ano_letivo ?? req.body?.ano;
     const anoRef =
-      req.body?.ano_ref === null || req.body?.ano_ref === undefined || req.body?.ano_ref === ""
+      rawAnoSolver === null || rawAnoSolver === undefined || rawAnoSolver === ""
         ? null
-        : Number(req.body?.ano_ref);
+        : Number(rawAnoSolver);
 
     if (anoRef !== null && !Number.isFinite(anoRef)) {
       return res.status(400).json({ error: "ano_ref inválido (ex: 2026)." });
@@ -581,6 +595,7 @@ router.post("/debug-payload", requireEscola, async (req, res) => {
       escolaId: req.escolaId,
       turno: turnoNorm,
       turmaIds: ids,
+      anoRef: req.body?.ano_ref ?? req.body?.ano_letivo ?? req.body?.ano ?? null,
     });
 
     // Contagens de carga por professor
