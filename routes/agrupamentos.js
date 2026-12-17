@@ -39,6 +39,27 @@ import pool from "../db.js";
 
 const router = Router();
 
+let _agrupamentoTurmasTableReady = false;
+async function ensureAgrupamentoTurmasTable(executor = pool) {
+  if (_agrupamentoTurmasTableReady) return;
+  try {
+    await executor.query(`
+      CREATE TABLE IF NOT EXISTS agrupamento_turmas (
+        id              INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id       INT NOT NULL,
+        agrupamento_id  INT NOT NULL,
+        turma_id        INT NOT NULL,
+        created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uk_agrupamento_turma (agrupamento_id, turma_id),
+        INDEX idx_agrup_turmas_escola (escola_id, agrupamento_id)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    _agrupamentoTurmasTableReady = true;
+  } catch (err) {
+    console.warn("[agrupamentos] Aviso ao garantir tabela agrupamento_turmas:", err?.message);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Middlewares / constantes
 // ---------------------------------------------------------------------------
@@ -100,6 +121,71 @@ function responderErro(res, err, msgPadrao) {
 
 const falha = (status, message, extra) => Object.assign(new Error(message), { status, extra });
 
+async function carregarTurmasVinculadasMap(escola_id, agrIds, executor = pool) {
+  const map = new Map();
+  if (!Array.isArray(agrIds) || agrIds.length === 0) return map;
+  await ensureAgrupamentoTurmasTable(executor);
+  const ph = agrIds.map(() => "?").join(",");
+
+  const [rowsAt] = await executor
+    .query(
+      `SELECT agrupamento_id, turma_id
+         FROM agrupamento_turmas
+        WHERE escola_id = ? AND agrupamento_id IN (${ph})`,
+      [escola_id, ...agrIds]
+    )
+    .catch(() => [[]]);
+
+  const [rowsAa] = await executor
+    .query(
+      `SELECT DISTINCT agrupamento_id, turma_origem_id AS turma_id
+         FROM agrupamento_alunos
+        WHERE escola_id = ? AND agrupamento_id IN (${ph}) AND status = 'ativo' AND turma_origem_id IS NOT NULL`,
+      [escola_id, ...agrIds]
+    )
+    .catch(() => [[]]);
+
+  for (const r of [...(rowsAt || []), ...(rowsAa || [])]) {
+    const aid = Number(r.agrupamento_id);
+    const tid = Number(r.turma_id);
+    if (!aid || !tid) continue;
+    if (!map.has(aid)) map.set(aid, new Set());
+    map.get(aid).add(tid);
+  }
+  return map;
+}
+
+async function sincronizarTurmasAgrupamento(escola_id, agrupamento_id, turmaIdsRaw, executor = pool) {
+  if (!Array.isArray(turmaIdsRaw)) return;
+  await ensureAgrupamentoTurmasTable(executor);
+  const cleanIds = Array.from(
+    new Set(turmaIdsRaw.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))
+  );
+
+  let validIds = [];
+  if (cleanIds.length > 0) {
+    const ph = cleanIds.map(() => "?").join(",");
+    const [tRows] = await executor.query(
+      `SELECT id FROM turmas WHERE escola_id = ? AND id IN (${ph})`,
+      [escola_id, ...cleanIds]
+    );
+    validIds = (tRows || []).map((r) => Number(r.id));
+  }
+
+  await executor.query(
+    "DELETE FROM agrupamento_turmas WHERE escola_id = ? AND agrupamento_id = ?",
+    [escola_id, agrupamento_id]
+  );
+
+  for (const tid of validIds) {
+    await executor.query(
+      `INSERT IGNORE INTO agrupamento_turmas (escola_id, agrupamento_id, turma_id)
+       VALUES (?, ?, ?)`,
+      [escola_id, agrupamento_id, tid]
+    );
+  }
+}
+
 async function buscarAgrupamento(escola_id, id, executor = pool) {
   const [[row]] = await executor.query(
     `SELECT g.*, e.nome AS etapa_nome
@@ -108,7 +194,10 @@ async function buscarAgrupamento(escola_id, id, executor = pool) {
       WHERE g.id = ? AND g.escola_id = ? LIMIT 1`,
     [id, escola_id]
   );
-  return row || null;
+  if (!row) return null;
+  const tMap = await carregarTurmasVinculadasMap(escola_id, [row.id], executor);
+  const turmaIds = Array.from(tMap.get(Number(row.id)) || []);
+  return { ...row, turma_ids: turmaIds, total_turmas: turmaIds.length };
 }
 
 async function exigirAgrupamento(req) {
@@ -161,7 +250,14 @@ router.get("/", async (req, res) => {
     sql += " ORDER BY g.turno, g.nome";
 
     const [rows] = await pool.query(sql, params);
-    res.json(rows);
+    const agrIds = (rows || []).map((r) => Number(r.id)).filter(Boolean);
+    const tMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
+    res.json(
+      (rows || []).map((r) => {
+        const tIds = Array.from(tMap.get(Number(r.id)) || []);
+        return { ...r, turma_ids: tIds, total_turmas: tIds.length };
+      })
+    );
   } catch (err) {
     responderErro(res, err, "Não foi possível listar as turmas de agrupamento.");
   }
@@ -528,6 +624,174 @@ function lerCamposAgrupamento(body, parcial = false) {
   return out;
 }
 
+const PALAVRAS_PRESERVAR_LETRA_FINAL_AGR = new Set([
+  "DIVERSIFICADA",
+  "PARTE",
+  "BLOCO",
+  "MODULO",
+  "MÓDULO",
+  "CICLO",
+  "ETAPA",
+  "NIVEL",
+  "NÍVEL",
+  "EIXO",
+]);
+
+export function normalizarChaveAgrupamentoComparacao(valor = "") {
+  return String(valor || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extrairPrefixoBaseAgrupamentoLote(nomeBase = "", formatoSufixo = "T_NUM") {
+  let texto = String(nomeBase || "")
+    .trim()
+    .replace(/\s+/g, " ");
+  if (!texto) return "";
+
+  const fmt = String(formatoSufixo || "T_NUM").toUpperCase();
+
+  if (fmt === "T_NUM") {
+    texto = texto.replace(/(?:\s*[-–—/]\s*|\s+)T\d{1,3}$/i, "").trim();
+  } else if (fmt === "NUM") {
+    texto = texto.replace(/(?:\s*[-–—/]\s*|\s+)\d{1,3}$/i, "").trim();
+  } else if (fmt === "LETRA") {
+    const matchHifen = texto.match(/^(.*?)(?:\s*[-–—/]\s*)([A-Za-z])$/);
+    if (matchHifen && matchHifen[1].trim()) {
+      texto = matchHifen[1].trim();
+    } else {
+      const matchEspaco = texto.match(/^(.*?)\s+([A-Za-z])$/);
+      if (matchEspaco && matchEspaco[1].trim()) {
+        const candidatoBase = matchEspaco[1].trim();
+        const ultimaPalavra = candidatoBase.split(/\s+/).pop().toUpperCase();
+        const letraFinal = matchEspaco[2].toUpperCase();
+        const pareceRomano =
+          ["I", "V", "X"].includes(letraFinal) && PALAVRAS_PRESERVAR_LETRA_FINAL_AGR.has(ultimaPalavra);
+        if (!pareceRomano) {
+          texto = candidatoBase;
+        }
+      }
+    }
+  }
+
+  return texto.replace(/[-–—/\s]+$/, "").trim();
+}
+
+export function gerarNomesLoteAgrupamentos({
+  nomeBase = "",
+  formatoSufixo = "T_NUM",
+  numeroInicial = 1,
+  letraInicial = "A",
+  quantidade = 1,
+} = {}) {
+  const fmt = ["T_NUM", "NUM", "LETRA"].includes(String(formatoSufixo || "").toUpperCase())
+    ? String(formatoSufixo).toUpperCase()
+    : "T_NUM";
+
+  const qtd = Number(quantidade);
+  if (!Number.isInteger(qtd) || qtd < 1 || qtd > 30) {
+    return {
+      ok: false,
+      error: "A quantidade de agrupamentos em lote deve ser um número inteiro entre 1 e 30.",
+    };
+  }
+
+  const prefixo = extrairPrefixoBaseAgrupamentoLote(nomeBase, fmt);
+  if (!prefixo) {
+    return {
+      ok: false,
+      error: "Informe o nome base do agrupamento (ex.: PRÁTICA DE LEITURA).",
+    };
+  }
+
+  const nomes = [];
+  let sufixoInicial = "";
+  let sufixoFinal = "";
+
+  if (fmt === "LETRA") {
+    const letraLimpa = String(letraInicial || "A").trim().toUpperCase();
+    if (!/^[A-Z]$/.test(letraLimpa)) {
+      return {
+        ok: false,
+        error: "A letra inicial deve ser uma única letra de A a Z.",
+      };
+    }
+    const codeInicial = letraLimpa.charCodeAt(0);
+    const maxDisponivel = 90 - codeInicial + 1;
+    if (qtd > maxDisponivel) {
+      return {
+        ok: false,
+        error: `Iniciando na letra "${letraLimpa}", o limite máximo até "Z" é de ${maxDisponivel} agrupamento(s).`,
+      };
+    }
+    for (let i = 0; i < qtd; i++) {
+      const letra = String.fromCharCode(codeInicial + i);
+      const nomeGerado = `${prefixo} ${letra}`;
+      if (nomeGerado.length > 100) {
+        return { ok: false, error: "O nome gerado excede 100 caracteres. Reduza o nome base." };
+      }
+      nomes.push(nomeGerado);
+    }
+    sufixoInicial = letraLimpa;
+    sufixoFinal = String.fromCharCode(codeInicial + qtd - 1);
+  } else {
+    const numIni = Number(numeroInicial);
+    if (!Number.isInteger(numIni) || numIni < 1 || numIni > 99) {
+      return {
+        ok: false,
+        error: "O número inicial deve ser um inteiro entre 1 e 99.",
+      };
+    }
+    for (let i = 0; i < qtd; i++) {
+      const n = numIni + i;
+      const numPad = String(n).padStart(2, "0");
+      const sufixo = fmt === "T_NUM" ? `T${numPad}` : numPad;
+      const nomeGerado = `${prefixo} - ${sufixo}`;
+      if (nomeGerado.length > 100) {
+        return { ok: false, error: "O nome gerado excede 100 caracteres. Reduza o nome base." };
+      }
+      nomes.push(nomeGerado);
+      if (i === 0) sufixoInicial = sufixo;
+      if (i === qtd - 1) sufixoFinal = sufixo;
+    }
+  }
+
+  return {
+    ok: true,
+    prefixo,
+    formatoSufixo: fmt,
+    sufixoInicial,
+    sufixoFinal,
+    quantidade: qtd,
+    nomes,
+  };
+}
+
+async function resolverDisciplinaComponenteInicial(executor, escola_id, disciplina_id_raw, carga_semanal_raw) {
+  const discId = toInt(disciplina_id_raw);
+  if (!discId) return null;
+  const carga = cargaSemanal(carga_semanal_raw ?? 2);
+  const [[disc]] = await executor.query(
+    `SELECT id, nome, abreviatura
+       FROM disciplinas
+      WHERE id = ? AND escola_id = ? AND mesclada_em IS NULL
+      LIMIT 1`,
+    [discId, escola_id]
+  );
+  if (!disc) {
+    throw falha(404, "A disciplina selecionada para vínculo automático não foi encontrada nesta escola.");
+  }
+  return {
+    disciplina_id: Number(disc.id),
+    disciplina_nome: disc.nome,
+    abreviatura: disc.abreviatura || null,
+    carga_semanal: carga,
+  };
+}
+
 router.post("/", exigirGestao, async (req, res) => {
   try {
     const { escola_id } = req.user;
@@ -535,17 +799,174 @@ router.post("/", exigirGestao, async (req, res) => {
     const c = lerCamposAgrupamento(req.body || {});
     const etapa_id = await validarEtapa(escola_id, req.body?.etapa_id);
 
-    const [ins] = await pool.query(
-      `INSERT INTO agrupamentos (escola_id, ano_letivo, semestre, nome, tipo, etapa_id, turno, capacidade, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [escola_id, ano, c.semestre, c.nome, c.tipo, etapa_id, c.turno, c.capacidade ?? null, c.status || "ABERTO"]
-    );
-    res.status(201).json(await buscarAgrupamento(escola_id, ins.insertId));
+    const criadoId = await comTransacao(async (conn) => {
+      const compInicial = await resolverDisciplinaComponenteInicial(
+        conn,
+        escola_id,
+        req.body?.disciplina_id,
+        req.body?.carga_semanal
+      );
+
+      const [ins] = await conn.query(
+        `INSERT INTO agrupamentos (escola_id, ano_letivo, semestre, nome, tipo, etapa_id, turno, capacidade, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [escola_id, ano, c.semestre, c.nome, c.tipo, etapa_id, c.turno, c.capacidade ?? null, c.status || "ABERTO"]
+      );
+
+      if (compInicial) {
+        await conn.query(
+          `INSERT INTO agrupamento_componentes (escola_id, agrupamento_id, disciplina_id, carga_semanal)
+           VALUES (?, ?, ?, ?)`,
+          [escola_id, ins.insertId, compInicial.disciplina_id, compInicial.carga_semanal]
+        );
+      }
+
+      if (Array.isArray(req.body?.turma_ids)) {
+        await sincronizarTurmasAgrupamento(escola_id, ins.insertId, req.body.turma_ids, conn);
+      }
+
+      return ins.insertId;
+    });
+
+    res.status(201).json(await buscarAgrupamento(escola_id, criadoId));
   } catch (err) {
     if (err?.code === "ER_DUP_ENTRY") {
       return res.status(409).json({ message: "Já existe uma turma de agrupamento com este nome, turno e semestre." });
     }
     responderErro(res, err, "Não foi possível criar a turma de agrupamento.");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// POST /lote  → criação inteligente em lote de turmas de agrupamento
+//               (transacional + anti-duplicidade + vínculo opcional de disciplina)
+// ---------------------------------------------------------------------------
+router.post("/lote", exigirGestao, async (req, res) => {
+  try {
+    const { escola_id } = req.user;
+    const ano = anoDe(req, "body");
+    const body = req.body || {};
+
+    const c = lerCamposAgrupamento({
+      ...body,
+      nome: body.prefixo || body.nome || "",
+    });
+    const etapa_id = await validarEtapa(escola_id, body.etapa_id);
+
+    const planoLote = gerarNomesLoteAgrupamentos({
+      nomeBase: body.prefixo || body.nome || "",
+      formatoSufixo: body.formato_sufixo || "T_NUM",
+      numeroInicial: body.numero_inicial ?? 1,
+      letraInicial: body.letra_inicial || "A",
+      quantidade: body.quantidade ?? 1,
+    });
+
+    if (!planoLote.ok) {
+      return res.status(400).json({ ok: false, message: planoLote.error });
+    }
+
+    const resultado = await comTransacao(async (conn) => {
+      const compInicial = await resolverDisciplinaComponenteInicial(
+        conn,
+        escola_id,
+        body.disciplina_id,
+        body.carga_semanal
+      );
+
+      const [existentesRows] = await conn.query(
+        `SELECT id, nome
+           FROM agrupamentos
+          WHERE escola_id = ?
+            AND ano_letivo = ?
+            AND turno = ?
+            AND semestre = ?`,
+        [escola_id, ano, c.turno, c.semestre]
+      );
+      const mapaExistentes = new Map();
+      for (const row of existentesRows || []) {
+        mapaExistentes.set(normalizarChaveAgrupamentoComparacao(row.nome), row);
+      }
+
+      const criadas = [];
+      const ignoradas = [];
+      let atividadesVinculadas = 0;
+
+      for (const nomeAgr of planoLote.nomes) {
+        const chave = normalizarChaveAgrupamentoComparacao(nomeAgr);
+        if (mapaExistentes.has(chave)) {
+          const ex = mapaExistentes.get(chave);
+          ignoradas.push({ id: ex.id, nome: ex.nome });
+          continue;
+        }
+
+        const [ins] = await conn.query(
+          `INSERT INTO agrupamentos (escola_id, ano_letivo, semestre, nome, tipo, etapa_id, turno, capacidade, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [escola_id, ano, c.semestre, nomeAgr, c.tipo, etapa_id, c.turno, c.capacidade ?? null, c.status || "ABERTO"]
+        );
+
+        const novoId = ins.insertId;
+
+        if (compInicial) {
+          await conn.query(
+            `INSERT INTO agrupamento_componentes (escola_id, agrupamento_id, disciplina_id, carga_semanal)
+             VALUES (?, ?, ?, ?)`,
+            [escola_id, novoId, compInicial.disciplina_id, compInicial.carga_semanal]
+          );
+          atividadesVinculadas++;
+        }
+
+        if (Array.isArray(body.turma_ids) && body.turma_ids.length > 0) {
+          await sincronizarTurmasAgrupamento(escola_id, novoId, body.turma_ids, conn);
+        }
+
+        criadas.push({ id: novoId, nome: nomeAgr });
+        mapaExistentes.set(chave, { id: novoId, nome: nomeAgr });
+      }
+
+      return {
+        criadas,
+        ignoradas,
+        atividadesVinculadas,
+        componenteVinculado: compInicial,
+      };
+    });
+
+    if (resultado.criadas.length === 0) {
+      return res.status(409).json({
+        ok: false,
+        message: "Todos os agrupamentos deste intervalo já estão cadastrados neste ano letivo, turno e semestre.",
+        totalSolicitado: planoLote.quantidade,
+        totalCriadas: 0,
+        totalIgnoradas: resultado.ignoradas.length,
+        criadas: [],
+        ignoradas: resultado.ignoradas,
+      });
+    }
+
+    return res.status(201).json({
+      ok: true,
+      message: `${resultado.criadas.length} agrupamento(s) criado(s) com sucesso (${resultado.criadas[0].nome} até ${resultado.criadas[resultado.criadas.length - 1].nome}).`,
+      prefixo: planoLote.prefixo,
+      formatoSufixo: planoLote.formatoSufixo,
+      sufixoInicial: planoLote.sufixoInicial,
+      sufixoFinal: planoLote.sufixoFinal,
+      totalSolicitado: planoLote.quantidade,
+      totalCriadas: resultado.criadas.length,
+      totalIgnoradas: resultado.ignoradas.length,
+      atividadesVinculadas: resultado.atividadesVinculadas,
+      componenteVinculado: resultado.componenteVinculado,
+      criadas: resultado.criadas,
+      ignoradas: resultado.ignoradas,
+    });
+  } catch (err) {
+    if (err?.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        ok: false,
+        message: "Conflito de duplicidade ao criar lote de agrupamentos.",
+      });
+    }
+    responderErro(res, err, "Não foi possível criar o lote de turmas de agrupamento.");
   }
 });
 
@@ -602,11 +1023,17 @@ router.put("/:id", exigirGestao, async (req, res) => {
     }
 
     const campos = Object.keys(c);
-    if (!campos.length) throw falha(400, "Nada para atualizar.");
-    await pool.query(
-      `UPDATE agrupamentos SET ${campos.map((k) => `${k} = ?`).join(", ")} WHERE id = ? AND escola_id = ?`,
-      [...campos.map((k) => c[k]), agr.id, escola_id]
-    );
+    const temTurmaIds = Array.isArray(req.body?.turma_ids);
+    if (!campos.length && !temTurmaIds) throw falha(400, "Nada para atualizar.");
+    if (campos.length) {
+      await pool.query(
+        `UPDATE agrupamentos SET ${campos.map((k) => `${k} = ?`).join(", ")} WHERE id = ? AND escola_id = ?`,
+        [...campos.map((k) => c[k]), agr.id, escola_id]
+      );
+    }
+    if (temTurmaIds) {
+      await sincronizarTurmasAgrupamento(escola_id, agr.id, req.body.turma_ids);
+    }
     res.json(await buscarAgrupamento(escola_id, agr.id));
   } catch (err) {
     if (err?.code === "ER_DUP_ENTRY") {
@@ -634,6 +1061,7 @@ router.delete("/:id", exigirGestao, async (req, res) => {
     if ((Number(alunos) > 0 || Number(mods) > 0) && !forcar) {
       throw falha(409, `Esta turma possui ${alunos} aluno(s) enturmado(s) e ${mods} professor(es) modulado(s). Confirme a exclusão para removê-los do agrupamento.`, { alunos: Number(alunos), modulacoes: Number(mods) });
     }
+    await pool.query(`DELETE FROM agrupamento_turmas WHERE agrupamento_id = ? AND escola_id = ?`, [agr.id, escola_id]).catch(() => {});
     await pool.query(`DELETE FROM agrupamentos WHERE id = ? AND escola_id = ?`, [agr.id, escola_id]);
     res.json({ message: "Turma de agrupamento excluída." });
   } catch (err) {
@@ -883,7 +1311,14 @@ router.get("/:id/candidatos", async (req, res) => {
     params.push(limite);
 
     const [rows] = await pool.query(sql, params);
-    res.json(rows);
+    const agrIds = (rows || []).map((r) => Number(r.id)).filter(Boolean);
+    const tMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
+    res.json(
+      (rows || []).map((r) => {
+        const tIds = Array.from(tMap.get(Number(r.id)) || []);
+        return { ...r, turma_ids: tIds, total_turmas: tIds.length };
+      })
+    );
   } catch (err) {
     responderErro(res, err, "Não foi possível buscar os alunos.");
   }
