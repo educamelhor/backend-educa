@@ -5,6 +5,114 @@ import { resolverEtapaIdESerieOrdem } from "../services/onda1Fundacao2027Service
 
 const router = express.Router();
 
+/**
+ * Normaliza chave de turma para comparação anti-duplicidade dentro de (escola_id, ano, turno).
+ */
+export function normalizarChaveTurmaComparacao(str = "") {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
+/**
+ * Extrai de forma inteligente o prefixo base do lote sem duplicar a letra final
+ * caso o usuário tenha digitado "8º ANO A" em vez de "8º ANO" (preservando algarismos
+ * romanos de séries como "INFANTIL I", "1º SEGMENTO", etc.).
+ */
+export function extrairPrefixoBaseTurmaLote(nomeBruto = "", serieBruta = "") {
+  const raw = String(nomeBruto || "").replace(/\s+/g, " ").trim().toUpperCase();
+  const ser = String(serieBruta || "").replace(/\s+/g, " ").trim().toUpperCase();
+
+  if (!raw) {
+    return { prefixo: ser, letraDetectada: null };
+  }
+
+  // Caso 1: começa exatamente com a série selecionada seguida de letra única A-Z (ex.: "8º ANO A", "INFANTIL I - B")
+  if (ser) {
+    const serNorm = normalizarChaveTurmaComparacao(ser);
+    const mComSerie = raw.match(/^(.+?)[\s\-–]+([A-Z])$/);
+    if (mComSerie && normalizarChaveTurmaComparacao(mComSerie[1]) === serNorm) {
+      return { prefixo: mComSerie[1].trim(), letraDetectada: mComSerie[2] };
+    }
+  }
+
+  // Caso 2: padrão clássico escolar ("8º ANO A", "1ª SÉRIE C", "2º PERÍODO B", "INFANTIL II A", "TURMA A")
+  const mPadrao = raw.match(
+    /^(.+?(?:\bANO|\bS[EÉ]RIE|\bPER[IÍ]ODO|\bSEGMENTO|\bETAPA|\bINFANTIL\s+(?:I{1,3}|IV|V)|\bTURMA\s*\d*))[\s\-–]+([A-Z])$/i
+  );
+  if (mPadrao) {
+    return { prefixo: mPadrao[1].trim(), letraDetectada: mPadrao[2].toUpperCase() };
+  }
+
+  // Caso 3: 2+ palavras terminando em letra única A-Z, exceto algarismos romanos de etapa ("INFANTIL I", "ETAPA V")
+  const mGenerico = raw.match(/^(.+?)[\s\-–]+([A-Z])$/);
+  if (mGenerico) {
+    const base = mGenerico[1].trim();
+    const letra = mGenerico[2].toUpperCase();
+    const ehRomanoDeSerie =
+      (letra === "I" || letra === "V") &&
+      /\b(?:INFANTIL|MATERNAL|BERCARIO|BERÇÁRIO|SEGMENTO|ETAPA|CICLO|MODULO|MÓDULO)$/i.test(base);
+    if (!ehRomanoDeSerie) {
+      return { prefixo: base, letraDetectada: letra };
+    }
+  }
+
+  return { prefixo: raw, letraDetectada: null };
+}
+
+/**
+ * Gera e valida a sequência determinística de nomes de turmas em lote (A..Z).
+ */
+export function gerarNomesLoteTurmas({
+  nomeBase = "",
+  serie = "",
+  letraInicial = "A",
+  quantidade = 1,
+} = {}) {
+  const { prefixo } = extrairPrefixoBaseTurmaLote(nomeBase, serie);
+  if (!prefixo) {
+    return { ok: false, error: "Informe o nome base ou selecione a série da turma." };
+  }
+
+  const letra = String(letraInicial || "").trim().toUpperCase();
+  if (!/^[A-Z]$/.test(letra)) {
+    return { ok: false, error: "A letra inicial deve ser uma letra válida de A até Z." };
+  }
+
+  const qtd = Number(quantidade);
+  if (!Number.isInteger(qtd) || qtd < 1) {
+    return { ok: false, error: "A quantidade de turmas deve ser um número inteiro maior ou igual a 1." };
+  }
+
+  const codigoInicial = letra.charCodeAt(0);
+  const maxPermitido = 90 - codigoInicial + 1; // 'Z' = 90
+  if (qtd > maxPermitido) {
+    const letraFinalMax = "Z";
+    return {
+      ok: false,
+      error: `Começando pela letra ${letra}, é possível criar no máximo ${maxPermitido} turma(s) (de ${letra} até ${letraFinalMax}).`,
+    };
+  }
+
+  const nomes = [];
+  for (let i = 0; i < qtd; i++) {
+    const letraAtual = String.fromCharCode(codigoInicial + i);
+    nomes.push(`${prefixo} ${letraAtual}`);
+  }
+
+  return {
+    ok: true,
+    prefixo,
+    letraInicial: letra,
+    letraFinal: String.fromCharCode(codigoInicial + qtd - 1),
+    quantidade: qtd,
+    nomes,
+  };
+}
+
 
 // Middleware para validar e forÃ§ar filtro por escola
 function verificarEscola(req, res, next) {
@@ -98,6 +206,142 @@ router.post("/", verificarEscola, async (req, res) => {
   } catch (err) {
     console.error("Erro ao criar turma:", err);
     return res.status(500).json({ error: "Não foi possível criar a turma" });
+  }
+});
+
+/**
+ * ================================
+ * CRIAR TURMAS EM LOTE (Transacional + Anti-Duplicidade)
+ * POST /api/turmas/lote
+ * ================================
+ */
+router.post("/lote", verificarEscola, async (req, res) => {
+  const {
+    nome = "",
+    prefixo = "",
+    letra_inicial = "A",
+    quantidade = 1,
+    etapa = "",
+    etapa_id = null,
+    ano = "",
+    serie = "",
+    turno = "",
+    regime = "anual",
+  } = req.body || {};
+  const { escola_id } = req.user;
+
+  const etapaLimpa = String(etapa || "").trim().toUpperCase();
+  const turnoLimpo = String(turno || "").trim().toUpperCase();
+  const serieLimpa = String(serie || "").trim().toUpperCase();
+  const anoLimpo = String(ano || "").trim();
+  const regimeValido = ["anual", "semestral"].includes(String(regime || "").toLowerCase())
+    ? String(regime).toLowerCase()
+    : "anual";
+
+  if (!etapaLimpa || !turnoLimpo || !serieLimpa || !anoLimpo) {
+    return res.status(400).json({
+      ok: false,
+      error: "Etapa, turno, ano letivo e série são obrigatórios para criação em lote.",
+    });
+  }
+
+  const planoLote = gerarNomesLoteTurmas({
+    nomeBase: prefixo || nome,
+    serie: serieLimpa,
+    letraInicial: letra_inicial,
+    quantidade,
+  });
+
+  if (!planoLote.ok) {
+    return res.status(400).json({ ok: false, error: planoLote.error });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // Consulta turmas já existentes na escola no mesmo ano letivo e turno
+    const [existentesRows] = await conn.query(
+      "SELECT id, nome FROM turmas WHERE escola_id = ? AND CAST(ano AS CHAR) = ? AND UPPER(TRIM(turno)) = ?",
+      [escola_id, anoLimpo, turnoLimpo]
+    );
+    const mapaExistentes = new Map();
+    for (const row of existentesRows || []) {
+      mapaExistentes.set(normalizarChaveTurmaComparacao(row.nome), row);
+    }
+
+    const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
+      conn,
+      escola_id,
+      { etapa: etapaLimpa, etapa_id, serie: serieLimpa, nome: planoLote.nomes[0] }
+    );
+
+    const criadas = [];
+    const ignoradas = [];
+
+    for (const nomeTurma of planoLote.nomes) {
+      const chave = normalizarChaveTurmaComparacao(nomeTurma);
+      if (mapaExistentes.has(chave)) {
+        const ex = mapaExistentes.get(chave);
+        ignoradas.push({ id: ex.id, nome: ex.nome });
+        continue;
+      }
+
+      const [ins] = await conn.query(
+        "INSERT INTO turmas (nome, etapa, etapa_id, ano, serie, serie_ordem, turno, regime, escola_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+          nomeTurma,
+          etapaLimpa,
+          etapaIdCanon,
+          anoLimpo,
+          serieLimpa,
+          serieOrdemCanon,
+          turnoLimpo,
+          regimeValido,
+          escola_id,
+        ]
+      );
+      criadas.push({ id: ins.insertId, nome: nomeTurma });
+      mapaExistentes.set(chave, { id: ins.insertId, nome: nomeTurma });
+    }
+
+    await conn.commit();
+
+    if (criadas.length === 0) {
+      return res.status(409).json({
+        ok: false,
+        error: "Todas as turmas deste intervalo já estão cadastradas neste ano letivo e turno.",
+        totalSolicitado: planoLote.quantidade,
+        totalCriadas: 0,
+        totalIgnoradas: ignoradas.length,
+        criadas: [],
+        ignoradas,
+      });
+    }
+
+    return res.status(201).json({
+      ok: true,
+      message: `${criadas.length} turma(s) criada(s) com sucesso (${criadas[0].nome} até ${criadas[criadas.length - 1].nome}).`,
+      prefixo: planoLote.prefixo,
+      letraInicial: planoLote.letraInicial,
+      letraFinal: planoLote.letraFinal,
+      totalSolicitado: planoLote.quantidade,
+      totalCriadas: criadas.length,
+      totalIgnoradas: ignoradas.length,
+      etapa_id: etapaIdCanon,
+      serie_ordem: serieOrdemCanon,
+      criadas,
+      ignoradas,
+    });
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    console.error("Erro ao criar turmas em lote:", err);
+    return res.status(500).json({
+      ok: false,
+      error: "Não foi possível criar o lote de turmas. Nenhuma alteração parcial foi gravada.",
+    });
+  } finally {
+    conn.release();
   }
 });
 
