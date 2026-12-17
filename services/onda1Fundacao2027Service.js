@@ -785,6 +785,54 @@ async function _executarMigracaoOnda1(db) {
   } catch (err) {
     console.warn("[ONDA1-2027] Aviso na migração de grade_base:", err.message);
   }
+
+  // ── 10. ISOLAMENTO DE EXCLUSÃO DE PROFESSORES POR ANO LETIVO ──────────────
+  try {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS professor_anos_excluidos (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        escola_id INT NOT NULL,
+        professor_id INT NOT NULL,
+        ano_letivo SMALLINT UNSIGNED NOT NULL,
+        excluido_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_prof_ano_excluido (escola_id, professor_id, ano_letivo),
+        INDEX idx_pae_escola_ano (escola_id, ano_letivo)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    if (await tableExists(db, "professores")) {
+      const colsProf = await getTableColumns(db, "professores");
+      if (!colsProf.has("criado_ano_letivo")) {
+        await db.query(
+          `ALTER TABLE professores ADD COLUMN criado_ano_letivo SMALLINT UNSIGNED DEFAULT NULL COMMENT 'Ano letivo em que o cadastro foi criado' AFTER escola_id`
+        );
+        await db.query(
+          `UPDATE professores SET criado_ano_letivo = ? WHERE criado_ano_letivo IS NULL`,
+          [Number(anoPadrao)]
+        );
+        console.log("[ONDA1-2027] Coluna 'criado_ano_letivo' e tabela 'professor_anos_excluidos' prontas ✅");
+      }
+    }
+  } catch (err) {
+    console.warn("[ONDA1-2027] Aviso na migração de professor_anos_excluidos:", err.message);
+  }
+}
+
+/**
+ * Decide determinísticamente se a exclusão de um professor em `anoAlvo` deve apenas
+ * isolá-lo/ocultá-lo naquele ano (preservando outros anos letivos intactos) ou remover
+ * fisicamente o registro quando criado exclusivamente em `anoAlvo` sem vínculos externos.
+ */
+export function decidirModoExclusaoProfessorAno({
+  criadoAnoLetivo = null,
+  anoAlvo,
+  anoVigente,
+  temDadosEmOutroAno = false,
+} = {}) {
+  if (temDadosEmOutroAno) return "ISOLAR_NO_ANO";
+  const anoCriacaoEfetivo = Number(criadoAnoLetivo) || Number(anoVigente);
+  if (Number(anoAlvo) !== anoCriacaoEfetivo) return "ISOLAR_NO_ANO";
+  return "EXCLUIR_DEFINITIVO";
 }
 
 export function ensureOnda1Schema2027(db) {

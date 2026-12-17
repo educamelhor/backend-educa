@@ -34,7 +34,11 @@ import {
   isPerfilDiretorOuVice,
 } from "../utils/diarioBloqueioHelper.js";
 import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
-import { ensureOnda1Schema2027, normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.js";
+import {
+  ensureOnda1Schema2027,
+  normalizarAnoLetivoParam,
+  decidirModoExclusaoProfessorAno,
+} from "../services/onda1Fundacao2027Service.js";
 import { getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
 import { decrypt } from "../modules/agente/agente.crypt.js";
 import { EducaDFBrowser } from "../modules/agente/educadf/educadf.browser.js";
@@ -343,14 +347,18 @@ router.get("/", verificarEscola, async (req, res) => {
     const anoPadrao = getAnoLetivoAtual();
     const anoFiltro = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, anoPadrao);
 
+    await ensureOnda1Schema2027(pool);
+
     let rows;
     if (turnoFiltro) {
-      // Filtra no banco: só professores que têm ao menos 1 vínculo no turno e ano_letivo informados
+      // Filtra no banco: só professores que têm ao menos 1 vínculo no turno e ano_letivo informados (e não excluídos naquele ano)
       [rows] = await pool.query(
         `SELECT
           p.id,
           p.cpf,
           p.nome,
+          p.apelido,
+          COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
           p.foto,
           p.data_nascimento,
           p.sexo,
@@ -360,6 +368,12 @@ router.get("/", verificarEscola, async (req, res) => {
         LEFT JOIN escolas e ON p.escola_id = e.id
         WHERE p.escola_id = ?
           AND p.status != 'inativo'
+          AND NOT EXISTS (
+            SELECT 1 FROM professor_anos_excluidos pae
+             WHERE pae.escola_id = p.escola_id
+               AND pae.professor_id = p.id
+               AND pae.ano_letivo = ?
+          )
           AND EXISTS (
             SELECT 1 FROM professor_vinculos pv
             WHERE pv.professor_id = p.id
@@ -369,7 +383,7 @@ router.get("/", verificarEscola, async (req, res) => {
           )
         GROUP BY p.id
         ORDER BY p.nome`,
-        [escola_id, anoFiltro, turnoFiltro]
+        [escola_id, anoFiltro, anoFiltro, turnoFiltro]
       );
     } else {
       [rows] = await pool.query(
@@ -377,6 +391,8 @@ router.get("/", verificarEscola, async (req, res) => {
           p.id,
           p.cpf,
           p.nome,
+          p.apelido,
+          COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
           p.foto,
           p.data_nascimento,
           p.sexo,
@@ -385,9 +401,19 @@ router.get("/", verificarEscola, async (req, res) => {
         FROM professores p
         LEFT JOIN escolas e ON p.escola_id = e.id
         WHERE p.escola_id = ?
+          AND (p.criado_ano_letivo IS NULL OR p.criado_ano_letivo <= ? OR EXISTS (
+            SELECT 1 FROM professor_vinculos pv2
+             WHERE pv2.professor_id = p.id AND pv2.escola_id = p.escola_id AND pv2.ano_letivo = ?
+          ))
+          AND NOT EXISTS (
+            SELECT 1 FROM professor_anos_excluidos pae
+             WHERE pae.escola_id = p.escola_id
+               AND pae.professor_id = p.id
+               AND pae.ano_letivo = ?
+          )
         GROUP BY p.id
         ORDER BY p.nome`,
-        [escola_id]
+        [escola_id, anoFiltro, anoFiltro, anoFiltro]
       );
     }
 
@@ -4034,7 +4060,9 @@ router.post("/", verificarEscola, async (req, res) => {
       nome,
       data_nascimento,
       sexo,
-      // Campos de vínculo (opcionais — para compatibilidade com fluxo legado)
+      apelido = null,
+      eh_vaga_generica = null,
+      // Campos de vínculo (opcionais — para compatibilidade com fluxo legado e cadastro rápido)
       disciplina_id = null,
       turno = null,
       aulas = 0,
@@ -4044,48 +4072,124 @@ router.post("/", verificarEscola, async (req, res) => {
 
     const semVal = semestre != null ? Number(semestre) : null;
     const cpfLimpo = String(cpf || "").replace(/\D/g, "");
+    const nomeLimpo = String(nome || apelido || "").trim();
+    const apelidoLimpo = apelido ? String(apelido).trim().slice(0, 40) : null;
 
-    if (!cpfLimpo || cpfLimpo.length !== 11 || !nome) {
-      return res.status(400).json({ message: "CPF (11 dígitos) e nome são obrigatórios." });
+    if (!nomeLimpo) {
+      return res.status(400).json({ message: "Informe o nome ou apelido do professor (ex.: Maria ou Prof_1)." });
+    }
+    if (cpfLimpo && cpfLimpo.length !== 11) {
+      return res.status(400).json({ message: "Quando informado, o CPF deve conter 11 dígitos numéricos (ou deixe em branco para vaga/cadastro rápido)." });
     }
 
-    // ✅ Verifica duplicata por CPF puro (não mais por CPF+disciplina)
-    const [[existente]] = await pool.query(
-      `SELECT id, nome, cpf, status FROM professores
-        WHERE REPLACE(REPLACE(cpf, '.', ''), '-', '') = ? AND escola_id = ? LIMIT 1`,
-      [cpfLimpo, escola_id]
-    );
+    const anoPadraoCadastro = getAnoLetivoAtual();
+    const anoNovoVinc = normalizarAnoLetivoParam(req.body.ano_letivo || req.body.ano, anoPadraoCadastro);
 
-    if (existente) {
-      // Retorna 409 com os dados do professor existente para o frontend decidir
-      return res.status(409).json({
-        message: "Professor já cadastrado com este CPF.",
-        professor_existente: existente
-      });
+    // ✅ Verifica duplicata por CPF puro somente quando o CPF foi informado
+    if (cpfLimpo.length === 11) {
+      await ensureOnda1Schema2027(pool);
+      const [[existente]] = await pool.query(
+        `SELECT id, nome, cpf, status FROM professores
+          WHERE REPLACE(REPLACE(cpf, '.', ''), '-', '') = ? AND escola_id = ? LIMIT 1`,
+        [cpfLimpo, escola_id]
+      );
+
+      if (existente) {
+        // Se o professor havia sido excluído APENAS deste ano letivo (ex.: 2027), re-inclui neste ano sem duplicar registro!
+        const [[estavaExcluidoNoAno]] = await pool.query(
+          `SELECT id FROM professor_anos_excluidos
+            WHERE escola_id = ? AND professor_id = ? AND ano_letivo = ? LIMIT 1`,
+          [escola_id, existente.id, anoNovoVinc]
+        ).catch(() => [[null]]);
+
+        if (estavaExcluidoNoAno) {
+          await pool.query(
+            `DELETE FROM professor_anos_excluidos
+              WHERE escola_id = ? AND professor_id = ? AND ano_letivo = ?`,
+            [escola_id, existente.id, anoNovoVinc]
+          );
+          if (existente.status === "inativo") {
+            await pool.query(
+              `UPDATE professores SET status = 'ativo', nome = UPPER(?) WHERE id = ? AND escola_id = ?`,
+              [nomeLimpo, existente.id, escola_id]
+            );
+          }
+          if (disciplina_id && turno) {
+            const connReinc = await pool.getConnection();
+            try {
+              await connReinc.beginTransaction();
+              await upsertVinculoConsolidado(connReinc, {
+                escolaId: escola_id,
+                professorId: existente.id,
+                turno,
+                disciplinaId: disciplina_id,
+                etapaId: null,
+                aulas: Number(aulas) || 0,
+                semestre: semVal ?? 0,
+                anoLetivo: anoNovoVinc,
+              });
+              await connReinc.commit();
+            } catch {
+              try { await connReinc.rollback(); } catch {}
+            } finally {
+              connReinc.release();
+            }
+          }
+          await pool.query(
+            `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo)
+               VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
+            [cpfLimpo, nomeLimpo, escola_id]
+          );
+          return res.status(201).json({
+            message: `Professor reincluído no Ano Letivo ${anoNovoVinc} com sucesso.`,
+            id: existente.id,
+            nome: nomeLimpo.toUpperCase(),
+            apelido: apelidoLimpo,
+            eh_vaga_generica: 0,
+            reincluido_ano_letivo: anoNovoVinc,
+          });
+        }
+
+        return res.status(409).json({
+          message: "Professor já cadastrado com este CPF.",
+          professor_existente: existente,
+        });
+      }
     }
 
-    // Insere o professor (sem disciplina_id/turno — agora ficam em professor_vinculos)
+    const vagaFlag =
+      eh_vaga_generica !== null && eh_vaga_generica !== undefined
+        ? Number(Boolean(eh_vaga_generica))
+        : cpfLimpo.length === 11
+        ? 0
+        : 1;
+
+    await ensureOnda1Schema2027(pool);
+
+    // Insere o professor registrando o ano_letivo de origem (impede vazar professor futuro em 2026!)
     const [insertResult] = await pool.query(
-      `INSERT INTO professores (cpf, nome, data_nascimento, sexo, escola_id, status,
+      `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, data_nascimento, sexo, escola_id, criado_ano_letivo, status,
                                 disciplina_id, turno, aulas)
-       VALUES (?, UPPER(?), ?, ?, ?, 'ativo', ?, ?, ?)`,
+       VALUES (?, UPPER(?), ?, ?, ?, ?, ?, ?, 'ativo', ?, ?, ?)`,
       [
-        cpfLimpo,
-        nome,
+        cpfLimpo.length === 11 ? cpfLimpo : null,
+        nomeLimpo,
+        apelidoLimpo,
+        vagaFlag,
         data_nascimento || null,
         sexo || null,
         escola_id,
-        disciplina_id || null, // evita erro "Incorrect integer value: ''"
+        anoNovoVinc,
+        disciplina_id || null,
         turno || null,
-        Number(aulas) || 0
+        Number(aulas) || 0,
       ]
     );
 
     const novoProfId = insertResult.insertId;
 
-    // Se vieram dados de vínculo no body, cria o primeiro vínculo automaticamente (sem duplicar quando etapa_id é NULL)
+    // Se vieram dados de vínculo no body, cria o primeiro vínculo automaticamente
     if (disciplina_id && turno) {
-      const anoNovoVinc = normalizarAnoLetivoParam(req.body.ano_letivo || req.body.ano, getAnoLetivoAtual());
       const connVinc = await pool.getConnection();
       try {
         await connVinc.beginTransaction();
@@ -4107,21 +4211,215 @@ router.post("/", verificarEscola, async (req, res) => {
       }
     }
 
-    // Cria/atualiza registro na tabela usuarios para habilitar login
-    await pool.query(
-      `INSERT INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo)
-         VALUES (?, UPPER(?), 'professor', ?, '', 1)
-         ON DUPLICATE KEY UPDATE nome=VALUES(nome), perfil='professor', ativo=1`,
-      [cpfLimpo, nome, escola_id]
-    );
+    // Cria pré-cadastro em `usuarios` APENAS se CPF real foi informado,
+    // usando INSERT IGNORE para JAMAIS sobrescrever perfil de Diretor/Coordenador ou senha existente!
+    if (cpfLimpo.length === 11) {
+      await pool.query(
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo)
+           VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
+        [cpfLimpo, nomeLimpo, escola_id]
+      );
+    }
 
-    res.status(201).json({ message: "Professor cadastrado com sucesso.", id: novoProfId });
+    res.status(201).json({
+      message: "Professor cadastrado com sucesso.",
+      id: novoProfId,
+      nome: nomeLimpo.toUpperCase(),
+      apelido: apelidoLimpo,
+      eh_vaga_generica: vagaFlag,
+    });
   } catch (err) {
     if (err.code === "ER_DUP_ENTRY") {
       return res.status(409).json({ message: "Conflito: professor já cadastrado com esta configuração." });
     }
     console.error("Erro ao cadastrar professor:", err);
     res.status(500).json({ message: "Erro ao cadastrar professor." });
+  }
+});
+
+// ────────────────────────────────────────────────
+// POST: Gerador 1-Clique de Vagas / Professores Genéricos (Prof_1, Prof_5...)
+// Ideal para carências e elaboração de horários estilo Urânia sem exigir CPF
+// ────────────────────────────────────────────────
+router.post("/gerar-vaga-rapida", verificarEscola, async (req, res) => {
+  try {
+    const { escola_id } = req.user;
+    const {
+      prefixo = "Prof",
+      quantidade = 1,
+      disciplina_id = null,
+      turno = null,
+      aulas = 0,
+      semestre = 0,
+      ano_letivo = null,
+    } = req.body || {};
+
+    const qtd = Math.min(Math.max(Number(quantidade) || 1, 1), 30);
+    const prefLimpo = String(prefixo || "Prof").trim().replace(/\s+/g, "_").slice(0, 24) || "Prof";
+    const anoVal = normalizarAnoLetivoParam(ano_letivo, getAnoLetivoAtual());
+
+    const [existentes] = await pool.query(
+      "SELECT nome FROM professores WHERE escola_id = ?",
+      [escola_id]
+    );
+    const nomesSet = new Set((existentes || []).map((r) => String(r.nome || "").toUpperCase().trim()));
+
+    let seq = 1;
+    const criados = [];
+
+    for (let i = 0; i < qtd; i++) {
+      let candidato = "";
+      while (seq < 5000) {
+        candidato = `${prefLimpo}_${seq}`;
+        seq++;
+        if (!nomesSet.has(candidato.toUpperCase())) {
+          nomesSet.add(candidato.toUpperCase());
+          break;
+        }
+      }
+
+      await ensureOnda1Schema2027(pool);
+      const [ins] = await pool.query(
+        `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, escola_id, criado_ano_letivo, status, disciplina_id, turno, aulas)
+         VALUES (NULL, UPPER(?), ?, 1, ?, ?, 'ativo', ?, ?, ?)`,
+        [
+          candidato,
+          candidato,
+          escola_id,
+          anoVal,
+          disciplina_id || null,
+          turno || null,
+          Number(aulas) || 0,
+        ]
+      );
+      const pid = ins.insertId;
+
+      if (disciplina_id && turno) {
+        const connVinc = await pool.getConnection();
+        try {
+          await connVinc.beginTransaction();
+          await upsertVinculoConsolidado(connVinc, {
+            escolaId: escola_id,
+            professorId: pid,
+            turno,
+            disciplinaId: Number(disciplina_id),
+            etapaId: null,
+            aulas: Number(aulas) || 0,
+            semestre: Number(semestre) || 0,
+            anoLetivo: anoVal,
+          });
+          await connVinc.commit();
+        } catch {
+          try { await connVinc.rollback(); } catch {}
+        } finally {
+          connVinc.release();
+        }
+      }
+
+      criados.push({
+        id: pid,
+        nome: candidato.toUpperCase(),
+        apelido: candidato,
+        cpf: null,
+        eh_vaga_generica: 1,
+      });
+    }
+
+    return res.status(201).json({
+      ok: true,
+      message: criados.length === 1 ? `Vaga ${criados[0].nome} criada.` : `${criados.length} vagas criadas.`,
+      criados,
+    });
+  } catch (err) {
+    console.error("Erro ao gerar vaga rápida:", err);
+    return res.status(500).json({ message: "Erro ao gerar vaga rápida de professor." });
+  }
+});
+
+// ────────────────────────────────────────────────
+// PATCH: Atualizar Nome / Apelido / CPF de professor ou efetivar Vaga (Prof_1 -> Titular Real)
+// Mantém o mesmo `professor_id`, preservando 100% da Modulação e da Grade Horária!
+// ────────────────────────────────────────────────
+router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
+  try {
+    const profId = Number(req.params.id);
+    const { escola_id } = req.user;
+    const { nome, apelido, cpf } = req.body || {};
+
+    const [[atual]] = await pool.query(
+      "SELECT id, nome, apelido, cpf, eh_vaga_generica FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
+      [profId, escola_id]
+    );
+    if (!atual) {
+      return res.status(404).json({ message: "Professor não encontrado." });
+    }
+
+    const novoNome = nome !== undefined ? String(nome || "").trim() : atual.nome;
+    if (!novoNome) {
+      return res.status(400).json({ message: "O nome do professor não pode ficar vazio." });
+    }
+
+    const novoApelido =
+      apelido !== undefined
+        ? String(apelido || "").trim().slice(0, 40) || null
+        : atual.apelido;
+
+    let novoCpf = atual.cpf;
+    if (cpf !== undefined) {
+      const digits = String(cpf || "").replace(/\D/g, "");
+      if (digits.length === 0) {
+        novoCpf = null;
+      } else if (digits.length === 11) {
+        const [[dup]] = await pool.query(
+          `SELECT id, nome FROM professores
+            WHERE REPLACE(REPLACE(cpf, '.', ''), '-', '') = ? AND escola_id = ? AND id != ? LIMIT 1`,
+          [digits, escola_id, profId]
+        );
+        if (dup) {
+          return res.status(409).json({
+            message: `Este CPF já pertence a outro cadastro (${dup.nome}). Use Substituição Docente se desejar unificar.`,
+          });
+        }
+        novoCpf = digits;
+      } else {
+        return res.status(400).json({ message: "CPF inválido: informe 11 dígitos ou deixe em branco." });
+      }
+    }
+
+    const novaFlagVaga = novoCpf ? 0 : /^PROF[_\s-]?\d+$/i.test(novoNome) ? 1 : 0;
+
+    await pool.query(
+      `UPDATE professores
+          SET nome = UPPER(?),
+              apelido = ?,
+              cpf = ?,
+              eh_vaga_generica = ?
+        WHERE id = ? AND escola_id = ?`,
+      [novoNome, novoApelido, novoCpf, novaFlagVaga, profId, escola_id]
+    );
+
+    if (novoCpf) {
+      await pool.query(
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo)
+           VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
+        [novoCpf, novoNome, escola_id]
+      );
+    }
+
+    return res.json({
+      ok: true,
+      message: "Cadastro do professor atualizado mantendo 100% da grade e modulação.",
+      professor: {
+        id: profId,
+        nome: novoNome.toUpperCase(),
+        apelido: novoApelido,
+        cpf: novoCpf,
+        eh_vaga_generica: novaFlagVaga,
+      },
+    });
+  } catch (err) {
+    console.error("Erro ao atualizar dados básicos do professor:", err);
+    return res.status(500).json({ message: "Erro ao atualizar professor." });
   }
 });
 
@@ -4329,93 +4627,267 @@ router.put("/ativar/:id", verificarEscola, async (req, res) => {
 });
 
 // ────────────────────────────────────────────────
-// DELETE: Excluir professor
-// Limpa registros dependentes (modulação, preferências) antes de excluir
+// Helper Transacional: Excluir / Isolar Professor no Ano Letivo Selecionado
+// Garante que excluir em 2027 JAMAIS apague vínculos, modulação, login ou histórico de 2026 (e vice-versa).
+// ────────────────────────────────────────────────
+async function excluirProfessorNoAnoLetivo(executor, { escolaId, professorId, anoAlvo, anoVigente }) {
+  const id = Number(professorId);
+  const escId = Number(escolaId);
+  const ano = Number(anoAlvo);
+
+  const [[prof]] = await executor.query(
+    "SELECT id, cpf, nome, criado_ano_letivo FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
+    [id, escId]
+  );
+  if (!prof) return { encontrado: false };
+
+  // 1) Remove APENAS vínculos, modulações, preferências, disponibilidades e slots do ANO ALVO
+  await executor
+    .query("DELETE FROM professor_vinculos WHERE professor_id = ? AND escola_id = ? AND ano_letivo = ?", [
+      id,
+      escId,
+      ano,
+    ])
+    .catch(() => {});
+
+  await executor.query(
+    `DELETE m FROM modulacao m
+      INNER JOIN turmas t ON t.id = m.turma_id
+      WHERE m.professor_id = ? AND m.escola_id = ? AND CAST(t.ano AS UNSIGNED) = ?`,
+    [id, escId, ano]
+  );
+
+  await executor
+    .query(
+      `DELETE am FROM agrupamento_modulacao am
+        INNER JOIN agrupamentos g ON g.id = am.agrupamento_id
+        WHERE am.professor_id = ? AND am.escola_id = ? AND g.ano_letivo = ?`,
+      [id, escId, ano]
+    )
+    .catch(() => {});
+
+  await executor
+    .query("DELETE FROM grade_preferencias_professor WHERE professor_id = ? AND ano_letivo = ?", [id, ano])
+    .catch(() => {});
+
+  await executor
+    .query("DELETE FROM grade_disponibilidades WHERE professor_id = ? AND escola_id = ? AND ano_letivo = ?", [
+      id,
+      escId,
+      ano,
+    ])
+    .catch(() => {});
+
+  await executor
+    .query(
+      `DELETE gs FROM grade_slot gs
+        INNER JOIN grade_resultado gr ON gr.id = gs.resultado_id
+        WHERE gs.professor_id = ? AND gr.escola_id = ? AND gr.ano_letivo = ?`,
+      [id, escId, ano]
+    )
+    .catch(() => {});
+
+  // 2) Verifica se o docente possui registros/histórico em QUALQUER OUTRO ano letivo (!= anoAlvo)
+  let temDadosEmOutroAno = false;
+
+  const [[vOutro]] = await executor
+    .query(
+      "SELECT 1 AS ok FROM professor_vinculos WHERE professor_id = ? AND escola_id = ? AND ano_letivo <> ? LIMIT 1",
+      [id, escId, ano]
+    )
+    .catch(() => [[null]]);
+  if (vOutro?.ok) temDadosEmOutroAno = true;
+
+  if (!temDadosEmOutroAno) {
+    const [[mOutro]] = await executor
+      .query(
+        `SELECT 1 AS ok FROM modulacao m
+          INNER JOIN turmas t ON t.id = m.turma_id
+          WHERE m.professor_id = ? AND m.escola_id = ? AND CAST(t.ano AS UNSIGNED) <> ? LIMIT 1`,
+        [id, escId, ano]
+      )
+      .catch(() => [[null]]);
+    if (mOutro?.ok) temDadosEmOutroAno = true;
+  }
+
+  if (!temDadosEmOutroAno) {
+    const [[amOutro]] = await executor
+      .query(
+        `SELECT 1 AS ok FROM agrupamento_modulacao am
+          INNER JOIN agrupamentos g ON g.id = am.agrupamento_id
+          WHERE am.professor_id = ? AND am.escola_id = ? AND g.ano_letivo <> ? LIMIT 1`,
+        [id, escId, ano]
+      )
+      .catch(() => [[null]]);
+    if (amOutro?.ok) temDadosEmOutroAno = true;
+  }
+
+  if (!temDadosEmOutroAno) {
+    const [[gsOutro]] = await executor
+      .query(
+        `SELECT 1 AS ok FROM grade_slot gs
+          INNER JOIN grade_resultado gr ON gr.id = gs.resultado_id
+          WHERE gs.professor_id = ? AND gr.escola_id = ? AND gr.ano_letivo <> ? LIMIT 1`,
+        [id, escId, ano]
+      )
+      .catch(() => [[null]]);
+    if (gsOutro?.ok) temDadosEmOutroAno = true;
+  }
+
+  if (!temDadosEmOutroAno) {
+    const [[chOutro]] = await executor
+      .query(
+        "SELECT 1 AS ok FROM professores_chamada_aulas WHERE professor_id = ? AND escola_id = ? AND ano_letivo <> ? LIMIT 1",
+        [id, escId, ano]
+      )
+      .catch(() => [[null]]);
+    if (chOutro?.ok) temDadosEmOutroAno = true;
+  }
+
+  const modo = decidirModoExclusaoProfessorAno({
+    criadoAnoLetivo: prof.criado_ano_letivo,
+    anoAlvo: ano,
+    anoVigente,
+    temDadosEmOutroAno,
+  });
+
+  if (modo === "ISOLAR_NO_ANO") {
+    await executor.query(
+      `INSERT INTO professor_anos_excluidos (escola_id, professor_id, ano_letivo, excluido_em)
+       VALUES (?, ?, ?, NOW())
+       ON DUPLICATE KEY UPDATE excluido_em = NOW()`,
+      [escId, id, ano]
+    );
+    return { encontrado: true, modo: "ISOLAR_NO_ANO", nome: prof.nome };
+  }
+
+  // Modo EXCLUIR_DEFINITIVO: professor foi criado exclusivamente em `anoAlvo` e não tem histórico em nenhum outro ano
+  await executor.query("DELETE FROM professor_anos_excluidos WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
+  await executor.query("DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
+  await executor.query("DELETE FROM prof_preferencias WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
+  await executor.query("DELETE FROM grade_preferencias_professor WHERE professor_id = ?", [id]).catch(() => {});
+  await executor.query("DELETE FROM grade_alocacoes WHERE professor_id = ?", [id]).catch(() => {});
+  await executor.query("DELETE FROM grade_atribuicoes WHERE professor_id = ?", [id]).catch(() => {});
+  await executor.query("DELETE FROM grade_disponibilidades WHERE professor_id = ?", [id]).catch(() => {});
+  await executor.query("UPDATE grade_locks SET professor_id = NULL WHERE professor_id = ?", [id]).catch(() => {});
+
+  await executor.query("DELETE FROM professores WHERE id = ? AND escola_id = ?", [id, escId]);
+
+  if (prof.cpf && ano <= Number(anoVigente)) {
+    await executor.query(
+      "DELETE FROM usuarios WHERE cpf = ? AND perfil = 'professor' AND escola_id = ?",
+      [prof.cpf, escId]
+    );
+  }
+
+  return { encontrado: true, modo: "EXCLUIR_DEFINITIVO", nome: prof.nome };
+}
+
+// ────────────────────────────────────────────────
+// DELETE: Excluir professor (escopado ao ano_letivo selecionado)
 // ────────────────────────────────────────────────
 router.delete("/:id", verificarEscola, async (req, res) => {
+  const conn = await pool.getConnection();
   try {
     const { id } = req.params;
     const { escola_id } = req.user;
-
-    const [[prof]] = await pool.query(
-      "SELECT cpf, nome FROM professores WHERE id = ? AND escola_id = ?",
-      [id, escola_id]
-    );
-    if (!prof) return res.status(404).json({ message: "Professor não encontrado." });
-
-    // 1) Limpa registros dependentes que impedem exclusão (FK sem CASCADE)
-    await pool.query("DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ?", [id, escola_id]);
-    await pool.query("DELETE FROM prof_preferencias WHERE professor_id = ? AND escola_id = ?", [id, escola_id]);
-    await pool.query("DELETE FROM grade_preferencias_professor WHERE professor_id = ?", [id]);
-    await pool.query("DELETE FROM grade_alocacoes WHERE professor_id = ?", [id]);
-    await pool.query("DELETE FROM grade_atribuicoes WHERE professor_id = ?", [id]);
-    await pool.query("DELETE FROM grade_disponibilidades WHERE professor_id = ?", [id]);
-    await pool.query("UPDATE grade_locks SET professor_id = NULL WHERE professor_id = ?", [id]);
-
-    // 2) Exclui o professor
-    await pool.query("DELETE FROM professores WHERE id = ? AND escola_id = ?", [id, escola_id]);
-
-    // 3) Remove usuário vinculado (perfil professor)
-    await pool.query(
-      "DELETE FROM usuarios WHERE cpf = ? AND perfil = 'professor' AND escola_id = ?",
-      [prof.cpf, escola_id]
+    const anoVigente = getAnoLetivoAtual();
+    const anoAlvo = normalizarAnoLetivoParam(
+      req.query.ano_letivo || req.query.ano || req.body?.ano_letivo || req.body?.ano,
+      anoVigente
     );
 
-    res.json({ message: `Professor ${prof.nome} excluído com sucesso.` });
+    await ensureOnda1Schema2027(pool);
+    await conn.beginTransaction();
+
+    const resultado = await excluirProfessorNoAnoLetivo(conn, {
+      escolaId: escola_id,
+      professorId: id,
+      anoAlvo,
+      anoVigente,
+    });
+
+    if (!resultado.encontrado) {
+      await conn.rollback();
+      return res.status(404).json({ message: "Professor não encontrado." });
+    }
+
+    await conn.commit();
+
+    res.json({
+      ok: true,
+      ano_letivo: anoAlvo,
+      modo: resultado.modo,
+      message:
+        resultado.modo === "ISOLAR_NO_ANO"
+          ? `Professor ${resultado.nome} removido do Ano Letivo ${anoAlvo} (histórico de outros anos preservado).`
+          : `Professor ${resultado.nome} excluído do Ano Letivo ${anoAlvo} com sucesso.`,
+    });
   } catch (err) {
+    await conn.rollback().catch(() => {});
     console.error("Erro ao excluir professor:", err);
     res.status(500).json({ message: "Erro ao excluir professor." });
+  } finally {
+    conn.release();
   }
 });
 
 // ────────────────────────────────────────────────
-// POST: Exclusão em lote de professores
-// Body: { ids: [1, 2, 3, ...] }
+// POST: Exclusão em lote de professores (escopado ao ano_letivo selecionado)
+// Body: { ids: [1, 2, 3, ...], ano_letivo?: 2027 }
 // ────────────────────────────────────────────────
 router.post("/excluir-lote", verificarEscola, async (req, res) => {
   try {
-    const { ids } = req.body;
+    const { ids } = req.body || {};
     const { escola_id } = req.user;
+    const anoVigente = getAnoLetivoAtual();
+    const anoAlvo = normalizarAnoLetivoParam(
+      req.body?.ano_letivo || req.body?.ano || req.query?.ano_letivo || req.query?.ano,
+      anoVigente
+    );
 
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ message: "Nenhum professor selecionado." });
     }
 
+    await ensureOnda1Schema2027(pool);
+
     let excluidos = 0;
+    let isoladosNoAno = 0;
+    let removidosDefinitivos = 0;
     const erros = [];
 
     for (const id of ids) {
+      const conn = await pool.getConnection();
       try {
-        const [[prof]] = await pool.query(
-          "SELECT cpf, nome FROM professores WHERE id = ? AND escola_id = ?",
-          [id, escola_id]
-        );
-        if (!prof) continue;
-
-        // Limpa dependências
-        await pool.query("DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ?", [id, escola_id]);
-        await pool.query("DELETE FROM prof_preferencias WHERE professor_id = ? AND escola_id = ?", [id, escola_id]);
-        await pool.query("DELETE FROM grade_preferencias_professor WHERE professor_id = ?", [id]);
-        await pool.query("DELETE FROM grade_alocacoes WHERE professor_id = ?", [id]);
-        await pool.query("DELETE FROM grade_atribuicoes WHERE professor_id = ?", [id]);
-        await pool.query("DELETE FROM grade_disponibilidades WHERE professor_id = ?", [id]);
-        await pool.query("UPDATE grade_locks SET professor_id = NULL WHERE professor_id = ?", [id]);
-
-        // Exclui professor e usuário vinculado
-        await pool.query("DELETE FROM professores WHERE id = ? AND escola_id = ?", [id, escola_id]);
-        await pool.query(
-          "DELETE FROM usuarios WHERE cpf = ? AND perfil = 'professor' AND escola_id = ?",
-          [prof.cpf, escola_id]
-        );
-        excluidos++;
+        await conn.beginTransaction();
+        const r = await excluirProfessorNoAnoLetivo(conn, {
+          escolaId: escola_id,
+          professorId: id,
+          anoAlvo,
+          anoVigente,
+        });
+        await conn.commit();
+        if (r.encontrado) {
+          excluidos++;
+          if (r.modo === "ISOLAR_NO_ANO") isoladosNoAno++;
+          else removidosDefinitivos++;
+        }
       } catch (innerErr) {
+        await conn.rollback().catch(() => {});
         erros.push({ id, erro: innerErr.message });
+      } finally {
+        conn.release();
       }
     }
 
     res.json({
-      message: `${excluidos} professor(es) excluído(s) com sucesso.`,
+      ok: true,
+      ano_letivo: anoAlvo,
+      message: `${excluidos} professor(es) removido(s) do Ano Letivo ${anoAlvo} com sucesso (dados de outros anos preservados).`,
       excluidos,
+      isolados_no_ano: isoladosNoAno,
+      removidos_definitivos: removidosDefinitivos,
       erros: erros.length > 0 ? erros : undefined,
     });
   } catch (err) {
@@ -4557,8 +5029,14 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
 
     console.log(`[importar-pdf professores] Parser extraiu ${profs.length} professores`);
 
-    // ── Sincronização com banco ──
-    // Normaliza CPFs para comparação (banco pode ter pontos/traços)
+    // ── Sincronização com banco (respeitando isolamento de ano_letivo) ──
+    await ensureOnda1Schema2027(pool);
+    const anoVigentePdf = getAnoLetivoAtual();
+    const anoImportPdf = normalizarAnoLetivoParam(
+      req.body?.ano_letivo || req.body?.ano || req.query?.ano_letivo || req.query?.ano,
+      anoVigentePdf
+    );
+
     const normCpf = (c) => String(c || '').replace(/\D/g, '');
     const setCpfs = new Set(profs.map((p) => normCpf(p.cpf)));
     const [dbRowsAll] = await pool.query("SELECT id, cpf, status FROM professores WHERE escola_id = ?", [escolaId]);
@@ -4567,6 +5045,7 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
     const dbInactive = dbRowsAll.filter((r) => r.status !== "ativo");
     const setAllCpfs = new Set(dbRowsAll.map((r) => normCpf(r.cpf)));
     const setActiveCpfs = new Set(dbActive.map((r) => normCpf(r.cpf)));
+    const cpfToIdMap = new Map(dbRowsAll.map((r) => [normCpf(r.cpf), r.id]));
 
     const jaExistiam = profs.filter((e) => setActiveCpfs.has(normCpf(e.cpf))).length;
     const toInsert = profs.filter((e) => !setAllCpfs.has(normCpf(e.cpf)));
@@ -4575,16 +5054,28 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
     );
     const toInactivate = dbActive.filter((r) => !setCpfs.has(normCpf(r.cpf)));
 
+    // Garante que todo CPF presente no arquivo importado seja re-incluído em `anoImportPdf` caso estivesse excluído naquele ano
+    const idsPresentesNoArquivo = profs
+      .map((e) => cpfToIdMap.get(normCpf(e.cpf)))
+      .filter(Boolean);
+    if (idsPresentesNoArquivo.length > 0) {
+      await pool
+        .query(
+          "DELETE FROM professor_anos_excluidos WHERE escola_id = ? AND ano_letivo = ? AND professor_id IN (?)",
+          [escolaId, anoImportPdf, idsPresentesNoArquivo]
+        )
+        .catch(() => {});
+    }
+
     // Insere novos
     let inseridos = 0;
     for (const e of toInsert) {
       await pool.query(
-        "INSERT INTO professores (escola_id, cpf, nome, aulas, status) VALUES (?, ?, UPPER(?), 0, 'ativo')",
-        [escolaId, e.cpf, e.nome]
+        "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, aulas, status) VALUES (?, ?, ?, UPPER(?), 0, 'ativo')",
+        [escolaId, anoImportPdf, e.cpf, e.nome]
       );
       await pool.query(
-        `INSERT INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)
-           ON DUPLICATE KEY UPDATE nome=VALUES(nome), perfil='professor', ativo=1, senha_hash='', email=NULL, celular=NULL`,
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
       );
       inseridos++;
@@ -4598,17 +5089,25 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
         [e.nome, e.cpf, escolaId]
       );
       await pool.query(
-        `INSERT INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)
-           ON DUPLICATE KEY UPDATE nome=VALUES(nome), perfil='professor', ativo=1, senha_hash='', email=NULL, celular=NULL`,
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
       );
       reativados++;
     }
 
-    // Inativa ausentes
+    // Inativa ausentes (em ano futuro > anoVigente, oculta apenas no ano futuro sem inativar o docente em 2026!)
     let inativados = 0;
     for (const r of toInactivate) {
-      await pool.query("UPDATE professores SET status='inativo' WHERE id=?", [r.id]);
+      if (anoImportPdf > anoVigentePdf) {
+        await pool.query(
+          `INSERT INTO professor_anos_excluidos (escola_id, professor_id, ano_letivo, excluido_em)
+           VALUES (?, ?, ?, NOW())
+           ON DUPLICATE KEY UPDATE excluido_em = NOW()`,
+          [escolaId, r.id, anoImportPdf]
+        );
+      } else {
+        await pool.query("UPDATE professores SET status='inativo' WHERE id=?", [r.id]);
+      }
       inativados++;
     }
 
@@ -4651,18 +5150,31 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     const dados = XLSX.utils.sheet_to_json(sheet, { defval: "" });
 
     const profs = [];
+    const semCpfList = [];
     for (const linha of dados) {
       let cargo = (linha.cargo || linha.Cargo || "").toString().trim().toUpperCase();
-      if (!cargo.startsWith("PROFESSOR")) continue;
+      if (cargo && !cargo.startsWith("PROFESSOR") && !cargo.startsWith("DOCENTE")) continue;
 
-      let cpf = (linha.cpf || linha.CPF || "").toString().replace(/[^\dxX]/gi, "");
-      let nome = (linha.nome || linha.Nome || "").trim();
-      if (!cpf || !nome) continue;
+      let cpf = (linha.cpf || linha.CPF || "").toString().replace(/\D/g, "");
+      let nome = (linha.nome || linha.Nome || linha.professor || linha.Professor || "").toString().trim();
+      let apelido = (linha.apelido || linha.Apelido || linha.sigla || linha.Sigla || "").toString().trim().slice(0, 40) || null;
+      if (!nome) continue;
 
-      profs.push({ cpf, nome });
+      if (cpf && cpf.length === 11) {
+        profs.push({ cpf, nome, apelido });
+      } else {
+        semCpfList.push({ nome, apelido });
+      }
     }
 
-    // Normaliza CPFs para comparação (banco pode ter pontos/traços)
+    // Normaliza CPFs para comparação (respeitando isolamento de ano_letivo)
+    await ensureOnda1Schema2027(pool);
+    const anoVigenteXlsx = getAnoLetivoAtual();
+    const anoImportXlsx = normalizarAnoLetivoParam(
+      req.body?.ano_letivo || req.body?.ano || req.query?.ano_letivo || req.query?.ano,
+      anoVigenteXlsx
+    );
+
     const normCpf = (c) => String(c || '').replace(/\D/g, '');
     const setCpfs = new Set(profs.map((p) => normCpf(p.cpf)));
     const [dbRowsAll] = await pool.query("SELECT id, cpf, status FROM professores WHERE escola_id = ?", [escolaId]);
@@ -4671,6 +5183,7 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     const dbInactive = dbRowsAll.filter((r) => r.status !== "ativo");
     const setAllCpfs = new Set(dbRowsAll.map((r) => normCpf(r.cpf)));
     const setActiveCpfs = new Set(dbActive.map((r) => normCpf(r.cpf)));
+    const cpfToIdXlsx = new Map(dbRowsAll.map((r) => [normCpf(r.cpf), r.id]));
 
     const jaExistiam = profs.filter((e) => setActiveCpfs.has(normCpf(e.cpf))).length;
     const toInsert = profs.filter((e) => !setAllCpfs.has(normCpf(e.cpf)));
@@ -4679,16 +5192,27 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     );
     const toInactivate = dbActive.filter((r) => !setCpfs.has(normCpf(r.cpf)));
 
+    const idsPresentesXlsx = profs
+      .map((e) => cpfToIdXlsx.get(normCpf(e.cpf)))
+      .filter(Boolean);
+    if (idsPresentesXlsx.length > 0) {
+      await pool
+        .query(
+          "DELETE FROM professor_anos_excluidos WHERE escola_id = ? AND ano_letivo = ? AND professor_id IN (?)",
+          [escolaId, anoImportXlsx, idsPresentesXlsx]
+        )
+        .catch(() => {});
+    }
+
     // Inserir novos
     let inseridos = 0;
     for (const e of toInsert) {
       await pool.query(
-        "INSERT INTO professores (escola_id, cpf, nome, aulas, status) VALUES (?, ?, UPPER(?), 0, 'ativo')",
-        [escolaId, e.cpf, e.nome]
+        "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, aulas, status) VALUES (?, ?, ?, UPPER(?), 0, 'ativo')",
+        [escolaId, anoImportXlsx, e.cpf, e.nome]
       );
       await pool.query(
-        `INSERT INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)
-           ON DUPLICATE KEY UPDATE nome=VALUES(nome), perfil='professor', ativo=1, senha_hash='', email=NULL, celular=NULL`,
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
       );
       inseridos++;
@@ -4702,22 +5226,53 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
         [e.nome, e.cpf, escolaId]
       );
       await pool.query(
-        `INSERT INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)
-           ON DUPLICATE KEY UPDATE nome=VALUES(nome), perfil='professor', ativo=1, senha_hash='', email=NULL, celular=NULL`,
+        `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
       );
       reativados++;
     }
 
-    // Inativar ausentes
+    for (const s of semCpfList) {
+      const [[jaTemNome]] = await pool.query(
+        "SELECT id FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(TRIM(?)) LIMIT 1",
+        [escolaId, s.nome]
+      );
+      if (!jaTemNome) {
+        await pool.query(
+          "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, apelido, eh_vaga_generica, aulas, status) VALUES (?, ?, NULL, UPPER(?), ?, 0, 0, 'ativo')",
+          [escolaId, anoImportXlsx, s.nome, s.apelido]
+        );
+        inseridos++;
+      } else {
+        await pool
+          .query(
+            "DELETE FROM professor_anos_excluidos WHERE escola_id = ? AND professor_id = ? AND ano_letivo = ?",
+            [escolaId, jaTemNome.id, anoImportXlsx]
+          )
+          .catch(() => {});
+      }
+    }
+
     let inativados = 0;
-    for (const r of toInactivate) {
-      await pool.query("UPDATE professores SET status='inativo' WHERE id=?", [r.id]);
-      inativados++;
+    if (profs.length > 0 && semCpfList.length === 0) {
+      for (const r of toInactivate) {
+        if (!r.cpf) continue;
+        if (anoImportXlsx > anoVigenteXlsx) {
+          await pool.query(
+            `INSERT INTO professor_anos_excluidos (escola_id, professor_id, ano_letivo, excluido_em)
+             VALUES (?, ?, ?, NOW())
+             ON DUPLICATE KEY UPDATE excluido_em = NOW()`,
+            [escolaId, r.id, anoImportXlsx]
+          );
+        } else {
+          await pool.query("UPDATE professores SET status='inativo' WHERE id=?", [r.id]);
+        }
+        inativados++;
+      }
     }
 
     res.json({
-      localizados: profs.length,
+      localizados: profs.length + semCpfList.length,
       inseridos,
       jaExistiam,
       reativados,
