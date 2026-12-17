@@ -36,6 +36,7 @@ import {
 import { ensureEtapa4Schema } from "../services/gradeEtapa4Service.js";
 import {
   ensureOnda1Schema2027,
+  ensureProfessorIsolamentoTables,
   normalizarAnoLetivoParam,
   decidirModoExclusaoProfessorAno,
 } from "../services/onda1Fundacao2027Service.js";
@@ -347,74 +348,137 @@ router.get("/", verificarEscola, async (req, res) => {
     const anoPadrao = getAnoLetivoAtual();
     const anoFiltro = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, anoPadrao);
 
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
 
     let rows;
     if (turnoFiltro) {
-      // Filtra no banco: só professores que têm ao menos 1 vínculo no turno e ano_letivo informados (e não excluídos naquele ano)
-      [rows] = await pool.query(
-        `SELECT
-          p.id,
-          p.cpf,
-          p.nome,
-          p.apelido,
-          COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
-          p.foto,
-          p.data_nascimento,
-          p.sexo,
-          p.status,
-          e.nome AS nome_escola
-        FROM professores p
-        LEFT JOIN escolas e ON p.escola_id = e.id
-        WHERE p.escola_id = ?
-          AND p.status != 'inativo'
-          AND NOT EXISTS (
-            SELECT 1 FROM professor_anos_excluidos pae
-             WHERE pae.escola_id = p.escola_id
-               AND pae.professor_id = p.id
-               AND pae.ano_letivo = ?
-          )
-          AND EXISTS (
-            SELECT 1 FROM professor_vinculos pv
-            WHERE pv.professor_id = p.id
-              AND pv.escola_id = p.escola_id
-              AND pv.ano_letivo = ?
-              AND LOWER(pv.turno) = ?
-          )
-        GROUP BY p.id
-        ORDER BY p.nome`,
-        [escola_id, anoFiltro, anoFiltro, turnoFiltro]
-      );
+      try {
+        [rows] = await pool.query(
+          `SELECT
+            p.id,
+            p.cpf,
+            p.nome,
+            p.apelido,
+            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            p.foto,
+            p.data_nascimento,
+            p.sexo,
+            p.status,
+            e.nome AS nome_escola
+          FROM professores p
+          LEFT JOIN escolas e ON p.escola_id = e.id
+          WHERE p.escola_id = ?
+            AND p.status != 'inativo'
+            AND NOT EXISTS (
+              SELECT 1 FROM professor_anos_excluidos pae
+               WHERE pae.escola_id = p.escola_id
+                 AND pae.professor_id = p.id
+                 AND pae.ano_letivo = ?
+            )
+            AND EXISTS (
+              SELECT 1 FROM professor_vinculos pv
+              WHERE pv.professor_id = p.id
+                AND pv.escola_id = p.escola_id
+                AND pv.ano_letivo = ?
+                AND LOWER(pv.turno) = ?
+            )
+          GROUP BY p.id
+          ORDER BY p.nome`,
+          [escola_id, anoFiltro, anoFiltro, turnoFiltro]
+        );
+      } catch (qErr) {
+        console.warn("[GET /professores] Fallback turno sem tabela auxiliar:", qErr.message);
+        [rows] = await pool.query(
+          `SELECT
+            p.id,
+            p.cpf,
+            p.nome,
+            p.apelido,
+            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            p.foto,
+            p.data_nascimento,
+            p.sexo,
+            p.status,
+            e.nome AS nome_escola
+          FROM professores p
+          LEFT JOIN escolas e ON p.escola_id = e.id
+          WHERE p.escola_id = ?
+            AND p.status != 'inativo'
+            AND EXISTS (
+              SELECT 1 FROM professor_vinculos pv
+              WHERE pv.professor_id = p.id
+                AND pv.escola_id = p.escola_id
+                AND pv.ano_letivo = ?
+                AND LOWER(pv.turno) = ?
+            )
+          GROUP BY p.id
+          ORDER BY p.nome`,
+          [escola_id, anoFiltro, turnoFiltro]
+        );
+      }
     } else {
-      [rows] = await pool.query(
-        `SELECT
-          p.id,
-          p.cpf,
-          p.nome,
-          p.apelido,
-          COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
-          p.foto,
-          p.data_nascimento,
-          p.sexo,
-          p.status,
-          e.nome AS nome_escola
-        FROM professores p
-        LEFT JOIN escolas e ON p.escola_id = e.id
-        WHERE p.escola_id = ?
-          AND (p.criado_ano_letivo IS NULL OR p.criado_ano_letivo <= ? OR EXISTS (
-            SELECT 1 FROM professor_vinculos pv2
-             WHERE pv2.professor_id = p.id AND pv2.escola_id = p.escola_id AND pv2.ano_letivo = ?
-          ))
-          AND NOT EXISTS (
-            SELECT 1 FROM professor_anos_excluidos pae
-             WHERE pae.escola_id = p.escola_id
-               AND pae.professor_id = p.id
-               AND pae.ano_letivo = ?
-          )
-        GROUP BY p.id
-        ORDER BY p.nome`,
-        [escola_id, anoFiltro, anoFiltro, anoFiltro]
-      );
+      try {
+        [rows] = await pool.query(
+          `SELECT
+            p.id,
+            p.cpf,
+            p.nome,
+            p.apelido,
+            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            p.foto,
+            p.data_nascimento,
+            p.sexo,
+            p.status,
+            e.nome AS nome_escola
+          FROM professores p
+          LEFT JOIN escolas e ON p.escola_id = e.id
+          WHERE p.escola_id = ?
+            AND (
+              NOT EXISTS (
+                SELECT 1 FROM professor_ano_origem pao
+                 WHERE pao.escola_id = p.escola_id
+                   AND pao.professor_id = p.id
+                   AND pao.criado_ano_letivo > ?
+              )
+              OR EXISTS (
+                SELECT 1 FROM professor_vinculos pv2
+                 WHERE pv2.professor_id = p.id
+                   AND pv2.escola_id = p.escola_id
+                   AND pv2.ano_letivo = ?
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM professor_anos_excluidos pae
+               WHERE pae.escola_id = p.escola_id
+                 AND pae.professor_id = p.id
+                 AND pae.ano_letivo = ?
+            )
+          GROUP BY p.id
+          ORDER BY p.nome`,
+          [escola_id, anoFiltro, anoFiltro, anoFiltro]
+        );
+      } catch (qErr) {
+        console.warn("[GET /professores] Fallback listagem sem tabela auxiliar:", qErr.message);
+        [rows] = await pool.query(
+          `SELECT
+            p.id,
+            p.cpf,
+            p.nome,
+            p.apelido,
+            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            p.foto,
+            p.data_nascimento,
+            p.sexo,
+            p.status,
+            e.nome AS nome_escola
+          FROM professores p
+          LEFT JOIN escolas e ON p.escola_id = e.id
+          WHERE p.escola_id = ?
+          GROUP BY p.id
+          ORDER BY p.nome`,
+          [escola_id]
+        );
+      }
     }
 
     // Busca vínculos de todos os professores no ano_letivo solicitado de uma vez (performance)
@@ -4087,7 +4151,7 @@ router.post("/", verificarEscola, async (req, res) => {
 
     // ✅ Verifica duplicata por CPF puro somente quando o CPF foi informado
     if (cpfLimpo.length === 11) {
-      await ensureOnda1Schema2027(pool);
+      await ensureProfessorIsolamentoTables(pool);
       const [[existente]] = await pool.query(
         `SELECT id, nome, cpf, status FROM professores
           WHERE REPLACE(REPLACE(cpf, '.', ''), '-', '') = ? AND escola_id = ? LIMIT 1`,
@@ -4164,13 +4228,13 @@ router.post("/", verificarEscola, async (req, res) => {
         ? 0
         : 1;
 
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
 
-    // Insere o professor registrando o ano_letivo de origem (impede vazar professor futuro em 2026!)
+    // Insere o professor usando apenas colunas nativas de `professores`
     const [insertResult] = await pool.query(
-      `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, data_nascimento, sexo, escola_id, criado_ano_letivo, status,
+      `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, data_nascimento, sexo, escola_id, status,
                                 disciplina_id, turno, aulas)
-       VALUES (?, UPPER(?), ?, ?, ?, ?, ?, ?, 'ativo', ?, ?, ?)`,
+       VALUES (?, UPPER(?), ?, ?, ?, ?, ?, 'ativo', ?, ?, ?)`,
       [
         cpfLimpo.length === 11 ? cpfLimpo : null,
         nomeLimpo,
@@ -4179,7 +4243,6 @@ router.post("/", verificarEscola, async (req, res) => {
         data_nascimento || null,
         sexo || null,
         escola_id,
-        anoNovoVinc,
         disciplina_id || null,
         turno || null,
         Number(aulas) || 0,
@@ -4187,6 +4250,15 @@ router.post("/", verificarEscola, async (req, res) => {
     );
 
     const novoProfId = insertResult.insertId;
+
+    await pool
+      .query(
+        `INSERT INTO professor_ano_origem (escola_id, professor_id, criado_ano_letivo)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE criado_ano_letivo = LEAST(criado_ano_letivo, VALUES(criado_ano_letivo))`,
+        [escola_id, novoProfId, anoNovoVinc]
+      )
+      .catch(() => {});
 
     // Se vieram dados de vínculo no body, cria o primeiro vínculo automaticamente
     if (disciplina_id && turno) {
@@ -4278,21 +4350,28 @@ router.post("/gerar-vaga-rapida", verificarEscola, async (req, res) => {
         }
       }
 
-      await ensureOnda1Schema2027(pool);
+      await ensureProfessorIsolamentoTables(pool);
       const [ins] = await pool.query(
-        `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, escola_id, criado_ano_letivo, status, disciplina_id, turno, aulas)
-         VALUES (NULL, UPPER(?), ?, 1, ?, ?, 'ativo', ?, ?, ?)`,
+        `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, escola_id, status, disciplina_id, turno, aulas)
+         VALUES (NULL, UPPER(?), ?, 1, ?, 'ativo', ?, ?, ?)`,
         [
           candidato,
           candidato,
           escola_id,
-          anoVal,
           disciplina_id || null,
           turno || null,
           Number(aulas) || 0,
         ]
       );
       const pid = ins.insertId;
+      await pool
+        .query(
+          `INSERT INTO professor_ano_origem (escola_id, professor_id, criado_ano_letivo)
+           VALUES (?, ?, ?)
+           ON DUPLICATE KEY UPDATE criado_ano_letivo = LEAST(criado_ano_letivo, VALUES(criado_ano_letivo))`,
+          [escola_id, pid, anoVal]
+        )
+        .catch(() => {});
 
       if (disciplina_id && turno) {
         const connVinc = await pool.getConnection();
@@ -4636,10 +4715,18 @@ async function excluirProfessorNoAnoLetivo(executor, { escolaId, professorId, an
   const ano = Number(anoAlvo);
 
   const [[prof]] = await executor.query(
-    "SELECT id, cpf, nome, criado_ano_letivo FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
+    "SELECT id, cpf, nome FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
     [id, escId]
   );
   if (!prof) return { encontrado: false };
+
+  const [[origRow]] = await executor
+    .query(
+      "SELECT criado_ano_letivo FROM professor_ano_origem WHERE escola_id = ? AND professor_id = ? LIMIT 1",
+      [escId, id]
+    )
+    .catch(() => [[null]]);
+  const criadoAnoLetivo = origRow?.criado_ano_letivo ?? null;
 
   // 1) Remove APENAS vínculos, modulações, preferências, disponibilidades e slots do ANO ALVO
   await executor
@@ -4745,7 +4832,7 @@ async function excluirProfessorNoAnoLetivo(executor, { escolaId, professorId, an
   }
 
   const modo = decidirModoExclusaoProfessorAno({
-    criadoAnoLetivo: prof.criado_ano_letivo,
+    criadoAnoLetivo,
     anoAlvo: ano,
     anoVigente,
     temDadosEmOutroAno,
@@ -4763,6 +4850,7 @@ async function excluirProfessorNoAnoLetivo(executor, { escolaId, professorId, an
 
   // Modo EXCLUIR_DEFINITIVO: professor foi criado exclusivamente em `anoAlvo` e não tem histórico em nenhum outro ano
   await executor.query("DELETE FROM professor_anos_excluidos WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
+  await executor.query("DELETE FROM professor_ano_origem WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
   await executor.query("DELETE FROM modulacao WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
   await executor.query("DELETE FROM prof_preferencias WHERE professor_id = ? AND escola_id = ?", [id, escId]).catch(() => {});
   await executor.query("DELETE FROM grade_preferencias_professor WHERE professor_id = ?", [id]).catch(() => {});
@@ -4797,7 +4885,7 @@ router.delete("/:id", verificarEscola, async (req, res) => {
       anoVigente
     );
 
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
     await conn.beginTransaction();
 
     const resultado = await excluirProfessorNoAnoLetivo(conn, {
@@ -4850,7 +4938,7 @@ router.post("/excluir-lote", verificarEscola, async (req, res) => {
       return res.status(400).json({ message: "Nenhum professor selecionado." });
     }
 
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
 
     let excluidos = 0;
     let isoladosNoAno = 0;
@@ -5030,7 +5118,7 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
     console.log(`[importar-pdf professores] Parser extraiu ${profs.length} professores`);
 
     // ── Sincronização com banco (respeitando isolamento de ano_letivo) ──
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
     const anoVigentePdf = getAnoLetivoAtual();
     const anoImportPdf = normalizarAnoLetivoParam(
       req.body?.ano_letivo || req.body?.ano || req.query?.ano_letivo || req.query?.ano,
@@ -5070,10 +5158,20 @@ router.post("/importar-pdf", uploadPdf.single("file"), async (req, res) => {
     // Insere novos
     let inseridos = 0;
     for (const e of toInsert) {
-      await pool.query(
-        "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, aulas, status) VALUES (?, ?, ?, UPPER(?), 0, 'ativo')",
-        [escolaId, anoImportPdf, e.cpf, e.nome]
+      const [insPdf] = await pool.query(
+        "INSERT INTO professores (escola_id, cpf, nome, aulas, status) VALUES (?, ?, UPPER(?), 0, 'ativo')",
+        [escolaId, e.cpf, e.nome]
       );
+      if (insPdf?.insertId) {
+        await pool
+          .query(
+            `INSERT INTO professor_ano_origem (escola_id, professor_id, criado_ano_letivo)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE criado_ano_letivo = LEAST(criado_ano_letivo, VALUES(criado_ano_letivo))`,
+            [escolaId, insPdf.insertId, anoImportPdf]
+          )
+          .catch(() => {});
+      }
       await pool.query(
         `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
@@ -5168,7 +5266,7 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     }
 
     // Normaliza CPFs para comparação (respeitando isolamento de ano_letivo)
-    await ensureOnda1Schema2027(pool);
+    await ensureProfessorIsolamentoTables(pool);
     const anoVigenteXlsx = getAnoLetivoAtual();
     const anoImportXlsx = normalizarAnoLetivoParam(
       req.body?.ano_letivo || req.body?.ano || req.query?.ano_letivo || req.query?.ano,
@@ -5207,10 +5305,20 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     // Inserir novos
     let inseridos = 0;
     for (const e of toInsert) {
-      await pool.query(
-        "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, aulas, status) VALUES (?, ?, ?, UPPER(?), 0, 'ativo')",
-        [escolaId, anoImportXlsx, e.cpf, e.nome]
+      const [insXlsx] = await pool.query(
+        "INSERT INTO professores (escola_id, cpf, nome, aulas, status) VALUES (?, ?, UPPER(?), 0, 'ativo')",
+        [escolaId, e.cpf, e.nome]
       );
+      if (insXlsx?.insertId) {
+        await pool
+          .query(
+            `INSERT INTO professor_ano_origem (escola_id, professor_id, criado_ano_letivo)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE criado_ano_letivo = LEAST(criado_ano_letivo, VALUES(criado_ano_letivo))`,
+            [escolaId, insXlsx.insertId, anoImportXlsx]
+          )
+          .catch(() => {});
+      }
       await pool.query(
         `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo) VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [e.cpf, e.nome, escolaId]
@@ -5238,10 +5346,20 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
         [escolaId, s.nome]
       );
       if (!jaTemNome) {
-        await pool.query(
-          "INSERT INTO professores (escola_id, criado_ano_letivo, cpf, nome, apelido, eh_vaga_generica, aulas, status) VALUES (?, ?, NULL, UPPER(?), ?, 0, 0, 'ativo')",
-          [escolaId, anoImportXlsx, s.nome, s.apelido]
+        const [insSemCpf] = await pool.query(
+          "INSERT INTO professores (escola_id, cpf, nome, apelido, eh_vaga_generica, aulas, status) VALUES (?, NULL, UPPER(?), ?, 0, 0, 'ativo')",
+          [escolaId, s.nome, s.apelido]
         );
+        if (insSemCpf?.insertId) {
+          await pool
+            .query(
+              `INSERT INTO professor_ano_origem (escola_id, professor_id, criado_ano_letivo)
+               VALUES (?, ?, ?)
+               ON DUPLICATE KEY UPDATE criado_ano_letivo = LEAST(criado_ano_letivo, VALUES(criado_ano_letivo))`,
+              [escolaId, insSemCpf.insertId, anoImportXlsx]
+            )
+            .catch(() => {});
+        }
         inseridos++;
       } else {
         await pool

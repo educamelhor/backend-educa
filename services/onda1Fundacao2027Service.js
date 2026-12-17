@@ -787,7 +787,17 @@ async function _executarMigracaoOnda1(db) {
   }
 
   // ── 10. ISOLAMENTO DE EXCLUSÃO DE PROFESSORES POR ANO LETIVO ──────────────
-  try {
+  // Usa exclusivamente tabelas auxiliares independentes (ZERO ALTER na tabela legada `professores`,
+  // evitando falhas de DDL por datas '0000-00-00' do legado MySQL 5.7 -> MySQL 8).
+  await ensureProfessorIsolamentoTables(db);
+}
+
+let _profIsolamentoPromise = null;
+
+export async function ensureProfessorIsolamentoTables(db) {
+  if (_profIsolamentoPromise) return _profIsolamentoPromise;
+
+  _profIsolamentoPromise = (async () => {
     await db.query(`
       CREATE TABLE IF NOT EXISTS professor_anos_excluidos (
         id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -800,22 +810,22 @@ async function _executarMigracaoOnda1(db) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    if (await tableExists(db, "professores")) {
-      const colsProf = await getTableColumns(db, "professores");
-      if (!colsProf.has("criado_ano_letivo")) {
-        await db.query(
-          `ALTER TABLE professores ADD COLUMN criado_ano_letivo SMALLINT UNSIGNED DEFAULT NULL COMMENT 'Ano letivo em que o cadastro foi criado' AFTER escola_id`
-        );
-        await db.query(
-          `UPDATE professores SET criado_ano_letivo = ? WHERE criado_ano_letivo IS NULL`,
-          [Number(anoPadrao)]
-        );
-        console.log("[ONDA1-2027] Coluna 'criado_ano_letivo' e tabela 'professor_anos_excluidos' prontas ✅");
-      }
-    }
-  } catch (err) {
-    console.warn("[ONDA1-2027] Aviso na migração de professor_anos_excluidos:", err.message);
-  }
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS professor_ano_origem (
+        escola_id INT NOT NULL,
+        professor_id INT NOT NULL,
+        criado_ano_letivo SMALLINT UNSIGNED NOT NULL,
+        criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (escola_id, professor_id),
+        INDEX idx_pao_escola_ano (escola_id, criado_ano_letivo)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+  })().catch((err) => {
+    _profIsolamentoPromise = null;
+    console.warn("[ONDA1-2027] Aviso ao garantir tabelas de isolamento de professores:", err?.message || err);
+  });
+
+  return _profIsolamentoPromise;
 }
 
 /**
