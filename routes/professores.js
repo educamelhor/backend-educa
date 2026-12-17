@@ -335,6 +335,86 @@ const profUpload = multer({
 
 
 // ────────────────────────────────────────────────
+// Introspecção resiliente do schema de `professores`
+// Evita HTTP 500 (ER_BAD_FIELD_ERROR) quando colunas opcionais (apelido, eh_vaga_generica)
+// ainda não existem no banco de produção ou quando `cpf` ainda é NOT NULL no legado.
+// ────────────────────────────────────────────────
+let _profSchemaMetaCache = null;
+let _profSchemaMetaTs = 0;
+
+async function getProfessoresSchemaMeta(executor = pool, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && _profSchemaMetaCache && now - _profSchemaMetaTs < 30_000) {
+    return _profSchemaMetaCache;
+  }
+  try {
+    const [cols] = await executor.query(
+      `SELECT COLUMN_NAME, IS_NULLABLE
+         FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'professores'`
+    );
+    if (!Array.isArray(cols) || cols.length === 0) {
+      return { hasApelido: false, hasEhVagaGenerica: false, cpfNullable: false };
+    }
+    const colMap = new Map(
+      cols.map((c) => [
+        String(c.COLUMN_NAME || "").toLowerCase(),
+        String(c.IS_NULLABLE || "").toUpperCase() === "YES",
+      ])
+    );
+    const meta = {
+      hasApelido: colMap.has("apelido"),
+      hasEhVagaGenerica: colMap.has("eh_vaga_generica"),
+      cpfNullable: colMap.get("cpf") === true,
+    };
+    _profSchemaMetaCache = meta;
+    _profSchemaMetaTs = now;
+    return meta;
+  } catch {
+    return { hasApelido: false, hasEhVagaGenerica: false, cpfNullable: false };
+  }
+}
+
+function isCpfPlaceholderVaga(cpfVal) {
+  return /^VG_[A-Z]{8}$/.test(String(cpfVal || "").trim());
+}
+
+function gerarTokenCpfVagaSemDigitos(seedExtra = 0) {
+  // Exatamente 11 caracteres ("VG_" + 8 letras A-Z, ZERO dígitos 0-9):
+  // cabe até em CHAR(11)/VARCHAR(11), não colide em UNIQUE(escola_id, cpf) e não vira CPF numérico.
+  let n =
+    BigInt(Date.now()) * 1000n +
+    BigInt((Math.floor(Math.random() * 997) + (Number(seedExtra) || 0)) % 1000);
+  let chars = "";
+  for (let i = 0; i < 8; i++) {
+    const rem = Number(n % 26n);
+    chars = String.fromCharCode(65 + rem) + chars;
+    n = n / 26n;
+  }
+  return `VG_${chars}`;
+}
+
+function normalizarProfessorRowSaida(row) {
+  if (!row || typeof row !== "object") return row;
+  const cpfPlaceholder = isCpfPlaceholderVaga(row.cpf);
+  const cpfSaida = cpfPlaceholder ? null : row.cpf;
+  const apelidoSaida = row.apelido !== undefined ? row.apelido : null;
+  const vagaInferida =
+    row.eh_vaga_generica !== undefined && row.eh_vaga_generica !== null
+      ? Number(row.eh_vaga_generica) || (cpfPlaceholder ? 1 : 0)
+      : !cpfSaida || /^PROF[_\s-]?\d+$/i.test(String(row.nome || "").trim())
+      ? 1
+      : 0;
+  return {
+    ...row,
+    cpf: cpfSaida,
+    apelido: apelidoSaida,
+    eh_vaga_generica: vagaInferida,
+  };
+}
+
+// ────────────────────────────────────────────────
 // GET: Listar professores (com disciplina, turma e escola)
 // - Retorna p.turno (campo da própria tabela)
 // ────────────────────────────────────────────────
@@ -349,6 +429,11 @@ router.get("/", verificarEscola, async (req, res) => {
     const anoFiltro = normalizarAnoLetivoParam(req.query.ano_letivo || req.query.ano, anoPadrao);
 
     await ensureProfessorIsolamentoTables(pool);
+    const schemaMeta = await getProfessoresSchemaMeta(pool);
+    const apelidoSelect = schemaMeta.hasApelido ? "p.apelido," : "NULL AS apelido,";
+    const vagaSelect = schemaMeta.hasEhVagaGenerica
+      ? "COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,"
+      : "0 AS eh_vaga_generica,";
 
     let rows;
     if (turnoFiltro) {
@@ -358,8 +443,8 @@ router.get("/", verificarEscola, async (req, res) => {
             p.id,
             p.cpf,
             p.nome,
-            p.apelido,
-            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            ${apelidoSelect}
+            ${vagaSelect}
             p.foto,
             p.data_nascimento,
             p.sexo,
@@ -387,14 +472,13 @@ router.get("/", verificarEscola, async (req, res) => {
           [escola_id, anoFiltro, anoFiltro, turnoFiltro]
         );
       } catch (qErr) {
-        console.warn("[GET /professores] Fallback turno sem tabela auxiliar:", qErr.message);
+        _profSchemaMetaCache = null;
+        console.warn("[GET /professores] Fallback nativo turno:", qErr.message);
         [rows] = await pool.query(
           `SELECT
             p.id,
             p.cpf,
             p.nome,
-            p.apelido,
-            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
             p.foto,
             p.data_nascimento,
             p.sexo,
@@ -423,8 +507,8 @@ router.get("/", verificarEscola, async (req, res) => {
             p.id,
             p.cpf,
             p.nome,
-            p.apelido,
-            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
+            ${apelidoSelect}
+            ${vagaSelect}
             p.foto,
             p.data_nascimento,
             p.sexo,
@@ -458,14 +542,13 @@ router.get("/", verificarEscola, async (req, res) => {
           [escola_id, anoFiltro, anoFiltro, anoFiltro]
         );
       } catch (qErr) {
-        console.warn("[GET /professores] Fallback listagem sem tabela auxiliar:", qErr.message);
+        _profSchemaMetaCache = null;
+        console.warn("[GET /professores] Fallback nativo listagem:", qErr.message);
         [rows] = await pool.query(
           `SELECT
             p.id,
             p.cpf,
             p.nome,
-            p.apelido,
-            COALESCE(p.eh_vaga_generica, 0) AS eh_vaga_generica,
             p.foto,
             p.data_nascimento,
             p.sexo,
@@ -519,7 +602,7 @@ router.get("/", verificarEscola, async (req, res) => {
     }
 
     const result = rows.map(p => ({
-      ...p,
+      ...normalizarProfessorRowSaida(p),
       vinculos: vinculosMap[p.id] || []
     }));
 
@@ -4101,7 +4184,7 @@ router.get("/:id", verificarEscola, async (req, res) => {
       [id, escola_id]
     );
     if (!rows.length) return res.status(404).json({ message: "Professor não encontrado." });
-    res.json(rows[0]);
+    res.json(normalizarProfessorRowSaida(rows[0]));
   } catch (err) {
     console.error("Erro ao buscar professor:", err);
     res.status(500).json({ message: "Erro ao buscar professor." });
@@ -4229,24 +4312,43 @@ router.post("/", verificarEscola, async (req, res) => {
         : 1;
 
     await ensureProfessorIsolamentoTables(pool);
+    const schemaMeta = await getProfessoresSchemaMeta(pool);
+    const cpfParaBanco =
+      cpfLimpo.length === 11
+        ? cpfLimpo
+        : schemaMeta.cpfNullable
+        ? null
+        : gerarTokenCpfVagaSemDigitos();
 
-    // Insere o professor usando apenas colunas nativas de `professores`
+    const colsInsert = ["cpf", "nome"];
+    const placeholdersInsert = ["?", "UPPER(?)"];
+    const paramsInsert = [cpfParaBanco, nomeLimpo];
+
+    if (schemaMeta.hasApelido) {
+      colsInsert.push("apelido");
+      placeholdersInsert.push("?");
+      paramsInsert.push(apelidoLimpo);
+    }
+    if (schemaMeta.hasEhVagaGenerica) {
+      colsInsert.push("eh_vaga_generica");
+      placeholdersInsert.push("?");
+      paramsInsert.push(vagaFlag);
+    }
+
+    colsInsert.push("data_nascimento", "sexo", "escola_id", "status", "disciplina_id", "turno", "aulas");
+    placeholdersInsert.push("?", "?", "?", "'ativo'", "?", "?", "?");
+    paramsInsert.push(
+      data_nascimento || null,
+      sexo || null,
+      escola_id,
+      disciplina_id || null,
+      turno || null,
+      Number(aulas) || 0
+    );
+
     const [insertResult] = await pool.query(
-      `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, data_nascimento, sexo, escola_id, status,
-                                disciplina_id, turno, aulas)
-       VALUES (?, UPPER(?), ?, ?, ?, ?, ?, 'ativo', ?, ?, ?)`,
-      [
-        cpfLimpo.length === 11 ? cpfLimpo : null,
-        nomeLimpo,
-        apelidoLimpo,
-        vagaFlag,
-        data_nascimento || null,
-        sexo || null,
-        escola_id,
-        disciplina_id || null,
-        turno || null,
-        Number(aulas) || 0,
-      ]
+      `INSERT INTO professores (${colsInsert.join(", ")}) VALUES (${placeholdersInsert.join(", ")})`,
+      paramsInsert
     );
 
     const novoProfId = insertResult.insertId;
@@ -4351,17 +4453,30 @@ router.post("/gerar-vaga-rapida", verificarEscola, async (req, res) => {
       }
 
       await ensureProfessorIsolamentoTables(pool);
+      const schemaMetaVaga = await getProfessoresSchemaMeta(pool);
+      const cpfVaga = schemaMetaVaga.cpfNullable ? null : gerarTokenCpfVagaSemDigitos(i + 1);
+
+      const colsVaga = ["cpf", "nome"];
+      const phVaga = ["?", "UPPER(?)"];
+      const paramsVaga = [cpfVaga, candidato];
+
+      if (schemaMetaVaga.hasApelido) {
+        colsVaga.push("apelido");
+        phVaga.push("?");
+        paramsVaga.push(candidato);
+      }
+      if (schemaMetaVaga.hasEhVagaGenerica) {
+        colsVaga.push("eh_vaga_generica");
+        phVaga.push("1");
+      }
+
+      colsVaga.push("escola_id", "status", "disciplina_id", "turno", "aulas");
+      phVaga.push("?", "'ativo'", "?", "?", "?");
+      paramsVaga.push(escola_id, disciplina_id || null, turno || null, Number(aulas) || 0);
+
       const [ins] = await pool.query(
-        `INSERT INTO professores (cpf, nome, apelido, eh_vaga_generica, escola_id, status, disciplina_id, turno, aulas)
-         VALUES (NULL, UPPER(?), ?, 1, ?, 'ativo', ?, ?, ?)`,
-        [
-          candidato,
-          candidato,
-          escola_id,
-          disciplina_id || null,
-          turno || null,
-          Number(aulas) || 0,
-        ]
+        `INSERT INTO professores (${colsVaga.join(", ")}) VALUES (${phVaga.join(", ")})`,
+        paramsVaga
       );
       const pid = ins.insertId;
       await pool
@@ -4425,8 +4540,16 @@ router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
     const { escola_id } = req.user;
     const { nome, apelido, cpf } = req.body || {};
 
+    const schemaMetaPatch = await getProfessoresSchemaMeta(pool);
+    const selectColsPatch = [
+      "id",
+      "nome",
+      "cpf",
+      schemaMetaPatch.hasApelido ? "apelido" : "NULL AS apelido",
+      schemaMetaPatch.hasEhVagaGenerica ? "eh_vaga_generica" : "0 AS eh_vaga_generica",
+    ];
     const [[atual]] = await pool.query(
-      "SELECT id, nome, apelido, cpf, eh_vaga_generica FROM professores WHERE id = ? AND escola_id = ? LIMIT 1",
+      `SELECT ${selectColsPatch.join(", ")} FROM professores WHERE id = ? AND escola_id = ? LIMIT 1`,
       [profId, escola_id]
     );
     if (!atual) {
@@ -4443,7 +4566,7 @@ router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
         ? String(apelido || "").trim().slice(0, 40) || null
         : atual.apelido;
 
-    let novoCpf = atual.cpf;
+    let novoCpf = isCpfPlaceholderVaga(atual.cpf) ? null : atual.cpf;
     if (cpf !== undefined) {
       const digits = String(cpf || "").replace(/\D/g, "");
       if (digits.length === 0) {
@@ -4466,15 +4589,29 @@ router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
     }
 
     const novaFlagVaga = novoCpf ? 0 : /^PROF[_\s-]?\d+$/i.test(novoNome) ? 1 : 0;
+    const cpfParaUpdate =
+      novoCpf ||
+      (schemaMetaPatch.cpfNullable
+        ? null
+        : isCpfPlaceholderVaga(atual.cpf)
+        ? atual.cpf
+        : gerarTokenCpfVagaSemDigitos(profId));
+
+    const setClauses = ["nome = UPPER(?)", "cpf = ?"];
+    const setParams = [novoNome, cpfParaUpdate];
+    if (schemaMetaPatch.hasApelido) {
+      setClauses.push("apelido = ?");
+      setParams.push(novoApelido);
+    }
+    if (schemaMetaPatch.hasEhVagaGenerica) {
+      setClauses.push("eh_vaga_generica = ?");
+      setParams.push(novaFlagVaga);
+    }
+    setParams.push(profId, escola_id);
 
     await pool.query(
-      `UPDATE professores
-          SET nome = UPPER(?),
-              apelido = ?,
-              cpf = ?,
-              eh_vaga_generica = ?
-        WHERE id = ? AND escola_id = ?`,
-      [novoNome, novoApelido, novoCpf, novaFlagVaga, profId, escola_id]
+      `UPDATE professores SET ${setClauses.join(", ")} WHERE id = ? AND escola_id = ?`,
+      setParams
     );
 
     if (novoCpf) {
@@ -5340,15 +5477,34 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
       reativados++;
     }
 
+    const schemaMetaXlsx = await getProfessoresSchemaMeta(pool);
     for (const s of semCpfList) {
       const [[jaTemNome]] = await pool.query(
         "SELECT id FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(TRIM(?)) LIMIT 1",
         [escolaId, s.nome]
       );
       if (!jaTemNome) {
+        const cpfSemDoc = schemaMetaXlsx.cpfNullable
+          ? null
+          : gerarTokenCpfVagaSemDigitos(inseridos + 1);
+        const colsSemCpf = ["escola_id", "cpf", "nome"];
+        const phSemCpf = ["?", "?", "UPPER(?)"];
+        const paramsSemCpf = [escolaId, cpfSemDoc, s.nome];
+        if (schemaMetaXlsx.hasApelido) {
+          colsSemCpf.push("apelido");
+          phSemCpf.push("?");
+          paramsSemCpf.push(s.apelido);
+        }
+        if (schemaMetaXlsx.hasEhVagaGenerica) {
+          colsSemCpf.push("eh_vaga_generica");
+          phSemCpf.push("0");
+        }
+        colsSemCpf.push("aulas", "status");
+        phSemCpf.push("0", "'ativo'");
+
         const [insSemCpf] = await pool.query(
-          "INSERT INTO professores (escola_id, cpf, nome, apelido, eh_vaga_generica, aulas, status) VALUES (?, NULL, UPPER(?), ?, 0, 0, 'ativo')",
-          [escolaId, s.nome, s.apelido]
+          `INSERT INTO professores (${colsSemCpf.join(", ")}) VALUES (${phSemCpf.join(", ")})`,
+          paramsSemCpf
         );
         if (insSemCpf?.insertId) {
           await pool
@@ -5374,7 +5530,7 @@ router.post("/importar-xlsx", uploadXlsx.single("file"), async (req, res) => {
     let inativados = 0;
     if (profs.length > 0 && semCpfList.length === 0) {
       for (const r of toInactivate) {
-        if (!r.cpf) continue;
+        if (!r.cpf || isCpfPlaceholderVaga(r.cpf)) continue;
         if (anoImportXlsx > anoVigenteXlsx) {
           await pool.query(
             `INSERT INTO professor_anos_excluidos (escola_id, professor_id, ano_letivo, excluido_em)
