@@ -12,6 +12,7 @@ import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno } from "../utils/
 import {
   buildBlocosSimultaneosConsolidados,
   calcularDescontoAulasUnidasPorProfessor,
+  clusterizarPolosDeAgrupamento,
   fetchRestricoesInterTurnosPorCpf,
   normalizarRecursosFisicos,
 } from "../services/solverEtapa3Helper.js";
@@ -321,7 +322,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       // segue com defaults
     }
 
-    const [horariosInfo, [modParesRows], [turmasTurnoRows], agrupamentosAtivos] = await Promise.all([
+    const [horariosInfo, [modParesRows], [turmasTurnoRows], [tcTurnoRows], agrupamentosAtivos] = await Promise.all([
       resolverHorariosReaisPorTurno(escola_id, anoAtual, pool).catch(() => ({ horarios_por_turno: {} })),
       pool.query(
         `SELECT m.professor_id, m.turma_id, m.disciplina_id, m.aulas
@@ -334,19 +335,96 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
         `SELECT id, nome, turno, regime FROM turmas WHERE escola_id = ? AND LOWER(turno) = LOWER(?) AND ano = ?`,
         [escola_id, turno, anoAtual]
       ).catch(() => [[]]),
-      fetchAgrupamentos(escola_id, turnoLower, [], semestre).catch(() => []),
+      pool.query(
+        `SELECT tc.turma_id, tc.disciplina_id, (tc.carga + 0) AS carga
+           FROM turma_cargas tc
+           JOIN turmas t ON t.id = tc.turma_id AND t.escola_id = tc.escola_id
+          WHERE tc.escola_id = ?
+            AND LOWER(t.turno) = LOWER(?)
+            AND t.ano = ?
+            AND (
+              LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
+              OR tc.semestre IS NULL
+              OR tc.semestre = 0
+              OR tc.semestre = ?
+            )`,
+        [escola_id, turno, anoAtual, semestre]
+      ).catch(() => [[]]),
+      fetchAgrupamentos(escola_id, turnoLower, [], semestre, anoAtual).catch(() => []),
     ]);
 
-    const demandaPares = (modParesRows || []).map((r) => ({
-      turma_id: Number(r.turma_id),
-      disciplina_id: Number(r.disciplina_id),
-      carga: Number(r.aulas) || 0,
-    }));
+    const demandaParesMap = new Map();
+    for (const r of tcTurnoRows || []) {
+      const tid = Number(r.turma_id);
+      const did = Number(r.disciplina_id);
+      const carga = Number(r.carga) || 0;
+      if (tid > 0 && did > 0 && carga > 0) {
+        demandaParesMap.set(`${tid}-${did}`, { turma_id: tid, disciplina_id: did, carga });
+      }
+    }
+    for (const r of modParesRows || []) {
+      const tid = Number(r.turma_id);
+      const did = Number(r.disciplina_id);
+      const carga = Number(r.aulas) || 0;
+      if (tid > 0 && did > 0 && carga > 0 && !demandaParesMap.has(`${tid}-${did}`)) {
+        demandaParesMap.set(`${tid}-${did}`, { turma_id: tid, disciplina_id: did, carga });
+      }
+    }
+    const demandaPares = Array.from(demandaParesMap.values());
+
+    const clusterPolos = clusterizarPolosDeAgrupamento({
+      agrupamentos: agrupamentosAtivos || [],
+      demanda: demandaPares,
+      turmas: turmasTurnoRows || [],
+      turnoNorm: turnoLower,
+    });
+
+    // Mescla a carga bijetiva dos Polos em `modulados` para professores modulados via agrupamento_modulacao
+    const modRegularPairsByProf = new Set(
+      (modParesRows || []).map((r) => `${Number(r.turma_id)}-${Number(r.disciplina_id)}`)
+    );
+    const moduladosMap = new Map(
+      (modulados || []).map((m) => [
+        Number(m.professor_id),
+        {
+          ...m,
+          professor_id: Number(m.professor_id),
+          turmas_count: Number(m.turmas_count) || 0,
+          aulas_moduladas: Number(m.aulas_moduladas) || 0,
+        },
+      ])
+    );
+    for (const ms of clusterPolos.modulacao_sintetica) {
+      const pid = Number(ms.professor_id);
+      if (!pid) continue;
+      const pairKey = `${Number(ms.turma_id)}-${Number(ms.disciplina_id)}`;
+      if (!ms.polo_extra_sala && modRegularPairsByProf.has(pairKey)) continue;
+      const entry = moduladosMap.get(pid) || {
+        professor_id: pid,
+        professor_nome: ms.professor_nome || `Professor ${pid}`,
+        disciplina_nome: ms.agrupamento_nome || "Agrupamento",
+        turmas_count: 0,
+        aulas_moduladas: 0,
+      };
+      entry.turmas_count += 1;
+      entry.aulas_moduladas += Number(ms.aulas) || 0;
+      moduladosMap.set(pid, entry);
+    }
+    const moduladosConsolidados = Array.from(moduladosMap.values()).sort((a, b) =>
+      String(a.professor_nome || "").localeCompare(String(b.professor_nome || ""))
+    );
+
+    const modConsolidadaParaBlocos = [
+      ...(modParesRows || []).filter(
+        (m) => !clusterPolos.pares_cobertos_set.has(`${Number(m.turma_id)}-${Number(m.disciplina_id)}`)
+      ),
+      ...clusterPolos.modulacao_sintetica,
+    ];
 
     const blocosSimultaneos = buildBlocosSimultaneosConsolidados({
       agrupamentos: agrupamentosAtivos || [],
       demanda: demandaPares,
-      modulacao: modParesRows || [],
+      modulacao: modConsolidadaParaBlocos,
       turmas: turmasTurnoRows || [],
       regrasGerais,
       turnoNorm: turnoLower,
@@ -354,7 +432,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
     const descontosUnidasMap = calcularDescontoAulasUnidasPorProfessor(blocosSimultaneos);
     const recursosFisicos = normalizarRecursosFisicos(regrasGerais);
 
-    const profIdsModulados = modulados.map((m) => Number(m.professor_id)).filter((n) => n > 0);
+    const profIdsModulados = moduladosConsolidados.map((m) => Number(m.professor_id)).filter((n) => n > 0);
     const restricoesInterturno = await fetchRestricoesInterTurnosPorCpf(pool, {
       escolaId: escola_id,
       turnoNorm: turnoLower,
@@ -374,7 +452,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
     const recursosFisicosResumo = recursosFisicos.map((rec) => {
       const discSet = new Set(rec.disciplina_ids.map(Number));
       let aulasExigidas = 0;
-      for (const m of modParesRows || []) {
+      for (const m of modConsolidadaParaBlocos || []) {
         if (discSet.has(Number(m.disciplina_id))) {
           aulasExigidas += Number(m.aulas) || 0;
         }
@@ -409,7 +487,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
     const ok = [];
     const semDisponibilidade = [];
 
-    for (const prof of modulados) {
+    for (const prof of moduladosConsolidados) {
       const pid = Number(prof.professor_id);
       const aulasMod = Number(prof.aulas_moduladas) || 0;
       const descontoInfo = descontosUnidasMap.get(pid);
@@ -470,19 +548,25 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       turno,
       semestre,
       vigencia,
-      total_modulados: modulados.length,
+      total_modulados: moduladosConsolidados.length,
       conflitos,
       ok,
       sem_disponibilidade: semDisponibilidade,
+      conflitos_polos_simultaneos: clusterPolos.conflitos_polos,
+      tem_bloqueio_polo_simultaneo: clusterPolos.conflitos_polos.length > 0,
       etapa3_resumo: {
+        conflitos_polos_simultaneos: clusterPolos.conflitos_polos,
         blocos_simultaneos: blocosSimultaneos.map((b) => ({
           id: b.id,
           nome: b.nome,
           tipo: b.tipo,
           origem: b.origem,
+          caso_pareamento: b.caso_pareamento || null,
+          salas_simultaneas: b.salas_simultaneas || b.turma_ids.length,
           turmas_count: b.turma_ids.length,
           aulas_sincronizadas: b.aulas_sincronizadas,
           permitir_mesmo_prof_simultaneo: b.permitir_mesmo_prof_simultaneo,
+          conflito_fisico_polo: Boolean(b.conflito_fisico_polo),
         })),
         professores_multiturno: restricoesInterturno.resumo_professores_multiturno || [],
         regras_interturno: restricoesInterturno.regras || null,

@@ -15,6 +15,7 @@ import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno, getAnoLetivoAtua
 import { normalizarAnoLetivoParam } from "./onda1Fundacao2027Service.js";
 import {
   buildBlocosSimultaneosConsolidados,
+  clusterizarPolosDeAgrupamento,
   fetchRestricoesInterTurnosPorCpf,
   normalizarRecursosFisicos,
 } from "./solverEtapa3Helper.js";
@@ -476,7 +477,7 @@ export async function fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semestre 
     const agrIds = agrRows.map((a) => toInt(a.id)).filter(Boolean);
     const ph = agrIds.map(() => "?").join(",");
 
-    const [modRows, alunoTurmasRows] = await Promise.all([
+    const [modRows, explicitoTurmasRows, alunoTurmasRows] = await Promise.all([
       pool
         .query(
           `SELECT am.agrupamento_id, am.professor_id, am.disciplina_id, am.aulas,
@@ -485,6 +486,15 @@ export async function fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semestre 
              JOIN professores p ON p.id = am.professor_id
              LEFT JOIN disciplinas d ON d.id = am.disciplina_id
             WHERE am.agrupamento_id IN (${ph}) AND am.escola_id = ?`,
+          [...agrIds, escolaId]
+        )
+        .then(([r]) => r)
+        .catch(() => []),
+      pool
+        .query(
+          `SELECT DISTINCT agrupamento_id, turma_id AS turma_origem_id
+             FROM agrupamento_turmas
+            WHERE agrupamento_id IN (${ph}) AND escola_id = ?`,
           [...agrIds, escolaId]
         )
         .then(([r]) => r)
@@ -514,7 +524,7 @@ export async function fetchAgrupamentos(escolaId, turnoNorm, turmaIds, semestre 
     }
 
     const turmasByAgr = new Map();
-    for (const at of alunoTurmasRows) {
+    for (const at of [...explicitoTurmasRows, ...alunoTurmasRows]) {
       const aid = toInt(at.agrupamento_id);
       const tid = toInt(at.turma_origem_id);
       if (!aid || !tid) continue;
@@ -588,42 +598,22 @@ export async function buildSolverPayload({
     resolverHorariosReaisPorTurno(escolaId, anoVal),
   ]);
 
-  // Mescla modulação regular com modulação de Agrupamentos (IFA / PCA / Eletiva / PD)
-  // quando a turma possui a disciplina na demanda mas o professor foi modulado via agrupamento_modulacao
-  const modulacao = [...modulacaoRaw];
-  const modKeySet = new Set(modulacao.map((m) => `${m.turma_id}|${m.disciplina_id}|${m.professor_id}`));
+  // Clusterização de Polos Simultâneos & Pareamento Bijetivo 1-para-1 (elimina explosão cartesiana K x M)
+  const clusterPolosInfo = clusterizarPolosDeAgrupamento({
+    agrupamentos,
+    demanda,
+    turmas,
+    turnoNorm,
+  });
 
-  if (Array.isArray(agrupamentos) && agrupamentos.length > 0) {
-    for (const agr of agrupamentos) {
-      const modsAgr = Array.isArray(agr.modulacao) ? agr.modulacao : [];
-      if (modsAgr.length === 0) continue;
-
-      for (const mAgr of modsAgr) {
-        const candidateDiscIds = new Set(
-          [mAgr.disciplina_id, agr.origem_disciplina_legada_id].filter((x) => Number(x) > 0)
-        );
-        // Verifica quais turmas do escopo possuem essa disciplina na demanda
-        for (const d of demanda) {
-          if (!candidateDiscIds.has(Number(d.disciplina_id))) continue;
-          if (agr.turmas_origem.length > 0 && !agr.turmas_origem.includes(Number(d.turma_id))) continue;
-
-          const mk = `${d.turma_id}|${d.disciplina_id}|${mAgr.professor_id}`;
-          if (!modKeySet.has(mk)) {
-            modKeySet.add(mk);
-            modulacao.push({
-              professor_id: mAgr.professor_id,
-              turma_id: d.turma_id,
-              disciplina_id: d.disciplina_id,
-              aulas: mAgr.aulas || d.carga,
-              professor_nome: mAgr.professor_nome,
-              agrupamento_id: agr.id,
-              agrupamento_nome: agr.nome,
-            });
-          }
-        }
-      }
-    }
-  }
+  // Preserva modulação regular nos pares não governados por Polos de Agrupamento ativos
+  // e injeta exatamente K linhas bijetivas (+ extras do Caso B M > K) por Polo
+  const modulacao = [
+    ...modulacaoRaw.filter(
+      (m) => !clusterPolosInfo.pares_cobertos_set.has(`${Number(m.turma_id)}-${Number(m.disciplina_id)}`)
+    ),
+    ...clusterPolosInfo.modulacao_sintetica,
+  ];
 
   const profIds = Array.from(
     new Set([
@@ -688,6 +678,8 @@ export async function buildSolverPayload({
     demanda, // [{ turma_id,disciplina_id,disciplina_nome,carga }]
     modulacao, // [{ professor_id,turma_id,disciplina_id,aulas,professor_nome }]
     agrupamentos, // [{ id,nome,tipo,modulacao,turmas_origem }]
+    polos_clusters: clusterPolosInfo.polos,
+    conflitos_polos_simultaneos: clusterPolosInfo.conflitos_polos,
     blocos_simultaneos: buildBlocosSimultaneosConsolidados({
       agrupamentos,
       demanda,

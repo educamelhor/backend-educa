@@ -12,6 +12,7 @@ import { normalizarAnoLetivoParam } from "../services/onda1Fundacao2027Service.j
 import {
   buildBlocosSimultaneosConsolidados,
   calcularDescontoAulasUnidasPorProfessor,
+  clusterizarPolosDeAgrupamento,
   fetchRestricoesInterTurnosPorCpf,
   normalizarRecursosFisicos,
 } from "../services/solverEtapa3Helper.js";
@@ -105,8 +106,7 @@ async function configPedagogicaTableExists() {
 
   __cfgPedagogicaTableExistsPromise = (async () => {
     try {
-      // SHOW TABLES é simples e confiável (independente de schema/driver).
-      const [rows] = await pool.query("SHOW TABLES LIKE 'configuracoes_pedagogicas'");
+      const [rows] = await pool.query("SHOW TABLES LIKE 'grade_config_pedagogica'");
       const exists = Array.isArray(rows) && rows.length > 0;
 
       if (!isProd()) {
@@ -115,9 +115,8 @@ async function configPedagogicaTableExists() {
 
       return exists;
     } catch (e) {
-      // Se até isso falhar, não vamos travar o mock; apenas assumimos inexistente.
       if (!isProd()) {
-        console.warn("[grade/run-mock] Falha ao verificar existência da tabela configuracoes_pedagogicas:", e?.message || e);
+        console.warn("[grade/run-mock] Falha ao verificar existência da tabela grade_config_pedagogica:", e?.message || e);
       }
       return false;
     }
@@ -137,14 +136,11 @@ async function loadConfigPedagogica({ escolaId, turno, anoRef, nivel }) {
   const exists = await configPedagogicaTableExists();
   if (!exists) return null;
 
-  // Observação: manter compatível com o schema atual:
-  // tabela: configuracoes_pedagogicas
-  // colunas esperadas: escola_id, turno, ano_ref, nivel, config_json, id (ou atualizado_em)
   const sql = `
-    SELECT config_json
-      FROM configuracoes_pedagogicas
+    SELECT regras_json AS config_json
+      FROM grade_config_pedagogica
      WHERE escola_id = ?
-       AND turno = ?
+       AND LOWER(turno) = LOWER(?)
        AND nivel = ?
        AND ano_ref <=> ?
      ORDER BY id DESC
@@ -299,6 +295,7 @@ async function assembleEnrichedSolverPayload({
   const mod = Array.isArray(payload.modulacao) ? payload.modulacao : [];
   const profIndex = new Map();
   for (const m of mod) {
+    if (m?.polo_extra_sala) continue;
     const k = `${m.turma_id}|${m.disciplina_id}`;
     if (!profIndex.has(k)) profIndex.set(k, { id: m.professor_id, nome: m.professor_nome });
   }
@@ -310,8 +307,28 @@ async function assembleEnrichedSolverPayload({
     prev.aulas += Number(d.carga || 0);
     profCarga.set(prof.id, prev);
   }
-  // ETAPA 3: Recalcula blocos simultâneos, recursos físicos e restrições inter-turnos com regras_gerais consolidadas
+  // Soma também salas simultâneas excedentes do Caso B (M > K)
+  for (const m of mod) {
+    if (!m?.polo_extra_sala || !m?.professor_id) continue;
+    const prev = profCarga.get(m.professor_id) || {
+      id: m.professor_id,
+      nome: m.professor_nome,
+      aulas: 0,
+    };
+    prev.aulas += Number(m.aulas || 0);
+    profCarga.set(m.professor_id, prev);
+  }
+
+  // ETAPA 3: Recalcula polos, blocos simultâneos, recursos físicos e restrições inter-turnos com regras_gerais consolidadas
   const regrasGeraisFinais = payload.config_pedagogica?.regras_gerais || {};
+  const clusterPolos = clusterizarPolosDeAgrupamento({
+    agrupamentos: payload.agrupamentos || [],
+    demanda: dem,
+    turmas: payload.turmas || [],
+    turnoNorm,
+  });
+  payload.polos_clusters = clusterPolos.polos;
+  payload.conflitos_polos_simultaneos = clusterPolos.conflitos_polos;
   payload.blocos_simultaneos = buildBlocosSimultaneosConsolidados({
     agrupamentos: payload.agrupamentos || [],
     demanda: dem,
@@ -376,6 +393,9 @@ async function assembleEnrichedSolverPayload({
       : 0,
     slots_fixos_count: slotsFixosNoEscopo,
     blocos_simultaneos_count: Array.isArray(payload.blocos_simultaneos) ? payload.blocos_simultaneos.length : 0,
+    conflitos_polos_count: Array.isArray(payload.conflitos_polos_simultaneos)
+      ? payload.conflitos_polos_simultaneos.length
+      : 0,
     recursos_fisicos_count: Array.isArray(payload.recursos_fisicos) ? payload.recursos_fisicos.length : 0,
     professores_multiturno_count: Array.isArray(payload.restricoes_interturno?.resumo_professores_multiturno)
       ? payload.restricoes_interturno.resumo_professores_multiturno.length
@@ -498,7 +518,8 @@ router.post("/run-mock", requireEscola, async (req, res) => {
     let bestResult = null;
     let maxQualidade = -Infinity;
 
-    const MAX_TIME_MS = 8500;
+    // Fallback cooperativo (não bloqueia o Event Loop do Node.js por 8,5s contínuos)
+    const MAX_TIME_MS = 1800;
     const startTime = Date.now();
     let iter = 0;
     let perfectFound = false;
@@ -514,6 +535,9 @@ router.post("/run-mock", requireEscola, async (req, res) => {
     ];
 
     while (Date.now() - startTime < MAX_TIME_MS) {
+      if (iter > 0) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
       const strategy = strategies[iter % strategies.length];
       const isRandomized = iter > 0;
 
@@ -531,14 +555,12 @@ router.post("/run-mock", requireEscola, async (req, res) => {
       if (
         alocadas >= demanda &&
         (result.metrics.violacoes_separadas_mesmo_dia || 0) === 0 &&
-        (result.metrics.violacoes_max_dia || 0) === 0
+        (result.metrics.violacoes_max_dia || 0) === 0 &&
+        (result.metrics.violacoes_blocos_simultaneos || 0) === 0 &&
+        (result.metrics.violacoes_interturno || 0) === 0 &&
+        (result.metrics.violacoes_recursos_fisicos || 0) === 0
       ) {
         perfectFound = true;
-        if (!isProd()) {
-          console.log(
-            `[grade/run-mock] Achou grade 100% na iteração ${iter} com estratégia '${strategy}'! Tempo: ${Date.now() - startTime}ms`
-          );
-        }
         break;
       }
       iter++;

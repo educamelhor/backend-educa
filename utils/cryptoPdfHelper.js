@@ -1,9 +1,18 @@
 // utils/cryptoPdfHelper.js
 // Criptografia AES-256-GCM em Repouso e Proteção de PDFs com Senha (LGPD - Sala de Recursos)
 import crypto from 'crypto';
+import { createRequire } from 'module';
 import PDFDocument from 'pdfkit';
-import muhammara from 'muhammara';
 import sharp from 'sharp';
+
+const requireCjs = createRequire(import.meta.url);
+let _muhammaraCache = null;
+function getMuhammara() {
+  if (!_muhammaraCache) {
+    _muhammaraCache = requireCjs('muhammara');
+  }
+  return _muhammaraCache;
+}
 
 // Chave mestra derivada do ambiente (32 bytes para AES-256)
 const SECRET_SEED = process.env.AEE_DOC_ENCRYPTION_SECRET || process.env.JWT_SECRET || 'educa-melhor-aee-super-secret-key-32b-seedf-2026';
@@ -144,6 +153,7 @@ export function protectPdfBufferWithPassword(pdfBuffer, userPassword) {
     throw new Error('Senha do usuário é obrigatória para proteção do PDF.');
   }
 
+  const muhammara = getMuhammara();
   const rs = new muhammara.PDFRStreamForBuffer(pdfBuffer);
   const ws = new muhammara.PDFWStreamForBuffer();
 

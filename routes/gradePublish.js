@@ -787,38 +787,45 @@ router.post("/manual/professor", requireEscola, async (req, res) => {
       );
     }
 
-    // 4) Sincroniza também o registro 'publicado' do turno para que toda a escola já enxergue o horário atualizado
+    // 4) NÃO auto-publica silenciosamente o rascunho inteiro do turno ao salvar 1 professor manual!
+    //    Só espelha para 'publicado' se o cliente solicitar explicitamente `publicar_agora === true`
+    //    e a escola estiver habilitada para publicação oficial.
     let pubId = pub?.id || null;
-    if (!pubId) {
-      const [insPub] = await conn.query(
-        `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao, published_at)
-         VALUES (?, ?, ?, 'publicado', 1, 'Horário Manual', NOW())`,
-        [req.escolaId, anoVal, turnoNorm]
-      );
-      pubId = insPub.insertId;
-    } else {
+    const publicarAgora =
+      req.body?.publicar_agora === true &&
+      (!req.escola_contexto?.isHorariosStandalone || req.escola_contexto?.liberadoPublicarExportar);
+
+    if (publicarAgora) {
+      if (!pubId) {
+        const [insPub] = await conn.query(
+          `INSERT INTO grade_resultado (escola_id, ano_letivo, turno, status, version, descricao, published_at)
+           VALUES (?, ?, ?, 'publicado', 1, 'Horário Manual', NOW())`,
+          [req.escolaId, anoVal, turnoNorm]
+        );
+        pubId = insPub.insertId;
+      } else {
+        await conn.query(
+          `UPDATE grade_resultado SET published_at = NOW(), version = IFNULL(version, 0) + 1 WHERE id = ?`,
+          [pubId]
+        );
+      }
+
+      await conn.query(`DELETE FROM grade_slot WHERE resultado_id = ?`, [pubId]);
+      await conn.query(`DELETE FROM grade_resultado_turma WHERE resultado_id = ?`, [pubId]);
       await conn.query(
-        `UPDATE grade_resultado SET published_at = NOW(), version = IFNULL(version, 0) + 1 WHERE id = ?`,
-        [pubId]
+        `INSERT IGNORE INTO grade_resultado_turma (resultado_id, turma_id)
+         SELECT ?, turma_id FROM grade_resultado_turma WHERE resultado_id = ?`,
+        [pubId, draftId]
+      );
+      await conn.query(
+        `INSERT INTO grade_slot
+           (resultado_id, turma_id, dia_semana, periodo_ordem, disciplina_id, professor_id, origem, locked)
+         SELECT ?, turma_id, dia_semana, periodo_ordem, disciplina_id, professor_id, origem, locked
+           FROM grade_slot
+          WHERE resultado_id = ?`,
+        [pubId, draftId]
       );
     }
-
-    // Espelha rascunho -> publicado de forma atômica
-    await conn.query(`DELETE FROM grade_slot WHERE resultado_id = ?`, [pubId]);
-    await conn.query(`DELETE FROM grade_resultado_turma WHERE resultado_id = ?`, [pubId]);
-    await conn.query(
-      `INSERT IGNORE INTO grade_resultado_turma (resultado_id, turma_id)
-       SELECT ?, turma_id FROM grade_resultado_turma WHERE resultado_id = ?`,
-      [pubId, draftId]
-    );
-    await conn.query(
-      `INSERT INTO grade_slot
-         (resultado_id, turma_id, dia_semana, periodo_ordem, disciplina_id, professor_id, origem, locked)
-       SELECT ?, turma_id, dia_semana, periodo_ordem, disciplina_id, professor_id, origem, locked
-         FROM grade_slot
-        WHERE resultado_id = ?`,
-      [pubId, draftId]
-    );
 
     await conn.commit();
 
@@ -1004,9 +1011,9 @@ router.get("/meu-horario", requireEscola, async (req, res) => {
       ).catch(() => [[null]]),
       db.query(
         `SELECT id, LOWER(turno) AS turno, status, version, descricao,
-                published_at, updated_at,
+                published_at, COALESCE(published_at, created_at) AS updated_at,
                 DATE_FORMAT(published_at, '%d/%m/%Y %H:%i') AS publicado_em,
-                DATE_FORMAT(updated_at, '%d/%m/%Y %H:%i') AS atualizado_em
+                DATE_FORMAT(COALESCE(published_at, created_at), '%d/%m/%Y %H:%i') AS atualizado_em
            FROM grade_resultado
           WHERE escola_id = ? AND ano_letivo = ? AND status IN ('publicado', 'rascunho')
           ORDER BY turno, FIELD(status, 'publicado', 'rascunho'), id DESC`,

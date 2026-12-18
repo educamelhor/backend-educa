@@ -214,8 +214,410 @@ export function normalizarRecursosFisicos(regrasGerais = {}) {
 }
 
 /**
- * Consolida Blocos Simultâneos (Super-Aulas de IFA / Eletivas / Turmas Unidas)
- * unindo `agrupamentos` cadastrados na escola + `regras_gerais.blocos_simultaneos`.
+ * Clusteriza os `agrupamentos` ativos do turno/semestre em Componentes Conexos (`PoloCluster`)
+ * sobre o grafo bipartido `(vínculo_agrupamento <-> par demanda turma_origem × disciplina_id)` e
+ * aplica o Pareamento Determinístico Bijetivo para os 3 casos universais:
+ *   - Caso A (M === K): Bijeção 1-para-1 `T_i <-> A_i (Prof_i)`, K linhas sintéticas, `permitir_mesmo_prof_simultaneo: false`.
+ *   - Caso B (M > K):   `T_1..T_K <-> A_1..A_K`, professores excedentes `A_{K+1}..A_M` anexados em `co_professores`
+ *                       do líder `T_1` + `salas_simultaneas: M`, bloqueando todos os M professores no slot.
+ *   - Caso C (M < K):   Turma Unida genuína (`A_1..A_M` em `T_1..T_M` e `A_1` compartilhado nas `K - M` restantes)
+ *                       com `permitir_mesmo_prof_simultaneo: true` (salvo conflito físico de mesmo professor em >= 2 agrupamentos distintos).
+ *
+ * Também detecta em modo Fail-Closed quando o mesmo `professor_id` foi modulado em >= 2 agrupamentos
+ * distintos dentro do mesmo `PoloCluster` simultâneo.
+ */
+export function clusterizarPolosDeAgrupamento({
+  agrupamentos = [],
+  demanda = [],
+  turmas = [],
+  turnoNorm = "",
+}) {
+  const tKey = normTurnoKey(turnoNorm);
+  const turmaIdsTurno = new Set(
+    (turmas || []).map((t) => Number(t.id ?? t.turma_id)).filter((n) => n > 0)
+  );
+  const turmaNomeMap = new Map();
+  for (const t of turmas || []) {
+    const tid = Number(t.id ?? t.turma_id);
+    if (tid > 0) {
+      turmaNomeMap.set(tid, String(t.nome || t.turma || `Turma ${tid}`).trim());
+    }
+  }
+
+  // Índice de demanda real `(turma_id-disciplina_id) -> { turma_id, disciplina_id, carga, disciplina_nome }`
+  const demandaMap = new Map();
+  for (const d of demanda || []) {
+    const tid = Number(d.turma_id);
+    const did = Number(d.disciplina_id);
+    const carga = Number(d.carga ?? d.aulas_semanais ?? d.aulas ?? 0);
+    if (tid > 0 && did > 0 && carga > 0) {
+      demandaMap.set(`${tid}-${did}`, {
+        turma_id: tid,
+        disciplina_id: did,
+        carga,
+        disciplina_nome: String(d.disciplina_nome || "").trim(),
+      });
+    }
+  }
+
+  // 1) Extrai todos os vínculos modulados válidos dos agrupamentos ordenados por `agrupamento.id ASC, professor_id ASC`
+  const agrsOrdenados = [...(agrupamentos || [])]
+    .filter((a) => a && Number(a.id) > 0)
+    .sort((a, b) => Number(a.id) - Number(b.id));
+
+  const vinculos = [];
+  for (const agr of agrsOrdenados) {
+    if (tKey && agr.turno && normTurnoKey(agr.turno) !== tKey) continue;
+
+    const origens = Array.from(
+      new Set(
+        (Array.isArray(agr.turmas_origem) ? agr.turmas_origem : [])
+          .map(Number)
+          .filter((tid) => tid > 0 && (turmaIdsTurno.size === 0 || turmaIdsTurno.has(tid)))
+      )
+    ).sort((a, b) => a - b);
+
+    if (origens.length === 0) continue;
+
+    const modsBrutas = (Array.isArray(agr.modulacao) ? agr.modulacao : [])
+      .filter((m) => Number(m?.professor_id) > 0)
+      .sort((a, b) => Number(a.professor_id) - Number(b.professor_id));
+
+    const seenModInAgr = new Set();
+    for (const mAgr of modsBrutas) {
+      const pid = Number(mAgr.professor_id);
+      const didMod = Number(mAgr.disciplina_id) || 0;
+      const dedupKey = `${pid}|${didMod}`;
+      if (seenModInAgr.has(dedupKey)) continue;
+      seenModInAgr.add(dedupKey);
+
+      const candDiscs = Array.from(
+        new Set([didMod, Number(agr.origem_disciplina_legada_id) || 0].filter((x) => x > 0))
+      );
+      if (candDiscs.length === 0) continue;
+
+      const paresAlvo = [];
+      for (const tid of origens) {
+        let matched = null;
+        for (const did of candDiscs) {
+          const demEntry = demandaMap.get(`${tid}-${did}`);
+          if (demEntry) {
+            matched = demEntry;
+            break;
+          }
+        }
+        if (matched) {
+          paresAlvo.push({
+            pairKey: `${matched.turma_id}-${matched.disciplina_id}`,
+            turma_id: matched.turma_id,
+            disciplina_id: matched.disciplina_id,
+            carga: matched.carga,
+          });
+        }
+      }
+
+      if (paresAlvo.length === 0) continue;
+
+      vinculos.push({
+        idx: vinculos.length,
+        agrupamento_id: Number(agr.id),
+        agrupamento_nome: String(agr.nome || `Agrupamento ${agr.id}`).trim(),
+        agrupamento_tipo: String(agr.tipo || "IFA"),
+        semestre: Number(agr.semestre || 0),
+        professor_id: pid,
+        professor_nome: String(mAgr.professor_nome || `Professor ${pid}`).trim(),
+        disciplina_id_mod: didMod || paresAlvo[0].disciplina_id,
+        disciplina_nome: String(mAgr.disciplina_nome || "").trim(),
+        aulas_mod: Number(mAgr.aulas) || 0,
+        pares_alvo: paresAlvo,
+        pair_keys: paresAlvo.map((p) => p.pairKey),
+      });
+    }
+  }
+
+  if (vinculos.length === 0) {
+    return {
+      polos: [],
+      modulacao_sintetica: [],
+      pares_cobertos_set: new Set(),
+      blocos_polos: [],
+      conflitos_polos: [],
+    };
+  }
+
+  // 2) Grafo bipartido `vinculo.idx <-> pairKey` para achar Componentes Conexos (`PoloCluster`)
+  const pairToVinculos = new Map();
+  for (const v of vinculos) {
+    for (const pk of v.pair_keys) {
+      if (!pairToVinculos.has(pk)) pairToVinculos.set(pk, []);
+      pairToVinculos.get(pk).push(v.idx);
+    }
+  }
+
+  const visitedVinculo = new Set();
+  const polos = [];
+  const modulacaoSintetica = [];
+  const paresCobertosSet = new Set();
+  const blocosPolos = [];
+  const conflitosPolos = [];
+
+  for (let startIdx = 0; startIdx < vinculos.length; startIdx++) {
+    if (visitedVinculo.has(startIdx)) continue;
+
+    const compIndices = [];
+    const compPairKeys = new Set();
+    const queue = [startIdx];
+    visitedVinculo.add(startIdx);
+
+    while (queue.length > 0) {
+      const currIdx = queue.shift();
+      compIndices.push(currIdx);
+      const currV = vinculos[currIdx];
+      for (const pk of currV.pair_keys) {
+        if (!compPairKeys.has(pk)) {
+          compPairKeys.add(pk);
+          const neighbors = pairToVinculos.get(pk) || [];
+          for (const nIdx of neighbors) {
+            if (!visitedVinculo.has(nIdx)) {
+              visitedVinculo.add(nIdx);
+              queue.push(nIdx);
+            }
+          }
+        }
+      }
+    }
+
+    // Ordena deterministicamente os M vínculos (`agrupamento.id ASC, professor_id ASC`)
+    const compVinculos = compIndices
+      .map((i) => vinculos[i])
+      .sort((a, b) => {
+        if (a.agrupamento_id !== b.agrupamento_id) return a.agrupamento_id - b.agrupamento_id;
+        return a.professor_id - b.professor_id;
+      });
+
+    // Ordena deterministicamente as K turmas de origem do Polo (`turma_id ASC`)
+    const demandaPorTurma = new Map();
+    for (const v of compVinculos) {
+      for (const pa of v.pares_alvo) {
+        const atual = demandaPorTurma.get(pa.turma_id);
+        if (!atual || pa.carga > atual.carga) {
+          demandaPorTurma.set(pa.turma_id, pa);
+        }
+      }
+    }
+
+    const turmasOrdenadas = Array.from(demandaPorTurma.values()).sort(
+      (a, b) => a.turma_id - b.turma_id
+    );
+    const K = turmasOrdenadas.length;
+    const M = compVinculos.length;
+    if (K === 0 || M === 0) continue;
+
+    const agrupamentoIdsDistintos = Array.from(
+      new Set(compVinculos.map((v) => v.agrupamento_id))
+    ).sort((a, b) => a - b);
+
+    const poloIndex = polos.length + 1;
+    const poloId =
+      agrupamentoIdsDistintos.length === 1
+        ? `agr_${agrupamentoIdsDistintos[0]}`
+        : `polo_${agrupamentoIdsDistintos.join("_")}`;
+
+    const primeiroNomeAgr = compVinculos[0].agrupamento_nome;
+    const poloNome =
+      agrupamentoIdsDistintos.length === 1
+        ? primeiroNomeAgr
+        : `Polo Simultâneo (${compVinculos.map((v) => v.agrupamento_nome).join(", ")})`;
+
+    // 3) Auditoria Fail-Closed: verifica se o mesmo professor está em >= 2 agrupamentos distintos do mesmo Polo
+    const agrsPorProf = new Map();
+    for (const v of compVinculos) {
+      if (!agrsPorProf.has(v.professor_id)) {
+        agrsPorProf.set(v.professor_id, {
+          professor_id: v.professor_id,
+          professor_nome: v.professor_nome,
+          agrupamentosMap: new Map(),
+        });
+      }
+      agrsPorProf.get(v.professor_id).agrupamentosMap.set(v.agrupamento_id, {
+        id: v.agrupamento_id,
+        nome: v.agrupamento_nome,
+      });
+    }
+
+    const conflitosDestePolo = [];
+    if (agrupamentoIdsDistintos.length >= 2) {
+      for (const infoProf of agrsPorProf.values()) {
+        if (infoProf.agrupamentosMap.size >= 2) {
+          const agrsConflitantes = Array.from(infoProf.agrupamentosMap.values());
+          const nomesAgrs =
+            agrsConflitantes.length === 2
+              ? `${agrsConflitantes[0].nome} e ${agrsConflitantes[1].nome}`
+              : `${agrsConflitantes
+                  .slice(0, -1)
+                  .map((a) => a.nome)
+                  .join(", ")} e ${agrsConflitantes[agrsConflitantes.length - 1].nome}`;
+
+          const mensagem = `Conflito Físico no Polo Simultâneo: o(a) professor(a) ${infoProf.professor_nome} está modulado(a) em ${agrsConflitantes.length} turmas de agrupamento simultâneas (${nomesAgrs}) que atendem o mesmo bloco de turmas. Um professor não pode reger duas salas de agrupamento ao mesmo tempo.`;
+
+          const conflitoObj = {
+            polo_cluster_id: poloId,
+            polo_nome: poloNome,
+            professor_id: infoProf.professor_id,
+            professor_nome: infoProf.professor_nome,
+            agrupamentos_conflitantes: agrsConflitantes,
+            turma_ids: turmasOrdenadas.map((t) => t.turma_id),
+            turma_nomes: turmasOrdenadas.map(
+              (t) => turmaNomeMap.get(t.turma_id) || `Turma ${t.turma_id}`
+            ),
+            severidade: "BLOQUEANTE",
+            mensagem,
+          };
+          conflitosDestePolo.push(conflitoObj);
+          conflitosPolos.push(conflitoObj);
+        }
+      }
+    }
+
+    const temConflitoFisicoPolo = conflitosDestePolo.length > 0;
+
+    // 4) Pareamento Determinístico Bijetivo para os 3 Casos Universais (M vs K)
+    let caso = "A_BIJECAO_EXATA";
+    let permitirMesmoProfSimultaneo = false;
+    let salasSimultaneas = M;
+    const itensBloco = [];
+    const extrasVinculos = M > K ? compVinculos.slice(K) : [];
+    const extrasProfIds = Array.from(new Set(extrasVinculos.map((v) => v.professor_id)));
+
+    if (M === K) {
+      caso = "A_BIJECAO_EXATA";
+      // Só permite mesmo professor simultâneo se for 1 único agrupamento real (M=1, K=1 não é bloco)
+      permitirMesmoProfSimultaneo = agrupamentoIdsDistintos.length === 1 && !temConflitoFisicoPolo;
+      salasSimultaneas = agrupamentoIdsDistintos.length;
+    } else if (M > K) {
+      caso = "B_DESDOBRAMENTO_SALAS_EXTRAS";
+      permitirMesmoProfSimultaneo = false;
+      salasSimultaneas = M;
+    } else {
+      // M < K: Turma Unida Genuína (ex.: M = 1 agrupamento unindo K >= 2 turmas na mesma sala)
+      caso = "C_TURMA_UNIDA";
+      permitirMesmoProfSimultaneo = !temConflitoFisicoPolo;
+      salasSimultaneas = agrupamentoIdsDistintos.length;
+    }
+
+    for (let i = 0; i < K; i++) {
+      const tDem = turmasOrdenadas[i];
+      const vPareado = i < M ? compVinculos[i] : compVinculos[0];
+      const isLeaderComExtras = i === 0 && extrasProfIds.length > 0;
+      const cargaEfetiva = Number(tDem.carga) || Number(vPareado.aulas_mod) || 1;
+
+      paresCobertosSet.add(`${tDem.turma_id}-${tDem.disciplina_id}`);
+
+      modulacaoSintetica.push({
+        professor_id: vPareado.professor_id,
+        turma_id: tDem.turma_id,
+        disciplina_id: tDem.disciplina_id,
+        aulas: Number(vPareado.aulas_mod) || cargaEfetiva,
+        professor_nome: vPareado.professor_nome,
+        agrupamento_id: vPareado.agrupamento_id,
+        agrupamento_nome: vPareado.agrupamento_nome,
+        polo_cluster_id: poloId,
+        ...(isLeaderComExtras ? { co_professores: extrasProfIds } : {}),
+      });
+
+      // No Caso B (M > K), registra as M - K salas/professores extras na modulação sintética
+      // da turma líder com flag `polo_extra_sala: true` para contabilizar carga real e buscar disponibilidades
+      if (isLeaderComExtras) {
+        for (const vExtra of extrasVinculos) {
+          modulacaoSintetica.push({
+            professor_id: vExtra.professor_id,
+            turma_id: tDem.turma_id,
+            disciplina_id: tDem.disciplina_id,
+            aulas: Number(vExtra.aulas_mod) || cargaEfetiva,
+            professor_nome: vExtra.professor_nome,
+            agrupamento_id: vExtra.agrupamento_id,
+            agrupamento_nome: vExtra.agrupamento_nome,
+            polo_cluster_id: poloId,
+            polo_extra_sala: true,
+          });
+        }
+      }
+
+      itensBloco.push({
+        turma_id: tDem.turma_id,
+        disciplina_id: tDem.disciplina_id,
+        professor_id: vPareado.professor_id,
+        professor_nome: vPareado.professor_nome,
+        aulas_semanais: cargaEfetiva,
+        agrupamento_id: vPareado.agrupamento_id,
+        agrupamento_nome: vPareado.agrupamento_nome,
+        co_professores: isLeaderComExtras ? extrasProfIds : [],
+        extra_rooms_count: isLeaderComExtras ? Math.max(0, M - K) : 0,
+      });
+    }
+
+    const minCarga = Math.min(...itensBloco.map((it) => it.aulas_semanais));
+
+    // Gera bloco simultâneo sempre que envolver K >= 2 turmas (ou M >= 2 salas simultâneas)
+    let blocoPolo = null;
+    if ((K >= 2 || M >= 2) && minCarga > 0) {
+      blocoPolo = {
+        id: poloId,
+        polo_cluster_id: poloId,
+        polo_ordem: poloIndex,
+        caso_pareamento: caso,
+        nome: poloNome,
+        tipo: compVinculos[0].agrupamento_tipo || "IFA",
+        origem: "agrupamento",
+        turno: tKey,
+        aulas_sincronizadas: minCarga,
+        permitir_mesmo_prof_simultaneo: permitirMesmoProfSimultaneo,
+        conflito_fisico_polo: temConflitoFisicoPolo,
+        motivo_conflito_polo: temConflitoFisicoPolo ? conflitosDestePolo[0].mensagem : null,
+        conflitos_polo: conflitosDestePolo,
+        salas_simultaneas: salasSimultaneas,
+        agrupamento_ids: agrupamentoIdsDistintos,
+        professores_extras_bloqueados: extrasProfIds,
+        modo: "hard",
+        turma_ids: itensBloco.map((it) => it.turma_id),
+        disciplina_ids: Array.from(new Set(itensBloco.map((it) => it.disciplina_id))),
+        itens: itensBloco,
+      };
+      if (K >= 2) {
+        blocosPolos.push(blocoPolo);
+      }
+    }
+
+    polos.push({
+      id: poloId,
+      nome: poloNome,
+      caso,
+      K,
+      M,
+      agrupamento_ids: agrupamentoIdsDistintos,
+      turma_ids: turmasOrdenadas.map((t) => t.turma_id),
+      professores_ids: Array.from(new Set(compVinculos.map((v) => v.professor_id))),
+      professores_extras_bloqueados: extrasProfIds,
+      salas_simultaneas: salasSimultaneas,
+      permitir_mesmo_prof_simultaneo: permitirMesmoProfSimultaneo,
+      conflito_fisico_polo: temConflitoFisicoPolo,
+      conflitos: conflitosDestePolo,
+      bloco_simultaneo: blocoPolo,
+    });
+  }
+
+  return {
+    polos,
+    modulacao_sintetica: modulacaoSintetica,
+    pares_cobertos_set: paresCobertosSet,
+    blocos_polos: blocosPolos,
+    conflitos_polos: conflitosPolos,
+  };
+}
+
+/**
+ * Consolida Blocos Simultâneos (Super-Aulas de IFA / Eletivas / Polos de Reagrupamento / Turmas Unidas)
+ * unindo `regras_gerais.blocos_simultaneos` + `clusterizarPolosDeAgrupamento`.
  */
 export function buildBlocosSimultaneosConsolidados({
   agrupamentos = [],
@@ -241,6 +643,7 @@ export function buildBlocosSimultaneosConsolidados({
 
   const modMap = new Map();
   for (const m of modulacao || []) {
+    if (m?.polo_extra_sala) continue;
     const tid = Number(m.turma_id);
     const did = Number(m.disciplina_id);
     const pid = Number(m.professor_id);
@@ -269,7 +672,6 @@ export function buildBlocosSimultaneosConsolidados({
     const itensResolvidos = [];
     const seenPairs = new Set();
 
-    // Suporta tanto `itens: [{ turma_id, disciplina_id }]` quanto `{ turma_ids, disciplina_ids }`
     if (Array.isArray(b.itens) && b.itens.length > 0) {
       for (const it of b.itens) {
         const tid = Number(it?.turma_id);
@@ -316,11 +718,9 @@ export function buildBlocosSimultaneosConsolidados({
       }
     }
 
-    // Precisa envolver ao menos 2 turmas distintas para ser um bloco simultâneo real
     const turmasDistintas = Array.from(new Set(itensResolvidos.map((i) => i.turma_id)));
     if (turmasDistintas.length < 2) continue;
 
-    // Se numa mesma turma houver 2+ disciplinas na lista, mantém a primeira com maior carga para evitar auto-colisão na turma
     const itemPorTurma = new Map();
     for (const item of itensResolvidos) {
       const atual = itemPorTurma.get(item.turma_id);
@@ -357,67 +757,28 @@ export function buildBlocosSimultaneosConsolidados({
     });
   }
 
-  // 2) Auto-hidratação a partir da tabela `agrupamentos` (IFA / Eletivas / Projetos com >= 2 turmas de origem)
-  for (const agr of agrupamentos || []) {
-    if (!agr) continue;
-    if (agr.turno && normTurnoKey(agr.turno) !== tKey) continue;
-    const origens = Array.isArray(agr.turmas_origem)
-      ? agr.turmas_origem.map(Number).filter((tid) => tid > 0 && (turmaIdsTurno.size === 0 || turmaIdsTurno.has(tid)))
-      : [];
-    if (origens.length < 2) continue;
+  // 2) Clusterização de Polos Simultâneos & Pareamento Bijetivo a partir de `agrupamentos`
+  const clusterRes = clusterizarPolosDeAgrupamento({
+    agrupamentos,
+    demanda,
+    turmas,
+    turnoNorm: tKey,
+  });
 
-    const discCandidatas = new Set();
-    if (Number(agr.origem_disciplina_legada_id) > 0) {
-      discCandidatas.add(Number(agr.origem_disciplina_legada_id));
-    }
-    for (const m of agr.modulacao || []) {
-      if (Number(m?.disciplina_id) > 0) discCandidatas.add(Number(m.disciplina_id));
-    }
-    if (discCandidatas.size === 0) continue;
-
-    const itemPorTurma = new Map();
-    for (const tid of origens) {
-      for (const did of discCandidatas) {
-        const pairKey = `${tid}-${did}`;
-        if (paresJaAgrupados.has(pairKey)) continue;
-        const mod = modMap.get(pairKey);
-        const carga = demandaMap.get(pairKey) || mod?.aulas || 0;
-        if (carga > 0 && mod?.professor_id > 0) {
-          const prev = itemPorTurma.get(tid);
-          if (!prev || carga > prev.aulas_semanais) {
-            itemPorTurma.set(tid, {
-              turma_id: tid,
-              disciplina_id: did,
-              professor_id: mod.professor_id,
-              aulas_semanais: carga,
-            });
-          }
-        }
-      }
-    }
-
-    const itensAgr = Array.from(itemPorTurma.values());
-    if (itensAgr.length < 2) continue;
-
-    const minCarga = Math.min(...itensAgr.map((i) => i.aulas_semanais));
-    if (minCarga <= 0) continue;
-
-    for (const it of itensAgr) {
+  for (const bp of clusterRes.blocos_polos) {
+    // Evita duplicar pares já cobertos manualmente em `regras_gerais.blocos_simultaneos`
+    const itensLivres = (bp.itens || []).filter(
+      (it) => !paresJaAgrupados.has(`${it.turma_id}-${it.disciplina_id}`)
+    );
+    if (itensLivres.length < 2) continue;
+    for (const it of itensLivres) {
       paresJaAgrupados.add(`${it.turma_id}-${it.disciplina_id}`);
     }
-
     blocos.push({
-      id: `agr_${agr.id}`,
-      nome: String(agr.nome || `Agrupamento ${agr.id}`).trim(),
-      tipo: String(agr.tipo || "IFA"),
-      origem: "agrupamento",
-      turno: tKey,
-      aulas_sincronizadas: minCarga,
-      permitir_mesmo_prof_simultaneo: true,
-      modo: "hard",
-      turma_ids: itensAgr.map((i) => i.turma_id),
-      disciplina_ids: Array.from(new Set(itensAgr.map((i) => i.disciplina_id))),
-      itens: itensAgr,
+      ...bp,
+      turma_ids: itensLivres.map((it) => it.turma_id),
+      disciplina_ids: Array.from(new Set(itensLivres.map((it) => it.disciplina_id))),
+      itens: itensLivres,
     });
   }
 
@@ -425,27 +786,33 @@ export function buildBlocosSimultaneosConsolidados({
 }
 
 /**
- * Calcula quantos slots físicos cada professor economiza graças a Turmas Unidas
- * (1 professor lecionando simultaneamente para K >= 2 turmas no mesmo bloco).
+ * Calcula quantos slots físicos cada professor economiza graças a Turmas Unidas genuínas
+ * (1 único agrupamento / bloco com `permitir_mesmo_prof_simultaneo: true` onde o mesmo professor
+ * leciona simultaneamente para K >= 2 turmas na MESMA sala física).
  */
 export function calcularDescontoAulasUnidasPorProfessor(blocosSimultaneos = []) {
   const descontoMap = new Map();
 
   for (const b of blocosSimultaneos || []) {
-    if (!b || b.permitir_mesmo_prof_simultaneo === false) continue;
+    if (!b || b.permitir_mesmo_prof_simultaneo === false || b.conflito_fisico_polo) continue;
     const syncCount = Number(b.aulas_sincronizadas) || 0;
     if (syncCount <= 0) continue;
 
-    const porProf = new Map();
+    // Agrupa por (professor_id, agrupamento_id || 'cfg') para garantir que desconto só ocorra
+    // quando o professor rege >= 2 turmas dentro do MESMO agrupamento/sala unida
+    const porProfSala = new Map();
     for (const it of b.itens || []) {
       const pid = Number(it.professor_id);
       const tid = Number(it.turma_id);
       if (!pid || !tid) continue;
-      if (!porProf.has(pid)) porProf.set(pid, new Set());
-      porProf.get(pid).add(tid);
+      const salaKey = `${pid}|${Number(it.agrupamento_id) || "cfg"}`;
+      if (!porProfSala.has(salaKey)) {
+        porProfSala.set(salaKey, { pid, turmasSet: new Set() });
+      }
+      porProfSala.get(salaKey).turmasSet.add(tid);
     }
 
-    for (const [pid, turmasSet] of porProf.entries()) {
+    for (const { pid, turmasSet } of porProfSala.values()) {
       if (turmasSet.size >= 2) {
         const economia = (turmasSet.size - 1) * syncCount;
         const atual = descontoMap.get(pid) || { desconto_slots: 0, blocos_unidos: [] };
@@ -503,8 +870,10 @@ export async function fetchRestricoesInterTurnosPorCpf(
 
   try {
     // 1) Carrega todos os professores da escola para formar clusters por CPF / ID / Nome
+    // Usa `SELECT *` para compatibilidade total mesmo quando a tabela legada `professores`
+    // ainda não recebeu `eh_vaga_generica` por datas '0000-00-00' no MySQL 8
     const [allProfs] = await pool.query(
-      `SELECT id, nome, cpf
+      `SELECT *
          FROM professores
         WHERE escola_id = ?`,
       [Number(escolaId)]
@@ -518,14 +887,20 @@ export async function fetchRestricoesInterTurnosPorCpf(
 
     for (const p of allProfs) {
       const id = Number(p.id);
-      const cpfNorm = normalizarCpfDigitos(p.cpf);
+      const cpfRawStr = String(p.cpf || "").trim();
+      const isPlaceholderToken = /^VG_[A-Z]{8}$/.test(cpfRawStr);
+      const cpfNorm = isPlaceholderToken ? "" : normalizarCpfDigitos(cpfRawStr);
       const nomeNorm = normalizarNomePessoa(p.nome);
-      profById.set(id, { id, nome: p.nome || `Prof ${id}`, cpf: p.cpf, cpfNorm, nomeNorm });
+      const isVagaGenerica =
+        isPlaceholderToken ||
+        Number(p.eh_vaga_generica) === 1 ||
+        /^prof[_\s-]?\d+$/i.test(String(p.nome || "").trim());
+      profById.set(id, { id, nome: p.nome || `Prof ${id}`, cpf: p.cpf, cpfNorm, nomeNorm, isVagaGenerica });
 
       if (cpfNorm) {
         if (!idsByCpf.has(cpfNorm)) idsByCpf.set(cpfNorm, new Set());
         idsByCpf.get(cpfNorm).add(id);
-      } else if (nomeNorm.length >= 8) {
+      } else if (!isVagaGenerica && nomeNorm.length >= 10) {
         if (!idsByNomeSemCpf.has(nomeNorm)) idsByNomeSemCpf.set(nomeNorm, new Set());
         idsByNomeSemCpf.get(nomeNorm).add(id);
       }
@@ -925,18 +1300,43 @@ export async function carregarParesTurmasUnidasPermitidas(conn, escolaId, turnoN
     }
     paramsAgr.push(tKey, tKey);
     const [agrRows] = await conn.query(
-      `SELECT g.id, GROUP_CONCAT(DISTINCT aa.turma_origem_id) AS turmas_csv
+      `SELECT g.id,
+              COALESCE(g.origem_disciplina_legada_id, (SELECT am.disciplina_id FROM agrupamento_modulacao am WHERE am.agrupamento_id = g.id LIMIT 1), 0) AS disc_ref,
+              CONCAT_WS(',',
+                (SELECT GROUP_CONCAT(DISTINCT at2.turma_id) FROM agrupamento_turmas at2 WHERE at2.agrupamento_id = g.id),
+                (SELECT GROUP_CONCAT(DISTINCT aa.turma_origem_id) FROM agrupamento_alunos aa WHERE aa.agrupamento_id = g.id AND aa.status = 'ativo' AND aa.turma_origem_id IS NOT NULL)
+              ) AS turmas_csv
          FROM agrupamentos g
-         JOIN agrupamento_alunos aa ON aa.agrupamento_id = g.id AND aa.ativo = 1
         WHERE g.escola_id = ?${whereAnoAgr}
           AND COALESCE(g.status, 'ATIVO') <> 'ENCERRADO'
           AND (? = '' OR LOWER(g.turno) = ?)
         GROUP BY g.id`,
       paramsAgr
     );
+    // Só registra como Turmas Unidas quando M < K (ex.: M = 1 agrupamento unindo K >= 2 turmas),
+    // nunca quando M >= K (Polo Simultâneo com salas e professores distintos)
+    const gruposPorAssinatura = new Map();
     for (const r of agrRows || []) {
       if (!r?.turmas_csv) continue;
-      registrarGrupoTurmas(String(r.turmas_csv).split(","));
+      const tList = Array.from(
+        new Set(
+          String(r.turmas_csv)
+            .split(",")
+            .map(Number)
+            .filter((n) => n > 0)
+        )
+      ).sort((a, b) => a - b);
+      if (tList.length < 2) continue;
+      const sig = `${Number(r.disc_ref) || 0}:${tList.join(",")}`;
+      if (!gruposPorAssinatura.has(sig)) {
+        gruposPorAssinatura.set(sig, { tList, countAgrs: 0 });
+      }
+      gruposPorAssinatura.get(sig).countAgrs++;
+    }
+    for (const { tList, countAgrs } of gruposPorAssinatura.values()) {
+      if (countAgrs < tList.length) {
+        registrarGrupoTurmas(tList);
+      }
     }
   } catch {
     // ignora

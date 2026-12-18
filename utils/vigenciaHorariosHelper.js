@@ -51,17 +51,75 @@ export function getBimestrePadraoCalendario() {
  * @param {number|string|null} anoExplicito Se informado (ex.: 2027), resolve períodos e regimes para o ano solicitado
  */
 export async function resolverVigenciaLetiva(escolaId, semestreExplicito = null, anoExplicito = null) {
+  let usaCalendarioSeedfJaneiro = true;
+  if (escolaId) {
+    try {
+      const [[escRow]] = await pool.query(
+        `SELECT * FROM escolas WHERE id = ? LIMIT 1`,
+        [Number(escolaId)]
+      );
+      if (escRow) {
+        let modoContratacao = escRow.modo_contratacao || "ERP_COMPLETO";
+        let tipoRede = escRow.tipo_rede || "";
+        try {
+          const [[emcRow]] = await pool.query(
+            `SELECT modo_contratacao, tipo_rede FROM escolas_modo_contratacao WHERE escola_id = ? LIMIT 1`,
+            [Number(escolaId)]
+          );
+          if (emcRow) {
+            modoContratacao = emcRow.modo_contratacao || modoContratacao;
+            tipoRede = emcRow.tipo_rede || tipoRede;
+          }
+        } catch {
+          // tabela auxiliar ainda não criada
+        }
+        const origemNorm = String(escRow.origem || "publica").trim().toLowerCase();
+        const isStandalone = modoContratacao === "HORARIOS_STANDALONE";
+        const isParticular = origemNorm === "particular";
+        const isSeedf =
+          !isStandalone &&
+          !isParticular &&
+          (String(tipoRede || "").toUpperCase() === "PUBLICA_SEEDF" ||
+            (!tipoRede &&
+              (String(escRow.estado || "").toUpperCase() === "DF" || Number(escRow.regional_id || 0) > 0)));
+        usaCalendarioSeedfJaneiro = isSeedf;
+      }
+    } catch {
+      // mantém fallback seguro
+    }
+  }
+
+  const hoje = new Date();
+  const anoPadraoEscola = usaCalendarioSeedfJaneiro
+    ? getAnoLetivoAtual()
+    : hoje.getFullYear();
+
   const anoExpNum = Number(anoExplicito);
   const anoLetivo =
     Number.isInteger(anoExpNum) && anoExpNum >= 2020 && anoExpNum <= 2100
       ? anoExpNum
-      : getAnoLetivoAtual();
-  const anoAtualRef = getAnoLetivoAtual();
-  const ehAnoFuturo = anoLetivo > anoAtualRef;
-  const hojeIso = new Date().toISOString().slice(0, 10);
+      : anoPadraoEscola;
+  const ehAnoFuturo = anoLetivo > anoPadraoEscola;
+  const hojeIso = hoje.toISOString().slice(0, 10);
 
-  let semestreAtual = ehAnoFuturo ? 1 : getSemestrePadraoCalendario();
-  let bimestreAtual = ehAnoFuturo ? 1 : getBimestrePadraoCalendario();
+  let semestreAtual = ehAnoFuturo
+    ? 1
+    : usaCalendarioSeedfJaneiro
+    ? getSemestrePadraoCalendario()
+    : hoje.getMonth() + 1 >= 7
+    ? 2
+    : 1;
+  let bimestreAtual = ehAnoFuturo
+    ? 1
+    : usaCalendarioSeedfJaneiro
+    ? getBimestrePadraoCalendario()
+    : hoje.getMonth() + 1 <= 3
+    ? 1
+    : hoje.getMonth() + 1 <= 6
+    ? 2
+    : hoje.getMonth() + 1 <= 9
+    ? 3
+    : 4;
   let origem = "calendario_padrao";
   let periodoSemestre = null;
   let periodoBimestre = null;
