@@ -16,6 +16,12 @@ import {
   obterTabelaPrecificacaoContabil,
   liquidarFaturaContabilAtomica,
 } from "../services/contabilidadeSchemaService.js";
+import {
+  ensureEscolaHorariosSchema,
+  obterTabelaPlanosHorarios,
+  liquidarFaturaHorariosAtomica,
+  invalidarCacheEscolaHorarios,
+} from "../services/escolaHorariosSchemaService.js";
 
 const router = express.Router();
 
@@ -527,6 +533,192 @@ router.post("/gerar-renovacoes", async (req, res) => {
       }
       if (lockConn !== db && typeof lockConn.release === "function") lockConn.release();
     }
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 6) PAINEL CEO — ASSINATURAS EDUCA HORÁRIOS (ESCOLAS STANDALONE)
+// ══════════════════════════════════════════════════════════════════════════════
+router.get("/horarios-resumo", async (req, res) => {
+  const db = req.db || pool;
+  try {
+    await ensureEscolaHorariosSchema(db);
+    const precificacao = await obterTabelaPlanosHorarios(db);
+
+    const [escolasRows] = await db.query(`
+      SELECT e.id AS escola_id, e.nome, e.apelido, e.cnpj, e.cidade, e.estado, e.origem,
+             COALESCE(emc.modo_contratacao, 'HORARIOS_STANDALONE') AS modo_contratacao,
+             e.status AS escola_status,
+             (SELECT COUNT(*) FROM turmas t WHERE t.escola_id = e.id AND CAST(t.ano AS UNSIGNED) >= YEAR(CURDATE()) - 1) AS qtd_turmas,
+             a.id AS assinatura_id, a.plano_codigo, a.limite_turmas, a.valor_contratado,
+             COALESCE(a.status_assinatura, 'TRIAL') AS status_assinatura,
+             a.cortesia_ceo, DATE_FORMAT(a.cortesia_ate, '%Y-%m-%d') AS cortesia_ate, a.cortesia_motivo,
+             DATE_FORMAT(a.cobertura_fim, '%Y-%m-%d') AS cobertura_fim
+        FROM escolas e
+        LEFT JOIN escolas_modo_contratacao emc ON emc.escola_id = e.id
+        LEFT JOIN assinaturas_escola_saas a ON a.escola_id = e.id
+       WHERE emc.modo_contratacao = 'HORARIOS_STANDALONE' OR a.id IS NOT NULL
+       ORDER BY e.id DESC
+    `);
+
+    const [faturasRows] = await db.query(`
+      SELECT f.id, f.escola_id, e.nome AS escola_nome, f.plano_codigo, f.nome_plano,
+             f.qtd_turmas_momento, f.sacado_nome, f.sacado_cpf_cnpj, f.valor_total,
+             DATE_FORMAT(f.data_vencimento, '%Y-%m-%d') AS data_vencimento,
+             DATE_FORMAT(f.data_pagamento, '%d/%m/%Y %H:%i') AS pago_em,
+             f.status, f.gateway_charge_id, f.invoice_url
+        FROM faturas_escola_saas f
+        JOIN escolas e ON e.id = f.escola_id
+       ORDER BY f.id DESC
+       LIMIT 100
+    `);
+
+    const [[recRow]] = await db.query(`
+      SELECT COALESCE(SUM(CASE WHEN status = 'PAGO' THEN valor_total ELSE 0 END), 0) AS receita_total
+        FROM faturas_escola_saas
+    `);
+
+    let arrAtivo = 0;
+    let escolasPagantes = 0;
+    let escolasTrial = 0;
+    for (const r of escolasRows || []) {
+      if (r.status_assinatura === "ATIVA" && !Number(r.cortesia_ceo)) {
+        arrAtivo += Number(r.valor_contratado || 0);
+        escolasPagantes++;
+      } else if (r.status_assinatura === "TRIAL" || r.status_assinatura === "AGUARDANDO_PAGAMENTO") {
+        escolasTrial++;
+      }
+    }
+
+    return res.json({
+      ok: true,
+      kpis: {
+        arr_ativo: Number(arrAtivo.toFixed(2)),
+        mrr_equivalente: Number((arrAtivo / 12).toFixed(2)),
+        receita_liquidada: Number(recRow?.receita_total || 0),
+        escolas_pagantes: escolasPagantes,
+        escolas_trial: escolasTrial,
+        total_escolas_horarios: (escolasRows || []).length,
+      },
+      precificacao,
+      escolas: escolasRows || [],
+      faturas: faturasRows || [],
+    });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][HORARIOS_RESUMO] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar resumo do Educa Horários." });
+  }
+});
+
+router.put("/horarios-planos", async (req, res) => {
+  const db = req.db || pool;
+  try {
+    await ensureEscolaHorariosSchema(db);
+    const { planos = [], lote_fundador_ativo = true, lote_fundador_badge = "" } = req.body || {};
+
+    for (const p of planos) {
+      if (!p?.codigo) continue;
+      await db.query(
+        `UPDATE config_planos_horarios
+            SET nome_plano = COALESCE(?, nome_plano),
+                max_turmas = COALESCE(?, max_turmas),
+                valor_ancora = ?,
+                valor_anual = ?,
+                lote_fundador_ativo = ?,
+                lote_fundador_badge = ?,
+                updated_by = ?
+          WHERE codigo = ?`,
+        [
+          p.nome_plano || null,
+          p.max_turmas ? Number(p.max_turmas) : null,
+          Math.max(1, Number(p.valor_ancora || 990)),
+          Math.max(5, Number(p.valor_anual || 690)),
+          lote_fundador_ativo ? 1 : 0,
+          String(lote_fundador_badge || "SAFRA 2027 • CONDIÇÃO DE LANÇAMENTO").slice(0, 90),
+          req.user?.email || "ceo",
+          String(p.codigo).trim(),
+        ]
+      );
+    }
+
+    await registrarAuditoriaCeo(req, "horarios.atualizar_planos", "config_planos_horarios", 0, { planos });
+    return res.json({ ok: true, message: "Tabela de planos anuais do Educa Horários atualizada!" });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][HORARIOS_PLANOS] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao salvar planos do Educa Horários." });
+  }
+});
+
+router.post("/horarios-faturas/:id/confirmar-baixa", async (req, res) => {
+  const db = req.db || pool;
+  const faturaId = Number(req.params.id || 0);
+  const motivo = String(req.body?.motivo || "").trim();
+  if (!motivo || motivo.length < 5) {
+    return res.status(400).json({ ok: false, message: "Informe o motivo auditável da baixa manual." });
+  }
+  try {
+    const out = await liquidarFaturaHorariosAtomica(db, {
+      faturaId,
+      manualCeoId: Number(req.user?.id || req.user?.usuario_id || 1),
+      manualMotivo: motivo,
+    });
+    if (!out.ok) return res.status(404).json(out);
+    await registrarAuditoriaCeo(req, "horarios.baixa_manual", "faturas_escola_saas", faturaId, { motivo });
+    return res.json({ ok: true, message: `Fatura #${faturaId} baixada e licença anual ativada!` });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][BAIXA_HORARIOS] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro na baixa manual da fatura escolar." });
+  }
+});
+
+router.post("/horarios-escolas/:escolaId/cortesia", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  const { ativo = true, cortesia_ate = null, motivo = "Cortesia institucional CEO" } = req.body || {};
+  try {
+    await ensureEscolaHorariosSchema(db);
+    await db.query(
+      `INSERT INTO assinaturas_escola_saas
+        (escola_id, plano_codigo, limite_turmas, status_assinatura, origem_ativacao, cortesia_ceo, cortesia_ate, cortesia_motivo)
+       VALUES (?, 'FAIXA_G', 100, ?, 'CORTESIA_CEO', ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         cortesia_ceo = VALUES(cortesia_ceo),
+         cortesia_ate = VALUES(cortesia_ate),
+         cortesia_motivo = VALUES(cortesia_motivo),
+         status_assinatura = CASE WHEN VALUES(cortesia_ceo) = 1 THEN 'ATIVA' ELSE status_assinatura END`,
+      [escolaId, ativo ? "ATIVA" : "TRIAL", ativo ? 1 : 0, cortesia_ate || null, String(motivo || "").slice(0, 255)]
+    );
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.cortesia", "escolas", escolaId, { ativo, cortesia_ate, motivo });
+    return res.json({ ok: true, message: ativo ? "Cortesia CEO ativada para a escola!" : "Cortesia CEO removida." });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][CORTESIA_HORARIOS] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao atualizar cortesia." });
+  }
+});
+
+router.post("/horarios-escolas/:escolaId/upgrade-erp", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  try {
+    await ensureEscolaHorariosSchema(db);
+    await db.query(
+      `INSERT INTO escolas_modo_contratacao (escola_id, modo_contratacao)
+       VALUES (?, 'ERP_COMPLETO')
+       ON DUPLICATE KEY UPDATE modo_contratacao = 'ERP_COMPLETO'`,
+      [escolaId]
+    );
+    try {
+      await db.query("UPDATE escolas SET modo_contratacao = 'ERP_COMPLETO' WHERE id = ?", [escolaId]);
+    } catch {}
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.upgrade_erp", "escolas", escolaId, {});
+    return res.json({
+      ok: true,
+      message: "Escola promovida para ERP_COMPLETO! Todos os horários, turmas e professores já estão concatenados.",
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: "Erro ao realizar upgrade para ERP Completo." });
   }
 });
 

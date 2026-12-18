@@ -23,7 +23,7 @@ const MODULOS_VALIDOS = new Set([
   'secretaria', 'secretaria.matriculas', 'secretaria.alunos', 'secretaria.responsaveis',
   'secretaria.cargas_horarias', 'secretaria.disciplinas', 'secretaria.turmas',
   'secretaria.professores', 'secretaria.boletim', 'secretaria.relatorios',
-  'secretaria.horarios', 'secretaria.agente', 'secretaria.tabela_codigos',
+  'secretaria.horarios', 'secretaria.horarios_suite', 'secretaria.agente', 'secretaria.tabela_codigos',
   'secretaria.sincronizar_seedf', 'secretaria.modulacao',
   'secretaria.etapas', 'secretaria.conflitos_notas', 'secretaria.faltas', 'secretaria.liberacao',
   // Disciplinar (exclusivo CCMDF — gerido automaticamente para perfis militares)
@@ -110,7 +110,7 @@ const SECRETARIA_PUBLICA_ALL = [
   'secretaria', 'secretaria.matriculas', 'secretaria.alunos', 'secretaria.responsaveis',
   'secretaria.cargas_horarias', 'secretaria.disciplinas', 'secretaria.turmas',
   'secretaria.professores', 'secretaria.boletim', 'secretaria.relatorios',
-  'secretaria.horarios', 'secretaria.agente', 'secretaria.tabela_codigos',
+  'secretaria.horarios', 'secretaria.horarios_suite', 'secretaria.agente', 'secretaria.tabela_codigos',
   'secretaria.sincronizar_seedf', 'secretaria.modulacao',
   'secretaria.etapas', 'secretaria.conflitos_notas', 'secretaria.faltas', 'secretaria.liberacao',
 ];

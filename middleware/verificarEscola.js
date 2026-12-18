@@ -1,5 +1,47 @@
 import pool from "../db.js";
 import { validarAcessoContabilUnidade } from "../services/contabilidadeSchemaService.js";
+import { obterContextoGovernancaEscola } from "../services/escolaHorariosSchemaService.js";
+
+const PREFIXOS_AUTORIZADOS_HORARIOS_STANDALONE = [
+  "/api/etapas",
+  "/api/turnos",
+  "/api/disciplinas",
+  "/api/turmas",
+  "/api/agrupamentos",
+  "/api/cargas-horarias",
+  "/api/professores",
+  "/api/modulacao",
+  "/api/grade",
+  "/api/disponibilidades",
+  "/api/preferencias",
+  "/api/escola/configuracao-grade",
+  "/api/config-pedagogica",
+  "/api/horarios-assinatura",
+  "/api/escolas",
+  "/api/escola-logos",
+  "/api/suporte",
+  "/api/usuarios",
+  "/api/secretaria/virada-ano",
+];
+
+function rotaPermitidaHorariosStandalone(fullPath) {
+  const p = String(fullPath || "").toLowerCase();
+  const matchBase = PREFIXOS_AUTORIZADOS_HORARIOS_STANDALONE.some(
+    (pref) => p === pref || p.startsWith(`${pref}/`)
+  );
+  if (!matchBase) return false;
+
+  // Bloqueia sub-rotas exclusivas do ERP/EDUCADF dentro de /api/professores e /api/turmas
+  if (p.startsWith("/api/professores/")) {
+    if (/\/(chamada|educadf|notas|boletim|diario|avaliacoes|planos)/i.test(p)) {
+      return false;
+    }
+  }
+  if (p.startsWith("/api/turmas/") && /\/alunos\b/i.test(p)) {
+    return false;
+  }
+  return true;
+}
 
 export async function verificarEscola(req, res, next) {
   try {
@@ -7,6 +49,9 @@ export async function verificarEscola(req, res, next) {
     if (req.method === "OPTIONS") return next();
 
     const scope = String(req.user?.scope || "escola").toLowerCase().trim();
+    const fullPath = String(req.originalUrl || req.baseUrl || req.url || "")
+      .split("?")[0]
+      .toLowerCase();
 
     // 🔒 Governança de escopo: tokens de plataforma ou CRE NÃO podem acessar rotas exclusivas de escola
     if (scope === "plataforma") {
@@ -29,10 +74,6 @@ export async function verificarEscola(req, res, next) {
 
     // ── Escopo CONTABILIDADE (Multi-Unidade: Escolas UExL + Regionais UExR) ──
     if (scope === "contabilidade") {
-      const fullPath = String(req.originalUrl || req.baseUrl || req.url || "")
-        .split("?")[0]
-        .toLowerCase();
-
       // Isolamento estrito LGPD: contador externo JAMAIS acessa rotas pedagógicas, alunos, notas ou ocorrências
       const rotaFinanceiraAutorizada =
         fullPath.startsWith("/api/financeiro") || fullPath.startsWith("/financeiro");
@@ -104,6 +145,8 @@ export async function verificarEscola(req, res, next) {
         ? Number(clientSentRaw)
         : null;
 
+    let resolvedEscolaId = null;
+
     if (tokenEscolaId && !Number.isNaN(tokenEscolaId) && tokenEscolaId > 0) {
       // Bloqueia tentativa de IDOR horizontal (enviar x-escola-id de outra escola)
       if (
@@ -119,24 +162,85 @@ export async function verificarEscola(req, res, next) {
             "Acesso negado: sua credencial pertence exclusivamente à sua unidade escolar de origem.",
         });
       }
-
-      req.escola_id = tokenEscolaId;
-      if (req.user) req.user.escola_id = tokenEscolaId;
-      return next();
+      resolvedEscolaId = tokenEscolaId;
+    } else {
+      // Fallback estrito apenas para rotas públicas pré-login ou tokens legados sem escola_id embutido
+      const fallbackId = Number(clientEscolaId);
+      if (!fallbackId || Number.isNaN(fallbackId) || fallbackId <= 0) {
+        return res.status(400).json({
+          ok: false,
+          message: "Escola não informada ou sessão escolar inválida.",
+        });
+      }
+      resolvedEscolaId = fallbackId;
     }
 
-    // Fallback estrito apenas para tokens legados sem escola_id embutido (se houver)
-    const fallbackId = Number(clientEscolaId);
-    if (!fallbackId || Number.isNaN(fallbackId) || fallbackId <= 0) {
-      return res.status(400).json({
-        ok: false,
-        message: "Escola não informada ou sessão escolar inválida.",
-      });
+    // 🔒 Governança Zero-Trust da Unidade Escolar (Status + Isolamento Dual-Mode Horários)
+    const perfilUsuario = String(req.user?.perfil || "").toLowerCase().trim();
+    const isSuperAdmin = ["super_admin", "admin_global", "ceo", "plataforma"].includes(
+      perfilUsuario
+    );
+
+    if (!isSuperAdmin) {
+      const ctx = await obterContextoGovernancaEscola(pool, resolvedEscolaId);
+      if (!ctx) {
+        return res.status(404).json({
+          ok: false,
+          code: "ESCOLA_NAO_ENCONTRADA",
+          message: "Unidade escolar não encontrada.",
+        });
+      }
+
+      if (!ctx.escolaAtiva) {
+        return res.status(403).json({
+          ok: false,
+          code: "ESCOLA_SUSPENSA",
+          message:
+            "Esta unidade escolar encontra-se suspensa ou inativa. Entre em contato com o suporte Educa.Melhor.",
+        });
+      }
+
+      req.escola_contexto = ctx;
+
+      if (ctx.isHorariosStandalone) {
+        if (!rotaPermitidaHorariosStandalone(fullPath)) {
+          return res.status(403).json({
+            ok: false,
+            code: "ESCOPO_HORARIOS_STANDALONE",
+            message:
+              "Esta unidade possui assinatura exclusiva do módulo Educa Horários. Para contratar o ERP Acadêmico completo, acesse Assinatura & Planos.",
+          });
+        }
+
+        const isRotaBilling = fullPath.startsWith("/api/horarios-assinatura");
+        if (!isRotaBilling) {
+          // 1) Assinatura vencida além da tolerância -> modo somente leitura
+          if (ctx.somenteLeitura && req.method !== "GET" && req.method !== "HEAD") {
+            return res.status(402).json({
+              ok: false,
+              code: "ASSINATURA_HORARIOS_VENCIDA",
+              message:
+                "Sua licença anual do Educa Horários venceu. Renove em Assinatura & Faturas para editar ou publicar grades.",
+            });
+          }
+
+          // 2) Modo Avaliação/Trial -> permite montar toda a estrutura e gerar rascunhos na tela,
+          //    mas exige assinatura ativa para Publicar Oficialmente
+          if (!ctx.liberadoPublicarExportar && /^\/api\/grade\/(publish|publicar)\b/i.test(fullPath)) {
+            return res.status(402).json({
+              ok: false,
+              code: "PAYWALL_ASSINATURA_HORARIOS",
+              message:
+                "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para publicar oficialmente e liberar os PDFs sem marca d'água.",
+            });
+          }
+        }
+      }
     }
 
-    req.escola_id = fallbackId;
-    if (req.user && req.user.escola_id == null) {
-      req.user.escola_id = fallbackId;
+    req.escola_id = resolvedEscolaId;
+    if (req.user) {
+      req.user.escola_id = resolvedEscolaId;
     }
 
     return next();

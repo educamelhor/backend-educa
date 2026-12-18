@@ -153,6 +153,11 @@ import plataformaFaturamentoRouter from "./routes/plataforma_faturamento.js"; //
 import contabilidadeRouter from "./routes/contabilidade.js"; // ✅ Portal Multi-Unidade do Contador (Escolas UExL + Regionais UExR)
 import webhooksAsaasEducaRouter from "./routes/webhooks_asaas_educa.js"; // ✅ Webhook Zero-Trust Asaas SaaS Educa
 import { ensureContabilidadeSchema } from "./services/contabilidadeSchemaService.js";
+import { ensureEscolaHorariosSchema } from "./services/escolaHorariosSchemaService.js";
+import {
+  publicHorariosSignupRouter,
+  horariosAssinaturaRouter,
+} from "./routes/horarios_assinatura.js";
 
 // ------------------------- ROTAS OPCIONAIS (blindadas por Feature Flags) -----
 // appPaisRouterModule: importado estaticamente acima (não usa safeImportDefault
@@ -186,7 +191,7 @@ let agenteEducadfRouter = null;
 const DEFAULT_ON_DEV = process.env.NODE_ENV !== "production";
 
 const FF_APP_PAIS = ff("FF_APP_PAIS", DEFAULT_ON_DEV);
-const FF_CONFIG_PEDAGOGICA = ff("FF_CONFIG_PEDAGOGICA", DEFAULT_ON_DEV);
+const FF_CONFIG_PEDAGOGICA = true; // ✅ Core do Módulo Horários — sempre ativo em produção
 // ✅ CONTEÚDOS ADMIN: módulo em produção — força true independente da variável de ambiente
 // (variável FF_CONTEUDOS_ADMIN=false no DO estava bloqueando o carregamento)
 const FF_CONTEUDOS_ADMIN = true;
@@ -221,8 +226,8 @@ const FF_GABARITOS = ff("FF_GABARITOS", true);           // ✅ pronto para prod
 const FF_GABARITOS_GENERATOR = ff("FF_GABARITOS_GENERATOR", true); // ✅ pronto para produção
 const FF_QUESTOES = ff("FF_QUESTOES", true);             // ✅ pronto para produção (Banco de Questões + Gemini Vision)
 
-// ✅ Cargas Horárias é CADASTRO BÁSICO (core operacional), independente do solver Urania
-const FF_CARGAS_HORARIAS = ff("FF_CARGAS_HORARIAS", DEFAULT_ON_DEV);
+// ✅ Cargas Horárias é CADASTRO BÁSICO (core operacional), sempre ativo em produção
+const FF_CARGAS_HORARIAS = true;
 
 // ✅ Horários/Grade - ativo em produção (configuracao-grade, disponibilidade, diagnóstico)
 // Força true como FF_CONTEUDOS_ADMIN — variável FF_HORARIOS=false no DO bloqueava
@@ -1689,28 +1694,30 @@ async function bootstrap() {
     console.warn("[MIGRATION] sistema_manutencao (não crítico):", migErr.message);
   }
 
-  // [2026-09-24] Garantir usuário CEO santos.morais.andre@gmail.com (SUPER_ADMIN com escola_id = 0)
+  // [2026-09-24] Garantir usuário CEO santos.morais.andre@gmail.com (SUPER_ADMIN com escola_id = 0) — ZERO segredo hardcoded e sem sobrescrever senha existente
   try {
-    const senhaHash = await bcrypt.hash("EducaMelhor@2025!", 10);
     const [existingCeo] = await pool.query(
       "SELECT id FROM usuarios WHERE LOWER(email) = 'santos.morais.andre@gmail.com' AND escola_id = 0 LIMIT 1"
     );
     if (!existingCeo.length) {
-      await pool.query(
-        `INSERT INTO usuarios (cpf, nome, email, perfil, escola_id, senha_hash, ativo)
-         VALUES ('80426069153', 'André Luiz Morais dos Santos', 'santos.morais.andre@gmail.com', 'SUPER_ADMIN', 0, ?, 1)`,
-        [senhaHash]
-      );
-      console.log("[MIGRATION] Usuário CEO santos.morais.andre@gmail.com inserido com sucesso ✅");
+      const bootstrapPwd = String(process.env.CEO_BOOTSTRAP_PASSWORD || "").trim();
+      if (bootstrapPwd.length >= 8) {
+        const senhaHash = await bcrypt.hash(bootstrapPwd, 10);
+        await pool.query(
+          `INSERT INTO usuarios (cpf, nome, email, perfil, escola_id, senha_hash, ativo)
+           VALUES ('80426069153', 'André Luiz Morais dos Santos', 'santos.morais.andre@gmail.com', 'SUPER_ADMIN', 0, ?, 1)`,
+          [senhaHash]
+        );
+        console.log("[MIGRATION] Usuário CEO inserido via CEO_BOOTSTRAP_PASSWORD ✅");
+      }
     } else {
       await pool.query(
-        "UPDATE usuarios SET senha_hash = ?, ativo = 1, perfil = 'SUPER_ADMIN' WHERE id = ?",
-        [senhaHash, existingCeo[0].id]
+        "UPDATE usuarios SET ativo = 1, perfil = 'SUPER_ADMIN' WHERE id = ?",
+        [existingCeo[0].id]
       );
-      console.log("[MIGRATION] Usuário CEO santos.morais.andre@gmail.com atualizado com sucesso ✅");
     }
   } catch (ceoErr) {
-    console.warn("[MIGRATION] Erro ao sincronizar CEO santos.morais.andre@gmail.com:", ceoErr.message);
+    console.warn("[MIGRATION] Erro ao verificar CEO:", ceoErr.message);
   }
 
   // [2026-11-11] Nome Social na tabela alunos (Res. CNE/CP nº 1/2018 · Decreto DF nº 37.982/2017)
@@ -1762,6 +1769,9 @@ async function bootstrap() {
   // Motivo: diretor novo não tem conta/token → precisa acessar sem autenticação
   app.use("/api/convites-ativacao", (req, _res, next) => { req.db = pool; next(); }, convitesPublicoRouter);
 
+  // ── Auto-Cadastro Público Educa Horários (PÚBLICO — protegido por OTP 6 dígitos + rate limit) ──
+  app.use("/api/horarios-public", publicHorariosSignupRouter);
+
   // ── Webhook Zero-Trust Asaas SaaS Educa (PÚBLICO — validado por token HMAC/timingSafeEqual + API Asaas ao vivo) ──
   app.use(
     "/api/webhooks/asaas-educa",
@@ -1794,6 +1804,14 @@ async function bootstrap() {
       next();
     },
     creRouter
+  );
+
+  // ── ASSINATURA & SETUP RÁPIDO EDUCA HORÁRIOS (Escopo Escola — Diretor/Coordenação) ──
+  app.use(
+    "/api/horarios-assinatura",
+    autenticarToken,
+    verificarEscola,
+    horariosAssinaturaRouter
   );
 
   // ── PORTAL CONTABILIDADE MULTI-UNIDADE (PDAF: Escolas UExL + Regionais UExR) — Escopo isolado "contabilidade" ──
@@ -1887,7 +1905,7 @@ async function bootstrap() {
   }
 
   // ✅ COMUNICAÇÃO
-  app.use("/api/comunicados", autenticarToken, comunicadosRouter);
+  app.use("/api/comunicados", autenticarToken, verificarEscola, comunicadosRouter);
 
   // ============================================================================
   // Rotas protegidas principais (mantidas como estavam)
@@ -1963,10 +1981,10 @@ async function bootstrap() {
 
   app.use("/api/escolas", autenticarToken, verificarEscola, escolasRouter);
 
-  // ✅ MÓDULO BIBLIOTECA
-  app.use("/api/biblioteca", autenticarToken, bibliotecaRouter);
-  app.use("/api/merenda", autenticarToken, merendaRouter);
-  app.use("/api/aph", autenticarToken, aphRoutes);
+  // ✅ MÓDULO BIBLIOTECA / MERENDA / APH (protegidos por verificarEscola p/ isolamento multi-tenant e standalone)
+  app.use("/api/biblioteca", autenticarToken, verificarEscola, bibliotecaRouter);
+  app.use("/api/merenda", autenticarToken, verificarEscola, merendaRouter);
+  app.use("/api/aph", autenticarToken, verificarEscola, aphRoutes);
 
   if (ocrRouter) {
     app.use("/api/ocr", autenticarToken, verificarEscola, ocrRouter);
@@ -2074,9 +2092,10 @@ async function bootstrap() {
     administrativoRouter
   );
 
-  // ✅ MÓDULO FINANCEIRO — Gestão de Recursos PDAF / PDDE por Escola e Contabilidade Multi-Unidade
+  // ✅ MÓDULO FINANCEIRO — Gestão de Recursos PDAF / PDDE por Escola, Contabilidade Multi-Unidade & Educa Horários SaaS
   await ensureFinanceiroTables(pool);
   await ensureContabilidadeSchema(pool);
+  await ensureEscolaHorariosSchema(pool);
   app.use(
     "/api/financeiro",
     autenticarToken,

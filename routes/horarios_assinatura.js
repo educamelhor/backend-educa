@@ -1,0 +1,1048 @@
+// routes/horarios_assinatura.js
+// ============================================================================
+// EDUCA.MELHOR — Módulo Isolado EDUCA HORÁRIOS (Auto-Cadastro, Setup BNCC & Billing Asaas)
+// 1. publicHorariosSignupRouter (/api/horarios-public):
+//    - GET  /planos
+//    - POST /solicitar-cadastro (OTP 6 dígitos por e-mail, hash SHA-256)
+//    - POST /confirmar-cadastro (timingSafeEqual, máx. 5 tentativas, cria Escola + Diretor + Trial)
+// 2. horariosAssinaturaRouter (/api/horarios-assinatura — autenticarToken + verificarEscola):
+//    - GET  /status
+//    - POST /checkout (Anuidade por Faixa de Turmas via Asaas PIX + Boleto FEBRABAN + Link Cartão/PDAF)
+//    - POST /faturas/:id/verificar-pagamento (Verificação Zero-Trust ao vivo na API Asaas)
+//    - POST /setup-rapido-bncc (Criação expressa de Etapas, Disciplinas BNCC, Turmas, Cargas e Professores)
+// ============================================================================
+
+import express from "express";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import crypto from "crypto";
+import pool from "../db.js";
+import asaasEducaService from "../services/asaasEducaService.js";
+import { enviarEmail } from "../services/mailer.js";
+import { getPermissoesPorPerfil } from "./rbacMatrix.js";
+import {
+  ensureEscolaHorariosSchema,
+  obterTabelaPlanosHorarios,
+  enquadrarPlanoPorTurmas,
+  aplicarTemplateModulosHorariosStandalone,
+  obterContextoGovernancaEscola,
+  liquidarFaturaHorariosAtomica,
+  invalidarCacheEscolaHorarios,
+  MODULOS_SUITE_HORARIOS_STANDALONE,
+} from "../services/escolaHorariosSchemaService.js";
+import { inferirCodigoCanonicoDisciplina, inferirSerieOrdem } from "../services/onda1Fundacao2027Service.js";
+
+export const publicHorariosSignupRouter = express.Router();
+export const horariosAssinaturaRouter = express.Router();
+
+function getJwtSecret() {
+  return process.env.JWT_SECRET || "segredo_jwt_educamelhor";
+}
+
+function sha256Hex(str) {
+  return crypto.createHash("sha256").update(String(str || ""), "utf8").digest("hex");
+}
+
+function compararHexTempoConstante(aHex, bHex) {
+  const a = Buffer.from(String(aHex || ""), "utf8");
+  const b = Buffer.from(String(bHex || ""), "utf8");
+  if (!a.length || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Rate limiter leve por IP para rotas públicas de cadastro (25 req / 10 min)
+const signupBucket = new Map();
+function rateLimitPublicSignup(req, res, next) {
+  const ip = String(req.ip || req.headers["x-forwarded-for"] || "unknown");
+  const now = Date.now();
+  const entry = signupBucket.get(ip) || { count: 0, resetAt: now + 600_000 };
+  if (now > entry.resetAt) {
+    entry.count = 0;
+    entry.resetAt = now + 600_000;
+  }
+  entry.count += 1;
+  signupBucket.set(ip, entry);
+  if (entry.count > 25) {
+    return res.status(429).json({
+      ok: false,
+      message: "Muitas tentativas em curto intervalo. Aguarde alguns minutos e tente novamente.",
+    });
+  }
+  return next();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ROTAS PÚBLICAS — VITRINE & AUTO-CADASTRO SELF-SERVICE DA ESCOLA
+// ══════════════════════════════════════════════════════════════════════════════
+
+publicHorariosSignupRouter.get("/planos", async (_req, res) => {
+  try {
+    const precificacao = await obterTabelaPlanosHorarios(pool);
+    return res.json({ ok: true, precificacao });
+  } catch (err) {
+    console.error("[HORARIOS_PUBLIC][PLANOS] Erro:", err?.message);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar planos do Educa Horários." });
+  }
+});
+
+publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, async (req, res) => {
+  try {
+    await ensureEscolaHorariosSchema(pool);
+
+    const body = req.body || {};
+    const nomeEscola = String(body.nome_escola || "").trim();
+    const apelidoEscola = String(body.apelido_escola || nomeEscola).trim().slice(0, 120);
+    const origem = String(body.origem || "particular").toLowerCase().trim() === "publica" ? "publica" : "particular";
+    const cpfCnpj = String(body.cpf_cnpj || "").replace(/\D/g, "");
+    const cidade = String(body.cidade || "").trim().slice(0, 100);
+    const estado = String(body.estado || "").trim().toUpperCase().slice(0, 2);
+    const nomeDiretor = String(body.nome_diretor || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const telefone = String(body.telefone || "").replace(/\D/g, "").slice(0, 20);
+    const senha = String(body.senha || "");
+
+    if (!nomeEscola || nomeEscola.length < 3) {
+      return res.status(400).json({ ok: false, message: "Informe o nome completo da escola." });
+    }
+    if (!cpfCnpj || (cpfCnpj.length !== 11 && cpfCnpj.length !== 14)) {
+      return res.status(400).json({
+        ok: false,
+        message: "Informe um CNPJ válido da escola/Caixa Escolar (14 dígitos) ou CPF do responsável (11 dígitos).",
+      });
+    }
+    if (!cidade || estado.length !== 2) {
+      return res.status(400).json({ ok: false, message: "Informe a cidade e a UF (2 letras) da escola." });
+    }
+    if (!nomeDiretor || nomeDiretor.length < 3) {
+      return res.status(400).json({ ok: false, message: "Informe o nome do Diretor(a) ou Coordenador(a) responsável." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ ok: false, message: "Informe um e-mail institucional ou corporativo válido." });
+    }
+    if (senha.length < 6 || !/[A-Za-z]/.test(senha) || !/\d/.test(senha)) {
+      return res.status(400).json({
+        ok: false,
+        message: "A senha deve ter pelo menos 6 caracteres contendo letras e números.",
+      });
+    }
+
+    const [[jaExisteEmail]] = await pool.query(
+      "SELECT id FROM usuarios WHERE LOWER(TRIM(email)) = ? AND ativo = 1 LIMIT 1",
+      [email]
+    );
+    if (jaExisteEmail) {
+      return res.status(409).json({
+        ok: false,
+        message: "Este e-mail já possui conta ativa no Educa.Melhor. Acesse a tela de Login para entrar.",
+      });
+    }
+
+    if (cpfCnpj.length === 14) {
+      const [[jaExisteCnpj]] = await pool.query(
+        "SELECT id, nome FROM escolas WHERE REPLACE(REPLACE(REPLACE(cnpj, '.', ''), '/', ''), '-', '') = ? LIMIT 1",
+        [cpfCnpj]
+      );
+      if (jaExisteCnpj) {
+        return res.status(409).json({
+          ok: false,
+          message: `Já existe uma instituição cadastrada com este CNPJ (${jaExisteCnpj.nome}). Faça login ou contate o suporte.`,
+        });
+      }
+    }
+
+    const codigo = String(crypto.randomInt(100000, 999999));
+    const codigoHash = sha256Hex(codigo);
+    const senhaHash = await bcrypt.hash(senha, 10);
+
+    const payloadCadastro = JSON.stringify({
+      nome_escola: nomeEscola,
+      apelido_escola: apelidoEscola,
+      origem,
+      cpf_cnpj: cpfCnpj,
+      cidade,
+      estado,
+      nome_diretor: nomeDiretor,
+      email,
+      telefone,
+      senha_hash: senhaHash,
+    });
+
+    await pool.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
+    await pool.query(
+      `INSERT INTO horarios_signup_otps (email, codigo_hash, payload_json, tentativas, expira_em)
+       VALUES (?, ?, ?, 0, DATE_ADD(NOW(), INTERVAL 10 MINUTE))`,
+      [email, codigoHash, payloadCadastro]
+    );
+
+    const isProd = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+    if (!isProd) {
+      console.log(`[HORARIOS_SIGNUP][DEV] Código para ${email}: ${codigo}`);
+    }
+
+    if (process.env.MAIL_HOST && process.env.MAIL_USER) {
+      try {
+        await enviarEmail({
+          to: email,
+          subject: "Código de Verificação — Educa Horários",
+          text: `Olá, ${nomeDiretor}!\n\nSeu código para ativar o ambiente de horários da instituição ${nomeEscola} é: ${codigo}\n\nVálido por 10 minutos.`,
+          html: `
+            <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px;">
+              <h2 style="color: #1e3a8a; margin-top: 0;">Educa Horários — Verificação de Conta</h2>
+              <p>Olá, <strong>${nomeDiretor}</strong>!</p>
+              <p>Utilize o código de 6 dígitos abaixo para liberar o ambiente da instituição <strong>${nomeEscola}</strong>:</p>
+              <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; text-align: center; padding: 16px; background: #eff6ff; color: #1d4ed8; border-radius: 12px; margin: 20px 0;">
+                ${codigo}
+              </div>
+              <p style="font-size: 12px; color: #64748b;">Este código expira em 10 minutos.</p>
+            </div>
+          `,
+        });
+      } catch (mailErr) {
+        console.error("[HORARIOS_SIGNUP] Falha ao enviar e-mail OTP:", mailErr?.message);
+        if (isProd) {
+          return res.status(502).json({
+            ok: false,
+            message: "Não foi possível enviar o e-mail de verificação no momento. Verifique o endereço digitado.",
+          });
+        }
+      }
+    }
+
+    return res.json({
+      ok: true,
+      email,
+      message: "Enviamos um código de 6 dígitos para o seu e-mail.",
+    });
+  } catch (err) {
+    console.error("[HORARIOS_PUBLIC][SOLICITAR_CADASTRO] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro interno ao iniciar cadastro." });
+  }
+});
+
+publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, async (req, res) => {
+  try {
+    await ensureEscolaHorariosSchema(pool);
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const codigo = String(req.body?.codigo || "").trim();
+
+    if (!email || codigo.length !== 6) {
+      return res.status(400).json({ ok: false, message: "Informe o e-mail e o código de 6 dígitos." });
+    }
+
+    const [[otpRow]] = await pool.query(
+      `SELECT id, codigo_hash, payload_json, tentativas
+         FROM horarios_signup_otps
+        WHERE email = ? AND expira_em > NOW()
+        ORDER BY id DESC
+        LIMIT 1`,
+      [email]
+    );
+
+    if (!otpRow) {
+      return res.status(400).json({ ok: false, message: "Código inválido ou expirado. Solicite um novo código." });
+    }
+
+    if (Number(otpRow.tentativas) >= 5) {
+      await pool.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
+      return res.status(429).json({
+        ok: false,
+        message: "Código destruído após 5 tentativas incorretas. Reinicie o cadastro.",
+      });
+    }
+
+    const hashRecebido = sha256Hex(codigo);
+    if (!compararHexTempoConstante(hashRecebido, otpRow.codigo_hash)) {
+      const prox = Number(otpRow.tentativas) + 1;
+      if (prox >= 5) {
+        await pool.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
+        return res.status(429).json({
+          ok: false,
+          message: "Código invalidado após 5 falhas consecutivas. Reinicie o cadastro.",
+        });
+      }
+      await pool.query("UPDATE horarios_signup_otps SET tentativas = ? WHERE id = ?", [prox, otpRow.id]);
+      return res.status(400).json({ ok: false, message: "Código incorreto." });
+    }
+
+    const dados = JSON.parse(otpRow.payload_json);
+    const conn = await pool.getConnection();
+    let escolaId = 0;
+    let usuarioId = 0;
+
+    try {
+      await conn.beginTransaction();
+
+      const tipoRede = dados.origem === "particular" ? "PRIVADA" : "PUBLICA_ESTADUAL";
+      const [insEscola] = await conn.query(
+        `INSERT INTO escolas
+          (nome, apelido, cnpj, cidade, estado, origem, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'ativa')`,
+        [
+          dados.nome_escola,
+          dados.apelido_escola || dados.nome_escola,
+          dados.cpf_cnpj.length === 14 ? dados.cpf_cnpj : null,
+          dados.cidade,
+          dados.estado,
+          dados.origem,
+        ]
+      );
+      escolaId = insEscola.insertId;
+
+      await conn.query(
+        `INSERT INTO escolas_modo_contratacao (escola_id, modo_contratacao, tipo_rede)
+         VALUES (?, 'HORARIOS_STANDALONE', ?)
+         ON DUPLICATE KEY UPDATE modo_contratacao = VALUES(modo_contratacao), tipo_rede = VALUES(tipo_rede)`,
+        [escolaId, tipoRede]
+      );
+      try {
+        await conn.query(
+          "UPDATE escolas SET modo_contratacao = 'HORARIOS_STANDALONE', tipo_rede = ? WHERE id = ?",
+          [tipoRede, escolaId]
+        );
+      } catch {
+        // schema legado `escolas` sem colunas opcionais: tabela `escolas_modo_contratacao` já governa
+      }
+
+      const cpfUsuario =
+        dados.cpf_cnpj.length === 11
+          ? dados.cpf_cnpj
+          : `PJ${String(escolaId).padStart(9, "0")}`;
+
+      const [insUser] = await conn.query(
+        `INSERT INTO usuarios
+          (cpf, nome, email, celular, perfil, escola_id, senha_hash, ativo)
+         VALUES (?, ?, ?, ?, 'diretor', ?, ?, 1)`,
+        [
+          cpfUsuario,
+          dados.nome_diretor,
+          dados.email,
+          dados.telefone || null,
+          escolaId,
+          dados.senha_hash,
+        ]
+      );
+      usuarioId = insUser.insertId;
+
+      await conn.query(
+        `INSERT INTO assinaturas_escola_saas
+          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao)
+         VALUES (?, 'FAIXA_P', 12, 690.00, 'TRIAL', 'TRIAL_AUTO')`,
+        [escolaId]
+      );
+
+      await aplicarTemplateModulosHorariosStandalone(conn, escolaId);
+      await conn.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
+
+      await conn.commit();
+    } catch (txErr) {
+      try {
+        await conn.rollback();
+      } catch {}
+      throw txErr;
+    } finally {
+      conn.release();
+    }
+
+    const permissoes = getPermissoesPorPerfil("diretor") || [];
+    const modulosAtivos = ["secretaria.horarios_suite", ...MODULOS_SUITE_HORARIOS_STANDALONE];
+
+    const token = jwt.sign(
+      {
+        scope: "escola",
+        usuario_id: usuarioId,
+        usuarioId,
+        escola_id: escolaId,
+        escola_origem: dados.origem,
+        nome_escola: dados.apelido_escola || dados.nome_escola,
+        perfil: "diretor",
+        perfis: ["diretor"],
+        permissoes,
+      },
+      getJwtSecret(),
+      { expiresIn: "8h" }
+    );
+
+    return res.status(201).json({
+      ok: true,
+      token,
+      usuario_id: usuarioId,
+      nome: dados.nome_diretor,
+      escola_id: escolaId,
+      nome_escola: dados.apelido_escola || dados.nome_escola,
+      escola_origem: dados.origem,
+      modo_contratacao: "HORARIOS_STANDALONE",
+      tipo_rede: dados.origem === "particular" ? "PRIVADA" : "PUBLICA_ESTADUAL",
+      perfil: "diretor",
+      perfis: ["diretor"],
+      permissoes,
+      modulos_ativos: modulosAtivos,
+    });
+  } catch (err) {
+    console.error("[HORARIOS_PUBLIC][CONFIRMAR_CADASTRO] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao concluir criação da conta escolar." });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ROTAS AUTENTICADAS DA ESCOLA — ASSINATURA ASAAS & SETUP RÁPIDO BNCC
+// ══════════════════════════════════════════════════════════════════════════════
+
+const PERFIS_GESTAO_ASSINATURA = new Set([
+  "diretor",
+  "vice_diretor",
+  "coordenacao",
+  "coordenador",
+  "secretaria",
+  "secretario",
+]);
+
+function exigirGestaoEscolar(req, res, next) {
+  const perf = String(req.user?.perfil || "").toLowerCase().trim();
+  if (!PERFIS_GESTAO_ASSINATURA.has(perf)) {
+    return res.status(403).json({
+      ok: false,
+      message: "Apenas a Direção, Coordenação ou Secretaria podem gerenciar a assinatura e a estrutura base.",
+    });
+  }
+  return next();
+}
+
+horariosAssinaturaRouter.get("/status", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  try {
+    await ensureEscolaHorariosSchema(pool);
+    const [ctx, precificacao, [[escolaRow]], [[turmasCnt]], [[assRow]], [faturasRows]] = await Promise.all([
+      obterContextoGovernancaEscola(pool, escolaId),
+      obterTabelaPlanosHorarios(pool),
+      pool.query(
+        `SELECT e.id, e.nome, e.apelido, e.cnpj, e.cidade, e.estado, e.origem,
+                COALESCE(emc.modo_contratacao, 'HORARIOS_STANDALONE') AS modo_contratacao,
+                emc.tipo_rede
+           FROM escolas e
+           LEFT JOIN escolas_modo_contratacao emc ON emc.escola_id = e.id
+          WHERE e.id = ?
+          LIMIT 1`,
+        [escolaId]
+      ),
+      pool.query(
+        "SELECT COUNT(*) AS total FROM turmas WHERE escola_id = ? AND CAST(ano AS UNSIGNED) >= YEAR(CURDATE()) - 1",
+        [escolaId]
+      ),
+      pool.query(
+        `SELECT id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao,
+                cortesia_ceo, DATE_FORMAT(cortesia_ate, '%Y-%m-%d') AS cortesia_ate, cortesia_motivo,
+                desconto_percentual_custom,
+                DATE_FORMAT(cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
+                DATE_FORMAT(cobertura_fim, '%Y-%m-%d') AS cobertura_fim
+           FROM assinaturas_escola_saas
+          WHERE escola_id = ?
+          LIMIT 1`,
+        [escolaId]
+      ),
+      pool.query(
+        `SELECT id, plano_codigo, nome_plano, qtd_turmas_momento, limite_turmas,
+                sacado_nome, sacado_cpf_cnpj, valor_ancora, valor_desconto, valor_total,
+                DATE_FORMAT(cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
+                DATE_FORMAT(cobertura_fim, '%Y-%m-%d') AS cobertura_fim,
+                DATE_FORMAT(data_vencimento, '%Y-%m-%d') AS data_vencimento,
+                DATE_FORMAT(data_pagamento, '%d/%m/%Y %H:%i') AS pago_em,
+                status, gateway_provider, gateway_charge_id, invoice_url, boleto_url,
+                boleto_linha_digitavel, pix_qrcode_base64, pix_copia_cola
+           FROM faturas_escola_saas
+          WHERE escola_id = ?
+          ORDER BY id DESC
+          LIMIT 20`,
+        [escolaId]
+      ),
+    ]);
+
+    const qtdTurmas = Number(turmasCnt?.total || 0);
+    const planoRecomendado = enquadrarPlanoPorTurmas(precificacao.planos, qtdTurmas);
+
+    return res.json({
+      ok: true,
+      escola: escolaRow || null,
+      qtd_turmas_ativas: qtdTurmas,
+      modo_contratacao: ctx?.modo_contratacao || "ERP_COMPLETO",
+      status_assinatura: ctx?.status_assinatura || "TRIAL",
+      liberado_publicar_exportar: Boolean(ctx?.liberadoPublicarExportar),
+      somente_leitura: Boolean(ctx?.somenteLeitura),
+      tem_cortesia: Boolean(ctx?.temCortesia),
+      assinatura: assRow || null,
+      plano_recomendado: planoRecomendado,
+      precificacao,
+      faturas: faturasRows || [],
+    });
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][STATUS] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao consultar status da assinatura." });
+  }
+});
+
+horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  try {
+    await ensureEscolaHorariosSchema(pool);
+    const body = req.body || {};
+
+    const [[escolaRow]] = await pool.query(
+      "SELECT id, nome, apelido, cnpj, origem FROM escolas WHERE id = ? LIMIT 1",
+      [escolaId]
+    );
+    if (!escolaRow) {
+      return res.status(404).json({ ok: false, message: "Escola não localizada." });
+    }
+
+    const [[turmasCnt]] = await pool.query(
+      "SELECT COUNT(*) AS total FROM turmas WHERE escola_id = ? AND CAST(ano AS UNSIGNED) >= YEAR(CURDATE())",
+      [escolaId]
+    );
+    const qtdTurmas = Number(turmasCnt?.total || 0);
+
+    const precificacao = await obterTabelaPlanosHorarios(pool);
+    const planoMinimo = enquadrarPlanoPorTurmas(precificacao.planos, qtdTurmas);
+    const planoSolicitado =
+      precificacao.planos.find((p) => p.codigo === String(body.plano_codigo || "").trim()) ||
+      planoMinimo;
+
+    if (qtdTurmas > planoSolicitado.max_turmas) {
+      return res.status(400).json({
+        ok: false,
+        message: `Sua escola possui ${qtdTurmas} turmas cadastradas. Selecione no mínimo o ${planoMinimo.nome_plano} (até ${planoMinimo.max_turmas} turmas).`,
+      });
+    }
+
+    const sacadoNome = String(body.sacado_nome || escolaRow.nome || "").trim().slice(0, 180);
+    const sacadoDoc = String(body.sacado_cpf_cnpj || escolaRow.cnpj || "").replace(/\D/g, "");
+    const sacadoEmail = String(body.sacado_email || req.user?.email || "").trim().toLowerCase();
+    const sacadoTelefone = String(body.sacado_telefone || "").replace(/\D/g, "");
+
+    if (!sacadoDoc || (sacadoDoc.length !== 11 && sacadoDoc.length !== 14)) {
+      return res.status(400).json({
+        ok: false,
+        message: "Informe um CNPJ (Mantenedora / Caixa Escolar / UEx) ou CPF válido para emissão da cobrança e Nota Fiscal.",
+      });
+    }
+
+    const [[assAtual]] = await pool.query(
+      "SELECT id, asaas_customer_id, desconto_percentual_custom FROM assinaturas_escola_saas WHERE escola_id = ? LIMIT 1",
+      [escolaId]
+    );
+
+    const descPct = Math.min(Math.max(Number(assAtual?.desconto_percentual_custom || 0), 0), 90);
+    const valorBase = Number(planoSolicitado.valor_anual || 690);
+    const valorDesconto = Number(((valorBase * descPct) / 100).toFixed(2));
+    const valorTotal = Math.max(5, Number((valorBase - valorDesconto).toFixed(2)));
+
+    const vencDate = new Date(Date.now() + 5 * 86_400_000);
+    const vencIso = vencDate.toISOString().slice(0, 10);
+
+    // 1) Insere fatura preliminar para obter ID sequencial da referência externa
+    const [insFat] = await pool.query(
+      `INSERT INTO faturas_escola_saas
+        (escola_id, assinatura_id, plano_codigo, nome_plano, qtd_turmas_momento, limite_turmas,
+         sacado_nome, sacado_cpf_cnpj, sacado_email, sacado_telefone,
+         valor_ancora, valor_desconto, valor_total, cobertura_inicio, cobertura_fim, data_vencimento, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 365 DAY), ?, 'PENDENTE')`,
+      [
+        escolaId,
+        assAtual?.id || null,
+        planoSolicitado.codigo,
+        planoSolicitado.nome_plano,
+        qtdTurmas,
+        planoSolicitado.max_turmas,
+        sacadoNome,
+        sacadoDoc,
+        sacadoEmail || null,
+        sacadoTelefone || null,
+        planoSolicitado.valor_ancora,
+        valorDesconto,
+        valorTotal,
+        vencIso,
+      ]
+    );
+    const faturaId = insFat.insertId;
+
+    // 2) Emite cobrança no Asaas (com limpeza automática da linha preliminar se o gateway recusar!)
+    let gw = null;
+    try {
+      const customerId = await asaasEducaService.obterOuCriarCliente({
+        nome: sacadoNome,
+        email: sacadoEmail,
+        cpfCnpj: sacadoDoc,
+        telefone: sacadoTelefone,
+      });
+
+      const externalReference = `EDUCA_HORARIOS_FAT_${faturaId}`;
+      if (!asaasEducaService.isConfigured) {
+        gw = {
+          configurado: false,
+          gateway_provider: "AGUARDANDO_GATEWAY",
+          gateway_customer_id: null,
+          gateway_charge_id: null,
+          external_reference: externalReference,
+          invoice_url: null,
+          boleto_url: null,
+          boleto_linha_digitavel: null,
+          pix_qrcode_base64: null,
+          pix_copia_cola: null,
+        };
+      } else {
+        const payRes = await fetch(`${asaasEducaService.baseUrl}/payments`, {
+          method: "POST",
+          headers: asaasEducaService.getHeaders(),
+          body: JSON.stringify({
+            customer: customerId,
+            billingType: "UNDEFINED", // Habilita PIX QR Code + Boleto FEBRABAN + Link Cartão/Cartão PDAF na Fatura Oficial
+            value: valorTotal,
+            dueDate: vencIso,
+            description: `Licença Anual Educa Horários (${planoSolicitado.nome_plano}) — ${escolaRow.nome} [Fatura #${faturaId}]`.slice(0, 450),
+            externalReference,
+          }),
+        });
+        const payData = await payRes.json().catch(() => ({}));
+        if (!payRes.ok || !payData?.id) {
+          throw new Error(payData?.errors?.[0]?.description || "Gateway Asaas recusou a emissão da cobrança.");
+        }
+
+        const chargeId = payData.id;
+        let pixQrCodeBase64 = null;
+        let pixCopiaCola = null;
+        let linhaDigitavelReal = null;
+
+        try {
+          const pixRes = await fetch(`${asaasEducaService.baseUrl}/payments/${chargeId}/pixQrCode`, {
+            headers: asaasEducaService.getHeaders(),
+          });
+          if (pixRes.ok) {
+            const pixData = await pixRes.json().catch(() => ({}));
+            pixQrCodeBase64 = pixData?.encodedImage || null;
+            pixCopiaCola = pixData?.payload || null;
+          }
+        } catch {}
+
+        try {
+          const bolRes = await fetch(`${asaasEducaService.baseUrl}/payments/${chargeId}/identificationField`, {
+            headers: asaasEducaService.getHeaders(),
+          });
+          if (bolRes.ok) {
+            const bolData = await bolRes.json().catch(() => ({}));
+            linhaDigitavelReal = bolData?.identificationField ? String(bolData.identificationField).trim() : null;
+          }
+        } catch {}
+
+        gw = {
+          configurado: true,
+          gateway_provider: "ASAAS",
+          gateway_customer_id: customerId,
+          gateway_charge_id: chargeId,
+          external_reference: externalReference,
+          invoice_url: payData.invoiceUrl || null,
+          boleto_url: payData.bankSlipUrl || payData.invoiceUrl || null,
+          boleto_linha_digitavel: linhaDigitavelReal,
+          pix_qrcode_base64: pixQrCodeBase64,
+          pix_copia_cola: pixCopiaCola,
+        };
+      }
+    } catch (gwErr) {
+      // Zero órfão: remove a fatura preliminar se o Asaas falhar
+      await pool.query("DELETE FROM faturas_escola_saas WHERE id = ?", [faturaId]).catch(() => {});
+      return res.status(502).json({
+        ok: false,
+        message: gwErr?.message || "Falha ao comunicar com o gateway bancário Asaas.",
+      });
+    }
+
+    await pool.query(
+      `UPDATE faturas_escola_saas
+          SET gateway_provider = ?,
+              gateway_customer_id = ?,
+              gateway_charge_id = ?,
+              external_reference = ?,
+              invoice_url = ?,
+              boleto_url = ?,
+              boleto_linha_digitavel = ?,
+              pix_qrcode_base64 = ?,
+              pix_copia_cola = ?
+        WHERE id = ?`,
+      [
+        gw.gateway_provider,
+        gw.gateway_customer_id,
+        gw.gateway_charge_id,
+        gw.external_reference,
+        gw.invoice_url,
+        gw.boleto_url,
+        gw.boleto_linha_digitavel,
+        gw.pix_qrcode_base64,
+        gw.pix_copia_cola,
+        faturaId,
+      ]
+    );
+
+    if (assAtual) {
+      await pool.query(
+        `UPDATE assinaturas_escola_saas
+            SET asaas_customer_id = COALESCE(?, asaas_customer_id),
+                status_assinatura = CASE WHEN status_assinatura = 'TRIAL' THEN 'AGUARDANDO_PAGAMENTO' ELSE status_assinatura END
+          WHERE id = ?`,
+        [gw.gateway_customer_id, assAtual.id]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO assinaturas_escola_saas
+          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, asaas_customer_id)
+         VALUES (?, ?, ?, ?, 'AGUARDANDO_PAGAMENTO', 'CHECKOUT_ASAAS', ?)`,
+        [escolaId, planoSolicitado.codigo, planoSolicitado.max_turmas, valorTotal, gw.gateway_customer_id]
+      );
+    }
+
+    invalidarCacheEscolaHorarios(escolaId);
+
+    const [[faturaCompleta]] = await pool.query(
+      `SELECT id, plano_codigo, nome_plano, qtd_turmas_momento, limite_turmas,
+              sacado_nome, sacado_cpf_cnpj, valor_ancora, valor_desconto, valor_total,
+              DATE_FORMAT(data_vencimento, '%Y-%m-%d') AS data_vencimento,
+              status, gateway_provider, gateway_charge_id, invoice_url, boleto_url,
+              boleto_linha_digitavel, pix_qrcode_base64, pix_copia_cola
+         FROM faturas_escola_saas
+        WHERE id = ? LIMIT 1`,
+      [faturaId]
+    );
+
+    return res.status(201).json({
+      ok: true,
+      fatura: faturaCompleta,
+      message: "Cobrança anual emitida com sucesso! Pague via PIX para liberação instantânea ou use Boleto/Cartão.",
+    });
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][CHECKOUT] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao gerar cobrança da assinatura." });
+  }
+});
+
+horariosAssinaturaRouter.post("/faturas/:id/verificar-pagamento", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const faturaId = Number(req.params.id || 0);
+  try {
+    const [[fatura]] = await pool.query(
+      "SELECT id, escola_id, valor_total, status, gateway_charge_id FROM faturas_escola_saas WHERE id = ? AND escola_id = ? LIMIT 1",
+      [faturaId, escolaId]
+    );
+    if (!fatura) {
+      return res.status(404).json({ ok: false, message: "Fatura não encontrada." });
+    }
+    if (fatura.status === "PAGO") {
+      return res.json({ ok: true, pago: true, status: "PAGO", message: "Assinatura anual já está ativa!" });
+    }
+    if (!fatura.gateway_charge_id || !asaasEducaService.isConfigured) {
+      return res.json({
+        ok: true,
+        pago: false,
+        status: fatura.status,
+        message: "Aguardando compensação bancária no gateway Asaas.",
+      });
+    }
+
+    const cobrancaReal = await asaasEducaService.consultarCobranca(fatura.gateway_charge_id);
+    const realStatus = String(cobrancaReal?.status || "").toUpperCase();
+    const realValue = Number(cobrancaReal?.value || 0);
+
+    if (
+      ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(realStatus) &&
+      realValue + 0.01 >= Number(fatura.valor_total || 0)
+    ) {
+      await liquidarFaturaHorariosAtomica(pool, {
+        faturaId: fatura.id,
+        gatewayChargeId: fatura.gateway_charge_id,
+      });
+      return res.json({
+        ok: true,
+        pago: true,
+        status: "PAGO",
+        message: "Pagamento confirmado! Sua Licença Anual do Educa Horários está liberada.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      pago: false,
+      status: realStatus || fatura.status,
+      message: "Pagamento ainda não compensado no banco. Se acabou de pagar via PIX, aguarde alguns segundos.",
+    });
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][VERIFICAR] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao verificar status do pagamento." });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SETUP RÁPIDO BNCC EM 1 TRANSAÇÃO (Reduz Onboarding de ~680 cliques p/ < 3 min)
+// ══════════════════════════════════════════════════════════════════════════════
+horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const body = req.body || {};
+
+  const anoLetivo = Number(body.ano_letivo) >= 2024 ? Number(body.ano_letivo) : new Date().getFullYear();
+  const turnosAtivos = Array.isArray(body.turnos) && body.turnos.length > 0 ? body.turnos : ["matutino"];
+  const periodosPorTurno = body.periodos_por_turno || { matutino: 5, vespertino: 5, noturno: 4, integral: 8 };
+  const seriesConfig = Array.isArray(body.series_turmas) ? body.series_turmas : [];
+  const disciplinasMatriz = Array.isArray(body.disciplinas) ? body.disciplinas : [];
+  const professoresRapidos = Array.isArray(body.professores) ? body.professores : [];
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // 1) Etapas padrão conforme segmentos escolhidos
+    const mapaEtapas = {};
+    const etapasDesejadas = [
+      { key: "FUND_I", nome: "Ensino Fundamental - Anos Iniciais", sigla: "EF1", ordem: 2 },
+      { key: "FUND_II", nome: "Ensino Fundamental - Anos Finais", sigla: "EF2", ordem: 3 },
+      { key: "MEDIO", nome: "Ensino Médio", sigla: "EM", ordem: 4 },
+    ];
+
+    for (const et of etapasDesejadas) {
+      const temSerie = seriesConfig.some((s) => s.segmento === et.key && Number(s.qtd_turmas) > 0);
+      if (!temSerie) continue;
+
+      const [[exEt]] = await conn.query(
+        "SELECT id FROM etapas WHERE escola_id = ? AND (UPPER(nome) = UPPER(?) OR UPPER(sigla) = UPPER(?)) LIMIT 1",
+        [escolaId, et.nome, et.sigla]
+      );
+      if (exEt) {
+        mapaEtapas[et.key] = exEt.id;
+      } else {
+        const [insEt] = await conn.query(
+          "INSERT INTO etapas (escola_id, nome, sigla, ordem, ativa) VALUES (?, ?, ?, ?, 1)",
+          [escolaId, et.nome, et.sigla, et.ordem]
+        );
+        mapaEtapas[et.key] = insEt.insertId;
+      }
+    }
+
+    // 2) Disciplinas BNCC
+    const discIdPorCodigo = {};
+    const discIdPorNome = {};
+    let disciplinasCriadas = 0;
+
+    for (const d of disciplinasMatriz) {
+      const nome = String(d.nome || "").trim();
+      if (!nome) continue;
+      const abrev = String(d.abreviatura || nome.slice(0, 4)).trim().toUpperCase().slice(0, 12);
+      const codCanon = inferirCodigoCanonicoDisciplina({
+        nome,
+        codigo_canonico: d.codigo_canonico || "",
+        tipo: d.tipo || "REGULAR",
+      });
+
+      const [[exDisc]] = await conn.query(
+        "SELECT id FROM disciplinas WHERE escola_id = ? AND (UPPER(TRIM(nome)) = UPPER(?) OR codigo_canonico = ?) LIMIT 1",
+        [escolaId, nome, codCanon]
+      );
+
+      let discId = exDisc?.id || 0;
+      if (!discId) {
+        const [insD] = await conn.query(
+          "INSERT INTO disciplinas (escola_id, nome, abreviatura, codigo_canonico, tipo, modo_oferta) VALUES (?, ?, ?, ?, ?, 'TURMA')",
+          [escolaId, nome, abrev, codCanon, d.tipo || "REGULAR"]
+        );
+        discId = insD.insertId;
+        disciplinasCriadas++;
+      }
+      discIdPorCodigo[codCanon] = discId;
+      discIdPorNome[nome.toUpperCase()] = discId;
+    }
+
+    // 3) Turmas em lote (A, B, C...) + Matriz de Cargas Horárias (`turma_cargas`)
+    const LETRAS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let turmasCriadas = 0;
+    let cargasAplicadas = 0;
+
+    for (const st of seriesConfig) {
+      const qtd = Math.min(Math.max(Number(st.qtd_turmas) || 0, 0), 20);
+      if (qtd <= 0) continue;
+      const turnoLabel = String(st.turno || "Matutino").trim();
+      const serieLabel = String(st.serie || "").trim();
+      const segKey = st.segmento || "FUND_II";
+      const etapaId = mapaEtapas[segKey] || null;
+      const etapaLabel =
+        segKey === "MEDIO" ? "Ensino Médio" : "Ensino Fundamental";
+
+      for (let i = 0; i < qtd; i++) {
+        const letra = LETRAS[i] || String(i + 1);
+        const nomeTurma = `${serieLabel} ${letra}`;
+        const serieOrdem = inferirSerieOrdem({ etapa: etapaLabel, serie: serieLabel, nome: nomeTurma });
+
+        const [[exTurma]] = await conn.query(
+          "SELECT id FROM turmas WHERE escola_id = ? AND ano = ? AND UPPER(TRIM(nome)) = UPPER(?) AND LOWER(TRIM(turno)) = LOWER(?) LIMIT 1",
+          [escolaId, String(anoLetivo), nomeTurma, turnoLabel]
+        );
+
+        let turmaId = exTurma?.id || 0;
+        if (!turmaId) {
+          const [insT] = await conn.query(
+            `INSERT INTO turmas (escola_id, ano, nome, etapa, etapa_id, serie, serie_ordem, turno, regime)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'anual')`,
+            [escolaId, String(anoLetivo), nomeTurma, etapaLabel, etapaId, serieLabel, serieOrdem, turnoLabel]
+          );
+          turmaId = insT.insertId;
+          turmasCriadas++;
+        }
+
+        // Aplica carga semanal de cada disciplina para o segmento da turma
+        for (const d of disciplinasMatriz) {
+          const carga =
+            segKey === "FUND_I"
+              ? Number(d.carga_fund1 || 0)
+              : segKey === "MEDIO"
+              ? Number(d.carga_medio || 0)
+              : Number(d.carga_fund2 || 0);
+          if (carga <= 0) continue;
+
+          const discId =
+            discIdPorCodigo[d.codigo_canonico] || discIdPorNome[String(d.nome || "").trim().toUpperCase()];
+          if (!discId) continue;
+
+          const [[exCarga]] = await conn.query(
+            "SELECT id FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND disciplina_id = ? LIMIT 1",
+            [escolaId, turmaId, discId]
+          );
+          if (exCarga) {
+            await conn.query("UPDATE turma_cargas SET carga = ? WHERE id = ?", [carga, exCarga.id]);
+          } else {
+            await conn.query(
+              "INSERT INTO turma_cargas (escola_id, turma_id, disciplina_id, semestre, carga) VALUES (?, ?, ?, 0, ?)",
+              [escolaId, turmaId, discId, carga]
+            );
+          }
+          cargasAplicadas++;
+        }
+      }
+    }
+
+    // 4) Configuração Temporal do Wizard (`escola_configuracao_grade` + `grade_base`)
+    const turnosNorm = turnosAtivos.map((t) => String(t).toLowerCase().trim());
+    const periodosObj = {};
+    for (const t of turnosNorm) {
+      periodosObj[t] = Math.min(Math.max(Number(periodosPorTurno[t]) || 5, 3), 12);
+    }
+
+    await conn.query(
+      `INSERT INTO escola_configuracao_grade (escola_id, ano_letivo, turnos, dias_semana, periodos)
+       VALUES (?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE turnos = VALUES(turnos), dias_semana = VALUES(dias_semana), periodos = VALUES(periodos)`,
+      [
+        escolaId,
+        anoLetivo,
+        JSON.stringify(turnosNorm),
+        JSON.stringify([1, 2, 3, 4, 5]),
+        JSON.stringify(periodosObj),
+      ]
+    );
+
+    // 5) Professores / Vagas Rápidas (Colados do Excel ou Digitados sem CPF)
+    // Introspecção resiliente para tabela legada `professores` (compatível com MySQL 8 mesmo se cpf for NOT NULL ou sem apelido/eh_vaga_generica)
+    const [profColsRows] = await conn.query(
+      `SELECT COLUMN_NAME, IS_NULLABLE
+         FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'professores'`
+    );
+    const profColMap = new Map(
+      (profColsRows || []).map((c) => [
+        String(c.COLUMN_NAME || "").toLowerCase(),
+        String(c.IS_NULLABLE || "").toUpperCase() === "YES",
+      ])
+    );
+    const hasApelidoCol = profColMap.has("apelido");
+    const hasEhVagaCol = profColMap.has("eh_vaga_generica");
+    const cpfNullableCol = profColMap.get("cpf") === true;
+
+    const gerarTokenCpfVaga = (seedExtra = 0) => {
+      let n =
+        BigInt(Date.now()) * 1000n +
+        BigInt((Math.floor(Math.random() * 997) + (Number(seedExtra) || 0)) % 1000);
+      let chars = "";
+      for (let k = 0; k < 8; k++) {
+        const rem = Number(n % 26n);
+        chars = String.fromCharCode(65 + rem) + chars;
+        n = n / 26n;
+      }
+      return `VG_${chars}`;
+    };
+
+    let professoresCriados = 0;
+    for (let idxPr = 0; idxPr < professoresRapidos.length; idxPr++) {
+      const pr = professoresRapidos[idxPr];
+      const nomeP = String(pr.nome || "").trim();
+      if (!nomeP) continue;
+      const apelidoP = String(pr.apelido || nomeP.split(" ")[0]).trim().slice(0, 30);
+      const turnoP = String(pr.turno || "Matutino").trim();
+      const aulasP = Math.min(Math.max(Number(pr.aulas) || 16, 1), 40);
+      const discIdP =
+        Number(pr.disciplina_id) ||
+        discIdPorCodigo[pr.codigo_canonico] ||
+        discIdPorNome[String(pr.disciplina_nome || "").trim().toUpperCase()] ||
+        null;
+
+      const [[exProf]] = await conn.query(
+        "SELECT id FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(?) LIMIT 1",
+        [escolaId, nomeP]
+      );
+      let profId = exProf?.id || 0;
+      if (!profId) {
+        const ehVaga = /^PROF[_\s-]?\d+$/i.test(nomeP) ? 1 : 0;
+        const cpfInsert = cpfNullableCol ? null : gerarTokenCpfVaga(idxPr + 1);
+        const colsIns = ["cpf", "nome", "escola_id", "status", "disciplina_id", "turno", "aulas"];
+        const valsIns = [cpfInsert, nomeP.toUpperCase(), escolaId, "ativo", discIdP, turnoP, aulasP];
+        if (hasApelidoCol) {
+          colsIns.push("apelido");
+          valsIns.push(apelidoP);
+        }
+        if (hasEhVagaCol) {
+          colsIns.push("eh_vaga_generica");
+          valsIns.push(ehVaga);
+        }
+        const phIns = colsIns.map(() => "?").join(", ");
+        const [insP] = await conn.query(
+          `INSERT INTO professores (${colsIns.join(", ")}) VALUES (${phIns})`,
+          valsIns
+        );
+        profId = insP.insertId;
+        professoresCriados++;
+      }
+
+      if (discIdP && turnoP) {
+        await conn.query(
+          `INSERT INTO professor_vinculos (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 'ativo')
+           ON DUPLICATE KEY UPDATE aulas = VALUES(aulas), status = 'ativo'`,
+          [profId, escolaId, anoLetivo, turnoP, discIdP, aulasP]
+        ).catch(() => {});
+      }
+    }
+
+    await conn.commit();
+    invalidarCacheEscolaHorarios(escolaId);
+
+    return res.json({
+      ok: true,
+      resumo: {
+        ano_letivo: anoLetivo,
+        disciplinas_criadas: disciplinasCriadas,
+        turmas_criadas: turmasCriadas,
+        cargas_aplicadas: cargasAplicadas,
+        professores_criados: professoresCriados,
+      },
+      message: "Estrutura escolar BNCC gerada com sucesso! Agora basta concluir a Modulação e clicar em Gerar Horário.",
+    });
+  } catch (err) {
+    try {
+      await conn.rollback();
+    } catch {}
+    console.error("[HORARIOS_ASSINATURA][SETUP_BNCC] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao gerar estrutura rápida BNCC." });
+  } finally {
+    conn.release();
+  }
+});

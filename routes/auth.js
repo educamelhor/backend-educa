@@ -18,6 +18,11 @@ import fs from "fs";
 import { registrarAcesso } from "../middleware/logAccess.js";
 import path from "path";
 import { ensureContabilidadeSchema } from "../services/contabilidadeSchemaService.js";
+import {
+  ensureEscolaHorariosSchema,
+  obterContextoGovernancaEscola,
+  MODULOS_SUITE_HORARIOS_STANDALONE,
+} from "../services/escolaHorariosSchemaService.js";
 
 
 const router = express.Router();
@@ -96,6 +101,12 @@ async function resolveModulosAtivos(dbPool, escola_id, perfil, cargo_regional = 
   // ── Sem escola_id válido: acesso irrestrito apenas para contas globais não-CRE ──
   const escolaIdNum = Number(escola_id);
   if (!escola_id || isNaN(escolaIdNum) || escolaIdNum <= 0) return null;
+
+  // ── Modo Isolado Educa Horários Standalone: retorna estritamente a suíte de horários ──
+  const ctxGov = await obterContextoGovernancaEscola(dbPool, escolaIdNum).catch(() => null);
+  if (ctxGov?.isHorariosStandalone) {
+    return ["secretaria.horarios_suite", ...MODULOS_SUITE_HORARIOS_STANDALONE];
+  }
 
   // ── Helpers ──────────────────────────────────────────────────────────────────
   const normalizarPais = (lista) => {
@@ -915,6 +926,17 @@ router.post("/login", async (req, res) => {
     const senhaOk = await bcrypt.compare(senha, usuario.senha_hash);
     if (!senhaOk) return res.status(401).json({ message: "Senha incorreta." });
 
+    await ensureEscolaHorariosSchema(pool);
+
+    if (!isContador && !isChefeCre && Number(usuario.escola_id || 0) > 0 && !PERFIS_SUPER.has(perfilUsuarioNorm)) {
+      const ctxLogin = await obterContextoGovernancaEscola(pool, usuario.escola_id);
+      if (ctxLogin && !ctxLogin.escolaAtiva) {
+        return res.status(403).json({
+          message: "Esta unidade escolar encontra-se suspensa ou bloqueada.",
+        });
+      }
+    }
+
     if (isContador) {
       const escId = Number(usuario.escritorio_id || 0);
       if (!escId || escId <= 0) {
@@ -1113,8 +1135,14 @@ router.post("/login", async (req, res) => {
         // Buscar módulos ativos — arquitetura 3 camadas (CEO → Diretor → Perfil)
         const modulos_ativos_device = await resolveModulosAtivos(pool, escolaIdFinal, perfilFinal);
 
-        // Buscar tipo da escola (ex: ['CCMDF']) para regras de visibilidade no frontend
+        // Buscar tipo da escola (ex: ['CCMDF']) e contexto Dual-Mode
         const escola_tipo_device = await resolveEscolaTipo(pool, escolaIdFinal);
+        const ctxEscolaDevice = Number(escolaIdFinal) > 0
+          ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
+          : null;
+        if (ctxEscolaDevice && !ctxEscolaDevice.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
+          return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+        }
 
         console.log(`[AUTH/login] Dispositivo confiado OK → usuário ${usuarioIdFinal}, pulou OTP`);
 
@@ -1127,6 +1155,8 @@ router.post("/login", async (req, res) => {
           foto_url: fotoUrl,
           escola_id: escolaIdFinal,
           escola_origem: escola_origem_device,
+          modo_contratacao: ctxEscolaDevice?.modo_contratacao || "ERP_COMPLETO",
+          tipo_rede: ctxEscolaDevice?.tipo_rede || null,
           regional_id: usuario?.regional_id || null,
           nome_escola: nomeInstituicaoDevice || "Instituição não definida",
           perfil: perfilFinal,
@@ -1138,28 +1168,24 @@ router.post("/login", async (req, res) => {
       }
     }
 
-    // ✅ Geração do código OTP (string)
-    const codigo = String(randomInt(100000, 999999));
+    // ✅ Geração do código OTP (conta sandbox 99999 mantém código fixo após validar senha p/ revisão de lojas)
+    const DEMO_USUARIO_ID = 99999;
+    const codigo =
+      Number(usuario.id) === DEMO_USUARIO_ID
+        ? "123456"
+        : String(randomInt(100000, 999999));
 
-    // ✅ LOG diagnóstico (mantido)
-    console.log("[AUTH/login] usuario.id =", usuario.id);
-    console.log("[AUTH/login] codigo =", codigo);
+    const isProdEnv = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+    if (!isProdEnv) {
+      console.log("[AUTH/login][DEV] usuario.id =", usuario.id, "codigo =", codigo);
+    }
 
     // ✅ IMPORTANTE: expiração calculada no MySQL (mesmo relógio do NOW())
-    const [ins] = await pool.query(
+    await pool.query("DELETE FROM otp_codes WHERE usuario_id = ?", [usuario.id]);
+    await pool.query(
       "INSERT INTO otp_codes (usuario_id, codigo, expira_em) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 5 MINUTE))",
       [usuario.id, codigo]
     );
-
-    console.log("[AUTH/login] otp insertId =", ins?.insertId);
-
-    // ✅ Verifica o que ficou gravado no MySQL (principal)
-    const [[rowOtp]] = await pool.query(
-      "SELECT id, usuario_id, codigo, expira_em, NOW() AS now_db FROM otp_codes WHERE id = ?",
-      [ins?.insertId]
-    );
-
-    console.log("[AUTH/login] otp gravado no DB =", rowOtp);
 
     if (usuario.email) {
       try {
@@ -1194,29 +1220,50 @@ router.post("/confirmar", async (req, res) => {
       return res.status(400).json({ message: "Usuário e código são obrigatórios." });
     }
 
-    // ── DEMO BYPASS ──────────────────────────────────────────────────────────
-    // Conta demo para revisão Apple/Google Store.
-    // usuarioId=99999 + codigo=123456 → aceito diretamente, sem consultar banco.
-    const DEMO_USUARIO_ID = 99999;
-    const DEMO_CODE = "123456";
-    const isDemoLogin = Number(usuarioId) === DEMO_USUARIO_ID &&
-                        String(codigo || "").trim() === DEMO_CODE;
+    await ensureEscolaHorariosSchema(pool);
 
-    if (!isDemoLogin) {
-      const [[otp]] = await pool.query(
-        "SELECT id, usuario_id FROM otp_codes WHERE usuario_id = ? AND codigo = ? AND expira_em > NOW()",
-        [usuarioId, codigo]
-      );
+    // Validação Zero-Trust do OTP com proteção anti-força bruta (máx. 5 tentativas após login válido, resiliente a schema legado)
+    if (!globalThis._otpTentativasMem) globalThis._otpTentativasMem = new Map();
+    const [[otpRow]] = await pool.query(
+      "SELECT * FROM otp_codes WHERE usuario_id = ? AND expira_em > NOW() ORDER BY id DESC LIMIT 1",
+      [usuarioId]
+    );
 
-      if (!otp) {
-        return res.status(400).json({ message: "Código inválido ou expirado." });
-      }
-
-      await pool.query("DELETE FROM otp_codes WHERE id = ?", [otp.id]);
-    } else {
-      console.log(`[AUTH] Demo bypass /confirmar: usuarioId=${usuarioId}`);
+    if (!otpRow) {
+      return res.status(400).json({ message: "Código inválido ou expirado." });
     }
-    // ── FIM DEMO BYPASS ──────────────────────────────────────────────────────
+
+    const memCount = Number(globalThis._otpTentativasMem.get(otpRow.id) || 0);
+    const tentativasAtuais = Math.max(Number(otpRow.tentativas || 0), memCount);
+
+    if (tentativasAtuais >= 5) {
+      globalThis._otpTentativasMem.delete(otpRow.id);
+      await pool.query("DELETE FROM otp_codes WHERE usuario_id = ?", [usuarioId]);
+      return res.status(429).json({
+        message: "Limite máximo de tentativas excedido. Realize o login novamente para gerar um novo código.",
+      });
+    }
+
+    if (String(otpRow.codigo || "").trim() !== String(codigo || "").trim()) {
+      const novasTentativas = tentativasAtuais + 1;
+      globalThis._otpTentativasMem.set(otpRow.id, novasTentativas);
+      if (novasTentativas >= 5) {
+        globalThis._otpTentativasMem.delete(otpRow.id);
+        await pool.query("DELETE FROM otp_codes WHERE usuario_id = ?", [usuarioId]);
+        return res.status(429).json({
+          message: "Código invalidado após 5 tentativas incorretas. Faça login novamente.",
+        });
+      }
+      try {
+        await pool.query("UPDATE otp_codes SET tentativas = ? WHERE id = ?", [novasTentativas, otpRow.id]);
+      } catch {
+        // fallback em memória caso otp_codes legado não tenha recebido coluna tentativas
+      }
+      return res.status(400).json({ message: "Código inválido ou expirado." });
+    }
+
+    globalThis._otpTentativasMem.delete(otpRow.id);
+    await pool.query("DELETE FROM otp_codes WHERE usuario_id = ?", [usuarioId]);
 
     // 1) Carrega o usuário base (linha atual)
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN regional_id INT DEFAULT NULL"); } catch {}
@@ -1437,8 +1484,14 @@ router.post("/confirmar", async (req, res) => {
       // Buscar módulos ativos — arquitetura 3 camadas (CEO → Diretor → Perfil)
       const modulos_ativos_confirmar = await resolveModulosAtivos(pool, escolaIdFinal, perfilFinal);
 
-      // Buscar tipo da escola (ex: ['CCMDF']) para regras de visibilidade no frontend
+      // Buscar tipo da escola (ex: ['CCMDF']) e contexto Dual-Mode
       const escola_tipo_confirmar = await resolveEscolaTipo(pool, escolaIdFinal);
+      const ctxEscolaConfirmar = Number(escolaIdFinal) > 0
+        ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
+        : null;
+      if (ctxEscolaConfirmar && !ctxEscolaConfirmar.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
+        return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+      }
 
       return res.json({
         token,
@@ -1447,6 +1500,8 @@ router.post("/confirmar", async (req, res) => {
         foto_url: fotoUrlLogin,
         escola_id: escolaIdFinal,
         escola_origem: escola_origem_confirmar,
+        modo_contratacao: ctxEscolaConfirmar?.modo_contratacao || "ERP_COMPLETO",
+        tipo_rede: ctxEscolaConfirmar?.tipo_rede || null,
         regional_id: usuarioBase?.regional_id || null,
         nome_escola: nomeInstituicaoOtp || "Instituição não definida",
         perfil: perfilFinal, // compatibilidade
@@ -2302,9 +2357,13 @@ router.post("/confirmar-escola", async (req, res) => {
     const fotoUrlEscola = await buscarFotoUsuario(usuarioEscola.id, usuarioEscola.escola_id);
     const cpfEscolaLimpo = String(usuarioBase.cpf || "").replace(/\D/g, "");
 
-    // Buscar módulos ativos + tipo da escola
+    // Buscar módulos ativos + tipo da escola + contexto Dual-Mode
     const modulos_ativos_ce = await resolveModulosAtivos(pool, usuarioEscola.escola_id, usuarioEscola.perfil);
     const escola_tipo_ce = await resolveEscolaTipo(pool, usuarioEscola.escola_id);
+    const ctxEscolaCe = await obterContextoGovernancaEscola(pool, usuarioEscola.escola_id);
+    if (ctxEscolaCe && !ctxEscolaCe.escolaAtiva && !PERFIS_SUPER.has(String(usuarioEscola.perfil || "").toLowerCase())) {
+      return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+    }
 
     return res.json({
       token,
@@ -2313,6 +2372,8 @@ router.post("/confirmar-escola", async (req, res) => {
       foto_url: fotoUrlEscola,
       escola_id: usuarioEscola.escola_id,
       escola_origem: escola_origem_ce,
+      modo_contratacao: ctxEscolaCe?.modo_contratacao || "ERP_COMPLETO",
+      tipo_rede: ctxEscolaCe?.tipo_rede || null,
       nome_escola: usuarioEscola.nome_escola || "Escola não definida",
       perfil: usuarioEscola.perfil || "aluno",
       perfis,
@@ -2419,14 +2480,20 @@ router.get('/modulos', async (req, res) => {
     // Sem escola_id → acesso irrestrito apenas para contas globais (CEO, super_admin)
     if (!escola_id) return res.json({ ok: true, modulos_ativos: null, escola_origem: null });
 
-    // Usa resolveModulosAtivos com perfil do JWT + resolveEscolaOrigem em paralelo
-    const [modulos_ativos, escola_origem] = await Promise.all([
+    // Usa resolveModulosAtivos com perfil do JWT + resolveEscolaOrigem + contexto Dual-Mode em paralelo
+    const [modulos_ativos, escola_origem, ctxGov] = await Promise.all([
       resolveModulosAtivos(pool, escola_id, perfil || 'diretor', cargo_regional, regional_id),
       resolveEscolaOrigem(pool, escola_id),
+      obterContextoGovernancaEscola(pool, escola_id),
     ]);
 
-    console.log(`[AUTH/modulos] escola_id=${escola_id} origem=${escola_origem} perfil=${perfil} → ${Array.isArray(modulos_ativos) ? modulos_ativos.length : 'null (irrestrito)'} módulos`);
-    return res.json({ ok: true, modulos_ativos, escola_origem });
+    return res.json({
+      ok: true,
+      modulos_ativos,
+      escola_origem,
+      modo_contratacao: ctxGov?.modo_contratacao || 'ERP_COMPLETO',
+      tipo_rede: ctxGov?.tipo_rede || null,
+    });
   } catch (err) {
     console.error('[AUTH/modulos] erro:', err);
     return res.json({ ok: false, modulos_ativos: [] });

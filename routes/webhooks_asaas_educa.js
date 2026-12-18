@@ -1,10 +1,13 @@
 // routes/webhooks_asaas_educa.js
 // ============================================================================
-// EDUCA.MELHOR — Receptor Zero-Trust de Webhooks Asaas (Faturamento Contábil)
-// 1. Comparação em tempo constante (crypto.timingSafeEqual) do token de webhook
-// 2. Verificação ao vivo na API oficial do Asaas (GET /v3/payments/:id)
-// 3. Idempotência atômica (webhook_events_log_educa)
-// 4. Liquidação automática + estorno/chargeback reverso automático
+// EDUCA.MELHOR — Receptor Zero-Trust de Webhooks Asaas
+// Suporta 2 namespaces na mesma conta Asaas:
+//   - EDUCASAAS_FATURA_<id>   -> Faturamento Contábil Multi-Unidade (PDAF/CRE)
+//   - EDUCA_HORARIOS_FAT_<id> -> Assinatura Anual Educa Horários (Escolas/Diretores)
+// 1. Comparação em tempo constante (crypto.timingSafeEqual) do token de webhook (Fail-Closed em Prod)
+// 2. Verificação ao vivo na API oficial do Asaas (GET /v3/payments/:id) + conferência de valor
+// 3. Idempotência atômica (webhook_events_log_educa) com rollback em caso de falha de banco
+// 4. Liquidação automática + estorno/chargeback reverso verificado na API
 // ============================================================================
 
 import express from "express";
@@ -18,6 +21,11 @@ import {
   liquidarFaturaContabilAtomica,
   estornarFaturaContabilAtomica,
 } from "../services/contabilidadeSchemaService.js";
+import {
+  ensureEscolaHorariosSchema,
+  liquidarFaturaHorariosAtomica,
+  estornarFaturaHorariosAtomica,
+} from "../services/escolaHorariosSchemaService.js";
 
 const router = express.Router();
 
@@ -58,17 +66,22 @@ async function registrarEventoIdempotente(db, { eventKey, eventType, chargeId, f
 
 router.post("/", rateLimitWebhook, async (req, res) => {
   const db = req.db || pool;
+  let recordedEventKey = null;
   try {
     await ensureContabilidadeSchema(db);
+    await ensureEscolaHorariosSchema(db);
 
-    // 1) Validação de token em tempo constante
+    // 1) Validação Zero-Trust de token em tempo constante (Fail-Closed em Produção; zero token em query string)
     const expectedToken = getAsaasWebhookTokenEduca();
+    const isProd = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+    if (!expectedToken && isProd) {
+      console.error("🚨 [Webhook Asaas Educa] Bloqueado (Fail-Closed): ASAAS_EDUCA_WEBHOOK_TOKEN ausente em produção.");
+      return res.status(503).json({ received: false, error: "Webhook token not configured" });
+    }
     if (expectedToken) {
-      const receivedToken = String(
-        req.headers["asaas-access-token"] || req.query?.token || ""
-      ).trim();
+      const receivedToken = String(req.headers["asaas-access-token"] || "").trim();
       if (!receivedToken || !compararTokenTempoConstante(receivedToken, expectedToken)) {
-        console.warn("🚨 [Webhook Asaas Educa] Bloqueado: asaas-access-token inválido.");
+        console.warn("🚨 [Webhook Asaas Educa] Bloqueado: header asaas-access-token inválido.");
         return res.status(401).json({ received: false, error: "Unauthorized webhook token" });
       }
     }
@@ -102,13 +115,103 @@ router.post("/", rateLimitWebhook, async (req, res) => {
     }
 
     const realStatus = String(cobrancaReal.status || "").toUpperCase();
+    const realValue = Number(cobrancaReal.value || 0);
     const extRef = String(cobrancaReal.externalReference || "").trim();
-    const match = /^EDUCASAAS_FATURA_(\d+)$/i.exec(extRef);
-    const faturaRefId = match ? Number(match[1]) : 0;
 
-    // Localiza fatura correspondente no banco Educa.Melhor
+    const matchContabil = /^EDUCASAAS_FATURA_(\d+)$/i.exec(extRef);
+    const matchHorarios = /^EDUCA_HORARIOS_FAT_(\d+)$/i.exec(extRef);
+
+    // ── Ramo A: Assinatura Escolar do Módulo Educa Horários ──────────────────
+    let faturaHorariosRow = null;
+    if (matchHorarios) {
+      const fatId = Number(matchHorarios[1]);
+      const [[rowH]] = await db.query(
+        `SELECT id, escola_id, valor_total, status
+           FROM faturas_escola_saas
+          WHERE gateway_charge_id = ? OR (? > 0 AND id = ?)
+          LIMIT 1`,
+        [chargeId, fatId, fatId]
+      );
+      faturaHorariosRow = rowH || null;
+    } else if (!matchContabil) {
+      const [[rowHByCharge]] = await db.query(
+        `SELECT id, escola_id, valor_total, status
+           FROM faturas_escola_saas
+          WHERE gateway_charge_id = ?
+          LIMIT 1`,
+        [chargeId]
+      );
+      faturaHorariosRow = rowHByCharge || null;
+    }
+
+    if (faturaHorariosRow) {
+      const eventKey = `HORARIOS:${eventUpper}:${chargeId}:${realStatus}`;
+      const idem = await registrarEventoIdempotente(db, {
+        eventKey,
+        eventType: eventUpper,
+        chargeId,
+        faturaId: faturaHorariosRow.id,
+        statusApi: realStatus,
+      });
+      if (!idem.novo) {
+        return res.status(200).json({ received: true, duplicate: true });
+      }
+      recordedEventKey = eventKey;
+
+      if (eventUpper === "PAYMENT_RECEIVED" || eventUpper === "PAYMENT_CONFIRMED") {
+        if (!["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(realStatus)) {
+          return res.status(400).json({ received: false, error: "Status mismatch on Asaas API" });
+        }
+        if (realValue + 0.01 < Number(faturaHorariosRow.valor_total || 0)) {
+          console.error(
+            `🚨 [Webhook Asaas Horários] Divergência de valor na fatura #${faturaHorariosRow.id}: API=${realValue} vs Esperado=${faturaHorariosRow.valor_total}`
+          );
+          return res.status(400).json({ received: false, error: "Amount mismatch on Asaas API" });
+        }
+        await liquidarFaturaHorariosAtomica(db, {
+          faturaId: faturaHorariosRow.id,
+          gatewayChargeId: chargeId,
+        });
+        console.log(`✅ [Webhook Asaas Horários] Fatura #${faturaHorariosRow.id} liquidada e licença anual ativada.`);
+      } else if (
+        ["PAYMENT_REFUNDED", "PAYMENT_CHARGEBACK_REQUESTED", "PAYMENT_CHARGEBACK_DISPUTE"].includes(
+          eventUpper
+        )
+      ) {
+        if (
+          !["REFUNDED", "REFUND_REQUESTED", "CHARGEBACK_REQUESTED", "CHARGEBACK_DISPUTE", "AWAITING_CHARGEBACK_REVERSAL"].includes(
+            realStatus
+          )
+        ) {
+          return res.status(400).json({ received: false, error: "Refund status mismatch on Asaas API" });
+        }
+        await estornarFaturaHorariosAtomica(db, {
+          faturaId: faturaHorariosRow.id,
+          novoStatus: "ESTORNADA",
+        });
+      } else if (eventUpper === "PAYMENT_OVERDUE" && realStatus === "OVERDUE") {
+        await db.query(
+          `UPDATE faturas_escola_saas SET status = 'VENCIDA' WHERE id = ? AND status = 'PENDENTE'`,
+          [faturaHorariosRow.id]
+        );
+      } else if (eventUpper === "PAYMENT_DELETED" && Boolean(cobrancaReal.deleted)) {
+        await db.query(
+          `UPDATE faturas_escola_saas SET status = 'CANCELADA' WHERE id = ? AND status IN ('PENDENTE', 'VENCIDA')`,
+          [faturaHorariosRow.id]
+        );
+      }
+
+      return res.status(200).json({
+        received: true,
+        namespace: "EDUCA_HORARIOS",
+        fatura_id: faturaHorariosRow.id,
+      });
+    }
+
+    // ── Ramo B: Faturamento Contábil Multi-Unidade (PDAF / CRE) ──────────────
+    const faturaRefId = matchContabil ? Number(matchContabil[1]) : 0;
     const [[faturaRow]] = await db.query(
-      `SELECT id, escritorio_id, status
+      `SELECT id, escritorio_id, valor_total, status
          FROM faturas_saas_educa
         WHERE gateway_charge_id = ? OR (? > 0 AND id = ?)
         LIMIT 1`,
@@ -116,11 +219,9 @@ router.post("/", rateLimitWebhook, async (req, res) => {
     );
 
     if (!faturaRow) {
-      // Pode ser cobrança de outro produto na mesma conta Asaas Master — responde 200 sem alterar nada
       return res.status(200).json({ received: true, note: "Charge belongs to another namespace" });
     }
 
-    // 3) Idempotência atômica
     const eventKey = `EDUCA:${eventUpper}:${chargeId}:${realStatus}`;
     const idem = await registrarEventoIdempotente(db, {
       eventKey,
@@ -132,11 +233,14 @@ router.post("/", rateLimitWebhook, async (req, res) => {
     if (!idem.novo) {
       return res.status(200).json({ received: true, duplicate: true });
     }
+    recordedEventKey = eventKey;
 
-    // 4) Transições de estado baseadas no status REAL verificado na API
     if (eventUpper === "PAYMENT_RECEIVED" || eventUpper === "PAYMENT_CONFIRMED") {
       if (!["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(realStatus)) {
         return res.status(400).json({ received: false, error: "Status mismatch on Asaas API" });
+      }
+      if (realValue + 0.01 < Number(faturaRow.valor_total || 0)) {
+        return res.status(400).json({ received: false, error: "Amount mismatch on Asaas API" });
       }
       await liquidarFaturaContabilAtomica(db, {
         faturaId: faturaRow.id,
@@ -148,6 +252,13 @@ router.post("/", rateLimitWebhook, async (req, res) => {
         eventUpper
       )
     ) {
+      if (
+        !["REFUNDED", "REFUND_REQUESTED", "CHARGEBACK_REQUESTED", "CHARGEBACK_DISPUTE", "AWAITING_CHARGEBACK_REVERSAL"].includes(
+          realStatus
+        )
+      ) {
+        return res.status(400).json({ received: false, error: "Refund status mismatch on Asaas API" });
+      }
       await estornarFaturaContabilAtomica(db, {
         faturaId: faturaRow.id,
         novoStatus: "ESTORNADA",
@@ -160,7 +271,7 @@ router.post("/", rateLimitWebhook, async (req, res) => {
           WHERE id = ? AND status = 'PENDENTE'`,
         [faturaRow.id]
       );
-    } else if (eventUpper === "PAYMENT_DELETED") {
+    } else if (eventUpper === "PAYMENT_DELETED" && Boolean(cobrancaReal.deleted)) {
       await db.query(
         `UPDATE faturas_saas_educa
             SET status = 'CANCELADA'
@@ -171,6 +282,11 @@ router.post("/", rateLimitWebhook, async (req, res) => {
 
     return res.status(200).json({ received: true, fatura_id: faturaRow.id });
   } catch (err) {
+    if (recordedEventKey) {
+      await db
+        .query("DELETE FROM webhook_events_log_educa WHERE event_key = ?", [recordedEventKey])
+        .catch(() => {});
+    }
     console.error("[Webhook Asaas Educa] Erro:", err);
     return res.status(500).json({ received: false, error: "Internal webhook error" });
   }
