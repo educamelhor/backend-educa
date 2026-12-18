@@ -139,6 +139,7 @@ router.get("/", verificarEscola, async (req, res) => {
     let sql = `
       SELECT
         t.id,
+        t.nome,
         t.nome AS turma,
         t.nome_oficial,
         t.etapa,
