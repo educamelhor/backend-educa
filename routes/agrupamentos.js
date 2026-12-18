@@ -186,6 +186,36 @@ async function sincronizarTurmasAgrupamento(escola_id, agrupamento_id, turmaIdsR
   }
 }
 
+async function carregarComponentesPorAgrupamentoMap(escola_id, agrIds, executor = pool) {
+  const map = new Map();
+  if (!Array.isArray(agrIds) || agrIds.length === 0) return map;
+  const ph = agrIds.map(() => "?").join(",");
+  const [compRows] = await executor
+    .query(
+      `SELECT c.id, c.agrupamento_id, c.disciplina_id, d.nome AS disciplina_nome, d.abreviatura, c.carga_semanal
+         FROM agrupamento_componentes c
+         JOIN disciplinas d ON d.id = c.disciplina_id
+        WHERE c.escola_id = ? AND c.agrupamento_id IN (${ph})
+        ORDER BY d.nome`,
+      [escola_id, ...agrIds]
+    )
+    .catch(() => [[]]);
+
+  for (const r of compRows || []) {
+    const aid = Number(r.agrupamento_id);
+    if (!aid) continue;
+    if (!map.has(aid)) map.set(aid, []);
+    map.get(aid).push({
+      id: Number(r.id),
+      disciplina_id: Number(r.disciplina_id),
+      disciplina_nome: r.disciplina_nome,
+      abreviatura: r.abreviatura || null,
+      carga_semanal: Number(r.carga_semanal) || 0,
+    });
+  }
+  return map;
+}
+
 async function buscarAgrupamento(escola_id, id, executor = pool) {
   const [[row]] = await executor.query(
     `SELECT g.*, e.nome AS etapa_nome
@@ -195,9 +225,24 @@ async function buscarAgrupamento(escola_id, id, executor = pool) {
     [id, escola_id]
   );
   if (!row) return null;
-  const tMap = await carregarTurmasVinculadasMap(escola_id, [row.id], executor);
+  const [tMap, cMap] = await Promise.all([
+    carregarTurmasVinculadasMap(escola_id, [row.id], executor),
+    carregarComponentesPorAgrupamentoMap(escola_id, [row.id], executor),
+  ]);
   const turmaIds = Array.from(tMap.get(Number(row.id)) || []);
-  return { ...row, turma_ids: turmaIds, total_turmas: turmaIds.length };
+  const componentes = cMap.get(Number(row.id)) || [];
+  const cargaSemanalTotal = componentes.reduce(
+    (acc, c) => acc + (Number(c.carga_semanal) || 0),
+    0
+  );
+  return {
+    ...row,
+    turma_ids: turmaIds,
+    total_turmas: turmaIds.length,
+    componentes,
+    total_componentes: componentes.length,
+    carga_semanal_total: cargaSemanalTotal,
+  };
 }
 
 async function exigirAgrupamento(req) {
@@ -251,11 +296,27 @@ router.get("/", async (req, res) => {
 
     const [rows] = await pool.query(sql, params);
     const agrIds = (rows || []).map((r) => Number(r.id)).filter(Boolean);
-    const tMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
+    const [tMap, cMap] = await Promise.all([
+      carregarTurmasVinculadasMap(escola_id, agrIds),
+      carregarComponentesPorAgrupamentoMap(escola_id, agrIds),
+    ]);
     res.json(
       (rows || []).map((r) => {
-        const tIds = Array.from(tMap.get(Number(r.id)) || []);
-        return { ...r, turma_ids: tIds, total_turmas: tIds.length };
+        const idNum = Number(r.id);
+        const tIds = Array.from(tMap.get(idNum) || []);
+        const comps = cMap.get(idNum) || [];
+        const cargaTotal = comps.reduce(
+          (acc, c) => acc + (Number(c.carga_semanal) || 0),
+          0
+        );
+        return {
+          ...r,
+          turma_ids: tIds,
+          total_turmas: tIds.length,
+          componentes: comps,
+          total_componentes: comps.length || Number(r.total_componentes) || 0,
+          carga_semanal_total: cargaTotal,
+        };
       })
     );
   } catch (err) {
@@ -1311,14 +1372,7 @@ router.get("/:id/candidatos", async (req, res) => {
     params.push(limite);
 
     const [rows] = await pool.query(sql, params);
-    const agrIds = (rows || []).map((r) => Number(r.id)).filter(Boolean);
-    const tMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
-    res.json(
-      (rows || []).map((r) => {
-        const tIds = Array.from(tMap.get(Number(r.id)) || []);
-        return { ...r, turma_ids: tIds, total_turmas: tIds.length };
-      })
-    );
+    res.json(rows);
   } catch (err) {
     responderErro(res, err, "Não foi possível buscar os alunos.");
   }
