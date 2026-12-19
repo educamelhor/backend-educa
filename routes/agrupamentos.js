@@ -351,30 +351,64 @@ router.get("/modulacao/resumo", async (req, res) => {
     sql += " ORDER BY p.nome, d.nome, g.nome";
 
     const [rows] = await pool.query(sql, params);
+    const agrIds = Array.from(
+      new Set((rows || []).map((r) => Number(r.agrupamento_id)).filter(Boolean))
+    );
+    const turmasPorAgrMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
 
     // Índices agregados para consumo direto no frontend de modulação
     const porProfessor = {};
     const porProfDisc = {};
     const porProfTurno = {};
+    const porProfDiscDetalhes = {};
+    const turmasCobertasPorDisc = {};
 
-    for (const r of rows) {
+    const itensEnriquecidos = (rows || []).map((r) => {
       const pid = r.professor_id;
       const did = r.disciplina_id;
       const tur = r.turno;
+      const agrId = Number(r.agrupamento_id);
       const aulas = Number(r.aulas_agrupamento) || 0;
+      const turmaIds = Array.from(turmasPorAgrMap.get(agrId) || []);
 
       porProfessor[pid] = (porProfessor[pid] || 0) + aulas;
       const keyPd = `${pid}|${did}`;
       porProfDisc[keyPd] = (porProfDisc[keyPd] || 0) + aulas;
       const keyPt = `${pid}|${tur}`;
       porProfTurno[keyPt] = (porProfTurno[keyPt] || 0) + aulas;
+
+      if (!porProfDiscDetalhes[keyPd]) porProfDiscDetalhes[keyPd] = [];
+      porProfDiscDetalhes[keyPd].push({
+        agrupamento_id: agrId,
+        agrupamento_nome: r.agrupamento_nome,
+        agrupamento_tipo: r.agrupamento_tipo,
+        aulas,
+        turma_ids: turmaIds,
+      });
+
+      if (did) {
+        if (!turmasCobertasPorDisc[did]) turmasCobertasPorDisc[did] = new Set();
+        turmaIds.forEach((tid) => turmasCobertasPorDisc[did].add(Number(tid)));
+      }
+
+      return {
+        ...r,
+        turma_ids: turmaIds,
+      };
+    });
+
+    const turmasCobertasSerializado = {};
+    for (const [didKey, setTids] of Object.entries(turmasCobertasPorDisc)) {
+      turmasCobertasSerializado[didKey] = Array.from(setTids);
     }
 
     res.json({
-      itens: rows,
+      itens: itensEnriquecidos,
       por_professor: porProfessor,
       por_prof_disc: porProfDisc,
       por_prof_turno: porProfTurno,
+      por_prof_disc_detalhes: porProfDiscDetalhes,
+      turmas_cobertas_por_disc: turmasCobertasSerializado,
       total_aulas: Object.values(porProfessor).reduce((a, b) => a + b, 0),
     });
   } catch (err) {
