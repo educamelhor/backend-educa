@@ -78,31 +78,89 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       [escola_id, escola_id, escola_id, turno, anoAtual, semestre]
     );
 
-    // 2) OFERTA: professores ATIVOS nesse turno, ano_letivo e semestre (por disciplina)
-    const [ofertaRows] = await pool.query(
-      `
-      SELECT
-        pv.disciplina_id,
-        COUNT(DISTINCT pv.professor_id) AS professores_ativos,
-        SUM(pv.aulas + 0) AS aulas_ofertadas
-      FROM professor_vinculos pv
-      JOIN professores p ON p.id = pv.professor_id
-      WHERE pv.escola_id = ?
-        AND pv.ano_letivo = ?
-        AND p.status != 'inativo'
-        AND LOWER(pv.turno) = LOWER(?)
-        AND (pv.semestre IS NULL OR pv.semestre = 0 OR pv.semestre = ?)
-      GROUP BY pv.disciplina_id
-      `,
-      [escola_id, anoAtual, turno, semestre]
-    );
+    // 2) OFERTA: professores ATIVOS nesse turno, ano_letivo e semestre (por professor × disciplina),
+    //    consolidando `professor_vinculos` + `agrupamento_modulacao` via `max(vinculo, agrupamento)`
+    //    para suportar tanto agrupamento puro quanto Modo Híbrido (Regular + Agrupamento na mesma disciplina) sem duplicar.
+    const [[ofertaVincRows], [ofertaAgrRows]] = await Promise.all([
+      pool.query(
+        `
+        SELECT
+          pv.professor_id,
+          pv.disciplina_id,
+          SUM(pv.aulas + 0) AS aulas_vinculo
+        FROM professor_vinculos pv
+        JOIN professores p ON p.id = pv.professor_id
+        WHERE pv.escola_id = ?
+          AND pv.ano_letivo = ?
+          AND p.status != 'inativo'
+          AND LOWER(pv.turno) = LOWER(?)
+          AND (pv.semestre IS NULL OR pv.semestre = 0 OR pv.semestre = ?)
+        GROUP BY pv.professor_id, pv.disciplina_id
+        `,
+        [escola_id, anoAtual, turno, semestre]
+      ),
+      pool
+        .query(
+          `
+          SELECT
+            am.professor_id,
+            am.disciplina_id,
+            SUM(am.aulas + 0) AS aulas_agrupamento
+          FROM agrupamento_modulacao am
+          JOIN agrupamentos g ON g.id = am.agrupamento_id
+          JOIN professores p  ON p.id = am.professor_id
+          WHERE g.escola_id = ?
+            AND g.ano_letivo = ?
+            AND g.status <> 'ENCERRADO'
+            AND p.status != 'inativo'
+            AND (LOWER(g.turno) = LOWER(?) OR LOWER(g.turno) = 'integral')
+            AND (g.semestre = 0 OR g.semestre = ?)
+          GROUP BY am.professor_id, am.disciplina_id
+          `,
+          [escola_id, anoAtual, turno, semestre]
+        )
+        .catch(() => [[]]),
+    ]);
 
-    // Indexar oferta por disciplina_id para merge rápido
+    const porProfDiscOferta = new Map();
+    for (const r of ofertaVincRows || []) {
+      const k = `${Number(r.professor_id)}|${Number(r.disciplina_id)}`;
+      porProfDiscOferta.set(k, {
+        professor_id: Number(r.professor_id),
+        disciplina_id: Number(r.disciplina_id),
+        vinc: Number(r.aulas_vinculo) || 0,
+        agr: 0,
+      });
+    }
+    for (const r of ofertaAgrRows || []) {
+      const k = `${Number(r.professor_id)}|${Number(r.disciplina_id)}`;
+      const prev = porProfDiscOferta.get(k) || {
+        professor_id: Number(r.professor_id),
+        disciplina_id: Number(r.disciplina_id),
+        vinc: 0,
+        agr: 0,
+      };
+      prev.agr += Number(r.aulas_agrupamento) || 0;
+      porProfDiscOferta.set(k, prev);
+    }
+
+    // Indexar oferta consolidada por disciplina_id
     const ofertaMap = new Map();
-    for (const r of ofertaRows) {
-      ofertaMap.set(Number(r.disciplina_id), {
-        professores_ativos: Number(r.professores_ativos) || 0,
-        aulas_ofertadas: Number(r.aulas_ofertadas) || 0,
+    for (const item of porProfDiscOferta.values()) {
+      const efetiva = Math.max(item.vinc, item.agr);
+      if (efetiva <= 0) continue;
+      const cur = ofertaMap.get(item.disciplina_id) || {
+        profsSet: new Set(),
+        aulas_ofertadas: 0,
+      };
+      cur.profsSet.add(item.professor_id);
+      cur.aulas_ofertadas += efetiva;
+      ofertaMap.set(item.disciplina_id, cur);
+    }
+    for (const [did, cur] of ofertaMap.entries()) {
+      ofertaMap.set(did, {
+        professores_ativos: cur.profsSet.size,
+        aulas_ofertadas: cur.aulas_ofertadas,
       });
     }
 

@@ -350,18 +350,44 @@ router.get("/modulacao/resumo", async (req, res) => {
     if (turno) { sql += " AND g.turno = ?"; params.push(turno); }
     sql += " ORDER BY p.nome, d.nome, g.nome";
 
-    const [rows] = await pool.query(sql, params);
+    let sqlComp = `
+      SELECT g.id AS agrupamento_id, c.disciplina_id
+        FROM agrupamento_componentes c
+        JOIN agrupamentos g ON g.id = c.agrupamento_id
+       WHERE g.escola_id = ? AND g.ano_letivo = ? AND g.status <> 'ENCERRADO'`;
+    const paramsComp = [escola_id, ano];
+    if (semestre !== null) { sqlComp += " AND (g.semestre = ? OR g.semestre = 0)"; paramsComp.push(semestre); }
+    if (turno) { sqlComp += " AND g.turno = ?"; paramsComp.push(turno); }
+
+    const [[rows], [compAgrRows]] = await Promise.all([
+      pool.query(sql, params),
+      pool.query(sqlComp, paramsComp).catch(() => [[]]),
+    ]);
     const agrIds = Array.from(
-      new Set((rows || []).map((r) => Number(r.agrupamento_id)).filter(Boolean))
+      new Set([
+        ...(rows || []).map((r) => Number(r.agrupamento_id)),
+        ...(compAgrRows || []).map((c) => Number(c.agrupamento_id)),
+      ].filter(Boolean))
     );
     const turmasPorAgrMap = await carregarTurmasVinculadasMap(escola_id, agrIds);
 
-    // Índices agregados para consumo direto no frontend de modulação
+    // Índices agregados para consumo direto no frontend de modulação (incluindo Modo Híbrido Regular + Agrupamento)
     const porProfessor = {};
     const porProfDisc = {};
     const porProfTurno = {};
     const porProfDiscDetalhes = {};
     const turmasCobertasPorDisc = {};
+
+    for (const ca of compAgrRows || []) {
+      const did = Number(ca.disciplina_id);
+      const agrId = Number(ca.agrupamento_id);
+      if (!did || !agrId) continue;
+      const tIds = Array.from(turmasPorAgrMap.get(agrId) || []);
+      if (tIds.length > 0) {
+        if (!turmasCobertasPorDisc[did]) turmasCobertasPorDisc[did] = new Set();
+        tIds.forEach((tid) => turmasCobertasPorDisc[did].add(Number(tid)));
+      }
+    }
 
     const itensEnriquecidos = (rows || []).map((r) => {
       const pid = r.professor_id;
