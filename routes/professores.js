@@ -414,6 +414,143 @@ function normalizarProfessorRowSaida(row) {
   };
 }
 
+/**
+ * Consolida a carga semanal total do professor unindo `professor_vinculos` e `agrupamento_modulacao`:
+ * - Evita contagem dupla quando o gestor cadastrou o vínculo da disciplina E também modulou o professor
+ *   nos cards de Turmas de Agrupamento da mesma `(turno, disciplina_id)`: usa `max(vinculo, agrupamento)`.
+ * - Respeita semestralidade (`semestre = 1` vs `semestre = 2` vs `0 = Anual`), evitando somar 1º + 2º semestre
+ *   como se fossem simultâneos na mesma semana.
+ */
+export function calcularResumoCargaProfessor(vinculos = [], agrupamentosVinculos = []) {
+  const buckets = new Map();
+
+  const getBucket = (turnoRaw, discIdRaw, discNomeRaw) => {
+    const turnoKey = String(turnoRaw || "MATUTINO").trim().toUpperCase();
+    const discIdNum = Number(discIdRaw) || 0;
+    const discKey =
+      discIdNum > 0
+        ? `ID_${discIdNum}`
+        : `NM_${String(discNomeRaw || "SEM_DISC").trim().toUpperCase()}`;
+    const key = `${turnoKey}|${discKey}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        turno: turnoKey,
+        disciplina_id: discIdNum || null,
+        disciplina_nome: discNomeRaw || "—",
+        vincAnual: 0,
+        vincSem1: 0,
+        vincSem2: 0,
+        agrAnual: 0,
+        agrSem1: 0,
+        agrSem2: 0,
+        agrupamentosItens: [],
+      });
+    }
+    return buckets.get(key);
+  };
+
+  for (const v of Array.isArray(vinculos) ? vinculos : []) {
+    if (!v || String(v.vinculo_status || "ativo").toLowerCase() === "inativo") continue;
+    const aulas = Math.max(0, Number(v.aulas) || 0);
+    const sem = Number(v.semestre) || 0;
+    const b = getBucket(v.turno, v.disciplina_id, v.disciplina_nome);
+    if (sem === 1) b.vincSem1 += aulas;
+    else if (sem === 2) b.vincSem2 += aulas;
+    else b.vincAnual += aulas;
+  }
+
+  for (const ag of Array.isArray(agrupamentosVinculos) ? agrupamentosVinculos : []) {
+    if (!ag) continue;
+    const aulas = Math.max(0, Number(ag.aulas) || 0);
+    if (aulas <= 0) continue;
+    const sem = Number(ag.semestre) || 0;
+    const b = getBucket(ag.turno, ag.disciplina_id, ag.disciplina_nome);
+    if (sem === 1) b.agrSem1 += aulas;
+    else if (sem === 2) b.agrSem2 += aulas;
+    else b.agrAnual += aulas;
+    b.agrupamentosItens.push(ag);
+  }
+
+  let totalSem1 = 0;
+  let totalSem2 = 0;
+  let vinculosSem1 = 0;
+  let vinculosSem2 = 0;
+  let agrupamentosExtrasSem1 = 0;
+  let agrupamentosExtrasSem2 = 0;
+  let agrupamentosBrutoSem1 = 0;
+  let agrupamentosBrutoSem2 = 0;
+  const agrupamentosExtrasVisuais = [];
+
+  for (const b of buckets.values()) {
+    const v1 = b.vincAnual + b.vincSem1;
+    const v2 = b.vincAnual + b.vincSem2;
+    const a1 = b.agrAnual + b.agrSem1;
+    const a2 = b.agrAnual + b.agrSem2;
+
+    const ef1 = Math.max(v1, a1);
+    const ef2 = Math.max(v2, a2);
+    const ex1 = Math.max(0, a1 - v1);
+    const ex2 = Math.max(0, a2 - v2);
+
+    totalSem1 += ef1;
+    totalSem2 += ef2;
+    vinculosSem1 += v1;
+    vinculosSem2 += v2;
+    agrupamentosExtrasSem1 += ex1;
+    agrupamentosExtrasSem2 += ex2;
+    agrupamentosBrutoSem1 += a1;
+    agrupamentosBrutoSem2 += a2;
+
+    const temVinculoRegular = b.vincAnual + b.vincSem1 + b.vincSem2 > 0;
+    if (!temVinculoRegular && b.agrupamentosItens.length > 0) {
+      for (const item of b.agrupamentosItens) {
+        agrupamentosExtrasVisuais.push({
+          ...item,
+          aulas_exibicao: Number(item.aulas) || 0,
+          is_excedente_parcial: false,
+        });
+      }
+    } else if (temVinculoRegular && Math.max(ex1, ex2) > 0) {
+      const excedente = Math.max(ex1, ex2);
+      const ref = b.agrupamentosItens[0] || {};
+      agrupamentosExtrasVisuais.push({
+        turno: b.turno,
+        semestre: ref.semestre ?? 0,
+        disciplina_id: b.disciplina_id,
+        disciplina_nome: b.disciplina_nome,
+        aulas: excedente,
+        aulas_exibicao: excedente,
+        qtd_agrupamentos: b.agrupamentosItens.reduce(
+          (acc, x) => acc + (Number(x.qtd_agrupamentos) || 1),
+          0
+        ),
+        agrupamentos_nomes: b.agrupamentosItens
+          .map((x) => x.agrupamentos_nomes)
+          .filter(Boolean)
+          .join(", "),
+        is_excedente_parcial: true,
+      });
+    }
+  }
+
+  const cargaTotal = Math.max(totalSem1, totalSem2);
+  const cargaVinculos = Math.max(vinculosSem1, vinculosSem2);
+  const cargaAgrupamentosExtras = Math.max(agrupamentosExtrasSem1, agrupamentosExtrasSem2);
+  const cargaAgrupamentosBruta = Math.max(agrupamentosBrutoSem1, agrupamentosBrutoSem2);
+
+  return {
+    carga_total: cargaTotal,
+    carga_sem1: totalSem1,
+    carga_sem2: totalSem2,
+    carga_vinculos: cargaVinculos,
+    carga_agrupamentos_extras: cargaAgrupamentosExtras,
+    carga_agrupamentos_bruta: cargaAgrupamentosBruta,
+    semestres_distintos: totalSem1 !== totalSem2 && totalSem1 > 0 && totalSem2 > 0,
+    agrupamentos_extras_visuais: agrupamentosExtrasVisuais,
+  };
+}
+
 // ────────────────────────────────────────────────
 // GET: Listar professores (com disciplina, turma e escola)
 // - Retorna p.turno (campo da própria tabela)
@@ -564,23 +701,65 @@ router.get("/", verificarEscola, async (req, res) => {
       }
     }
 
-    // Busca vínculos de todos os professores no ano_letivo solicitado de uma vez (performance)
-    const profIds = rows.map(r => r.id);
-    let vinculosMap = {};
+    // Busca vínculos regulares e modulações em Turmas de Agrupamento do ano_letivo solicitado em lote
+    const profIds = rows.map((r) => r.id);
+    const vinculosMap = {};
+    const agrupamentosMap = {};
     if (profIds.length) {
       const ph = profIds.map(() => "?").join(",");
-      const [vinRows] = await pool.query(
-        `SELECT pv.id, pv.professor_id, pv.ano_letivo, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
-                d.nome AS disciplina_nome
-           FROM professor_vinculos pv
-           LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
-          WHERE pv.professor_id IN (${ph}) AND pv.escola_id = ? AND pv.ano_letivo = ?
-          ORDER BY pv.turno, pv.semestre, d.nome, pv.id`,
-        [...profIds, escola_id, anoFiltro]
-      ).catch(() => [[]]);
-      for (const v of vinRows) {
+      const [[vinRows], [agrRows]] = await Promise.all([
+        pool
+          .query(
+            `SELECT pv.id, pv.professor_id, pv.ano_letivo, pv.turno, pv.disciplina_id, pv.aulas, pv.semestre, pv.status AS vinculo_status,
+                    d.nome AS disciplina_nome
+               FROM professor_vinculos pv
+               LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
+              WHERE pv.professor_id IN (${ph}) AND pv.escola_id = ? AND pv.ano_letivo = ?
+              ORDER BY pv.turno, pv.semestre, d.nome, pv.id`,
+            [...profIds, escola_id, anoFiltro]
+          )
+          .catch(() => [[]]),
+        pool
+          .query(
+            `SELECT am.professor_id,
+                    g.turno,
+                    COALESCE(g.semestre, 0) AS semestre,
+                    am.disciplina_id,
+                    d.nome AS disciplina_nome,
+                    SUM(am.aulas) AS aulas,
+                    COUNT(DISTINCT g.id) AS qtd_agrupamentos,
+                    GROUP_CONCAT(CONCAT(g.nome, ' (', am.aulas, 'h)') ORDER BY g.nome SEPARATOR ', ') AS agrupamentos_nomes
+               FROM agrupamento_modulacao am
+               JOIN agrupamentos g ON g.id = am.agrupamento_id
+               LEFT JOIN disciplinas d ON d.id = am.disciplina_id
+              WHERE am.professor_id IN (${ph})
+                AND g.escola_id = ?
+                AND g.ano_letivo = ?
+                AND g.status <> 'ENCERRADO'
+              GROUP BY am.professor_id, g.turno, COALESCE(g.semestre, 0), am.disciplina_id, d.nome
+              ORDER BY g.turno, COALESCE(g.semestre, 0), d.nome`,
+            [...profIds, escola_id, anoFiltro]
+          )
+          .catch(() => [[]]),
+      ]);
+
+      for (const v of vinRows || []) {
         if (!vinculosMap[v.professor_id]) vinculosMap[v.professor_id] = [];
         vinculosMap[v.professor_id].push(v);
+      }
+
+      for (const ag of agrRows || []) {
+        if (!agrupamentosMap[ag.professor_id]) agrupamentosMap[ag.professor_id] = [];
+        agrupamentosMap[ag.professor_id].push({
+          professor_id: Number(ag.professor_id),
+          turno: ag.turno,
+          semestre: Number(ag.semestre) || 0,
+          disciplina_id: Number(ag.disciplina_id) || null,
+          disciplina_nome: ag.disciplina_nome || "Agrupamento",
+          aulas: Number(ag.aulas) || 0,
+          qtd_agrupamentos: Number(ag.qtd_agrupamentos) || 1,
+          agrupamentos_nomes: ag.agrupamentos_nomes || "",
+        });
       }
 
       // Fallback legado somente para o ano letivo vigente/anterior (jamais projeta legado em ano futuro antes da clonagem)
@@ -601,10 +780,18 @@ router.get("/", verificarEscola, async (req, res) => {
       }
     }
 
-    const result = rows.map(p => ({
-      ...normalizarProfessorRowSaida(p),
-      vinculos: vinculosMap[p.id] || []
-    }));
+    const result = rows.map((p) => {
+      const vincList = vinculosMap[p.id] || [];
+      const agrList = agrupamentosMap[p.id] || [];
+      const resumoCarga = calcularResumoCargaProfessor(vincList, agrList);
+      return {
+        ...normalizarProfessorRowSaida(p),
+        vinculos: vincList,
+        agrupamentos_vinculos: agrList,
+        carga_total: resumoCarga.carga_total,
+        resumo_carga: resumoCarga,
+      };
+    });
 
     res.json(result);
   } catch (err) {
