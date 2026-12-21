@@ -66,6 +66,21 @@ function hidratarPreferenciaRegistro(row, defaults = {}) {
   const autorizar_dupla_recreio =
     modo_aulas_duplas === "obrigatorio" ? Boolean(regrasObj.autorizar_dupla_recreio) : false;
 
+  const folga_pares_obrigatorios =
+    modo_aulas_duplas === "obrigatorio" ? Math.max(0, Number(regrasObj.folga_pares_obrigatorios || 0) || 0) : 0;
+  const turmas_folga_dupla =
+    modo_aulas_duplas === "obrigatorio" && Array.isArray(regrasObj.turmas_folga_dupla)
+      ? regrasObj.turmas_folga_dupla.map(Number).filter((x) => x > 0)
+      : [];
+  const max_duplas_recreio =
+    modo_aulas_duplas === "obrigatorio" && autorizar_dupla_recreio
+      ? Math.max(0, Number(regrasObj.max_duplas_recreio || 0) || 0)
+      : 0;
+  const turmas_dupla_recreio =
+    modo_aulas_duplas === "obrigatorio" && autorizar_dupla_recreio && Array.isArray(regrasObj.turmas_dupla_recreio)
+      ? regrasObj.turmas_dupla_recreio.map(Number).filter((x) => x > 0)
+      : [];
+
   const prefere_aula_unica = modo_aulas_duplas === "simples" ? 1 : 0;
   const prefere_aula_dupla =
     row?.prefere_aula_dupla !== undefined && !MODOS_DUPLAS_VALIDOS.has(modoJson) && !prefere_aula_unica
@@ -80,6 +95,10 @@ function hidratarPreferenciaRegistro(row, defaults = {}) {
     turno: norm(row?.turno ?? defaults.turno ?? ""),
     modo_aulas_duplas,
     autorizar_dupla_recreio,
+    folga_pares_obrigatorios,
+    turmas_folga_dupla,
+    max_duplas_recreio,
+    turmas_dupla_recreio,
     prefere_aula_dupla,
     prefere_aula_unica,
     evitar_janela_interna: Number(row?.evitar_janela_interna ? 1 : 0),
@@ -92,16 +111,30 @@ function hidratarPreferenciaRegistro(row, defaults = {}) {
       ...regrasObj,
       modo_aulas_duplas,
       autorizar_dupla_recreio,
+      folga_pares_obrigatorios,
+      turmas_folga_dupla,
+      max_duplas_recreio,
+      turmas_dupla_recreio,
     },
   };
 }
 
 function mesclarPreferenciaNaoDestrutiva(existingRow, patchBody = {}) {
   const existingRegras = parseSafeJsonObj(existingRow?.regras_json);
-  const incomingRegras =
+  const incomingRegrasObj =
     patchBody.regras_json && typeof patchBody.regras_json === "object" && !Array.isArray(patchBody.regras_json)
       ? patchBody.regras_json
       : {};
+  const incomingRegrasPatch =
+    patchBody.regras_json_patch &&
+    typeof patchBody.regras_json_patch === "object" &&
+    !Array.isArray(patchBody.regras_json_patch)
+      ? patchBody.regras_json_patch
+      : {};
+  const incomingRegras = {
+    ...incomingRegrasObj,
+    ...incomingRegrasPatch,
+  };
 
   const mergedRegras = {
     ...existingRegras,
@@ -136,6 +169,56 @@ function mesclarPreferenciaNaoDestrutiva(existingRow, patchBody = {}) {
       autorizar_dupla_recreio = Boolean(incomingRegras.autorizar_dupla_recreio);
     } else {
       autorizar_dupla_recreio = Boolean(existingRegras.autorizar_dupla_recreio);
+    }
+  }
+
+  // Micro-cotas cirúrgicas por dupla individual (Plano v3.0):
+  // preserva valores existentes exceto quando sobrescritos, limpados em lote ou quando o modo deixa de ser 'obrigatorio'
+  if (patchBody.limpar_micro_excecoes || modo_aulas_duplas !== "obrigatorio") {
+    mergedRegras.folga_pares_obrigatorios = 0;
+    mergedRegras.turmas_folga_dupla = [];
+    mergedRegras.max_duplas_recreio = 0;
+    mergedRegras.turmas_dupla_recreio = [];
+  } else {
+    if (patchBody.folga_pares_obrigatorios !== undefined || incomingRegras.folga_pares_obrigatorios !== undefined) {
+      mergedRegras.folga_pares_obrigatorios = Math.max(
+        0,
+        Number(patchBody.folga_pares_obrigatorios ?? incomingRegras.folga_pares_obrigatorios ?? 0) || 0
+      );
+    } else {
+      mergedRegras.folga_pares_obrigatorios = Math.max(0, Number(existingRegras.folga_pares_obrigatorios || 0) || 0);
+    }
+
+    if (patchBody.turmas_folga_dupla !== undefined || incomingRegras.turmas_folga_dupla !== undefined) {
+      const rawArr = patchBody.turmas_folga_dupla ?? incomingRegras.turmas_folga_dupla;
+      mergedRegras.turmas_folga_dupla = Array.isArray(rawArr) ? rawArr.map(Number).filter((x) => x > 0) : [];
+    } else {
+      mergedRegras.turmas_folga_dupla = Array.isArray(existingRegras.turmas_folga_dupla)
+        ? existingRegras.turmas_folga_dupla.map(Number).filter((x) => x > 0)
+        : [];
+    }
+
+    if (!autorizar_dupla_recreio) {
+      mergedRegras.max_duplas_recreio = 0;
+      mergedRegras.turmas_dupla_recreio = [];
+    } else {
+      if (patchBody.max_duplas_recreio !== undefined || incomingRegras.max_duplas_recreio !== undefined) {
+        mergedRegras.max_duplas_recreio = Math.max(
+          0,
+          Number(patchBody.max_duplas_recreio ?? incomingRegras.max_duplas_recreio ?? 0) || 0
+        );
+      } else {
+        mergedRegras.max_duplas_recreio = Math.max(0, Number(existingRegras.max_duplas_recreio || 0) || 0);
+      }
+
+      if (patchBody.turmas_dupla_recreio !== undefined || incomingRegras.turmas_dupla_recreio !== undefined) {
+        const rawRec = patchBody.turmas_dupla_recreio ?? incomingRegras.turmas_dupla_recreio;
+        mergedRegras.turmas_dupla_recreio = Array.isArray(rawRec) ? rawRec.map(Number).filter((x) => x > 0) : [];
+      } else {
+        mergedRegras.turmas_dupla_recreio = Array.isArray(existingRegras.turmas_dupla_recreio)
+          ? existingRegras.turmas_dupla_recreio.map(Number).filter((x) => x > 0)
+          : [];
+      }
     }
   }
 
@@ -385,6 +468,7 @@ router.post("/lote", async (req, res) => {
         if (pId > 0) {
           patchPorProf.set(pId, {
             modo_aulas_duplas: body.modo_aulas_duplas,
+            limpar_micro_excecoes: body.limpar_micro_excecoes !== false,
             ...(body.autorizar_dupla_recreio !== undefined
               ? { autorizar_dupla_recreio: body.autorizar_dupla_recreio }
               : {}),
