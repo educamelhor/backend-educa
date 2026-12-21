@@ -7340,9 +7340,262 @@ function solverWorkerBootstrap(workerScope) {
       }
     }
 
+    // 6) Auditoria Matemática Exata de Aulas Duplas Obrigatórias por Professor (🔒 Obrigatório & Teorema 3+3 do Recreio + Pivôs #2/#5)
+    const bloqueiosDuplasObrigatorias = [];
+    const pairGovAudit = buildPairGovernanceIndex(rawRegrasGerais, turno, periodosPorDia);
+    const prefsAudit = payload?.preferencias || null;
+
+    const poloPairsAuditSet = new Set();
+    const hardPolo2hPairsByTurma = new Map();
+    for (const b of blocosSimultaneos) {
+      if (b.modo === "soft") continue;
+      const syncPairs = Math.floor(toInt(b.aulas_sincronizadas, 0) / 2);
+      for (const it of b.demandas || []) {
+        poloPairsAuditSet.add(`${it.turma_id}|${it.disciplina_id}`);
+        if (syncPairs > 0) {
+          hardPolo2hPairsByTurma.set(
+            Number(it.turma_id),
+            (hardPolo2hPairsByTurma.get(Number(it.turma_id)) || 0) + syncPairs
+          );
+        }
+      }
+    }
+
+    const paresObrigPorProf = new Map();
+    const demsObrigPorTurma = new Map();
+    for (const d of demandasNorm) {
+      if (Array.isArray(d.co_professores) && d.co_professores.length > 0) continue;
+      if (poloPairsAuditSet.has(`${d.turma_id}|${d.disciplina_id}`)) continue;
+      if (getModoAulasDuplasProfessor(prefsAudit, d.professor_id, rawRegrasGerais) !== "obrigatorio") continue;
+      const nPares = Math.floor((d.aulas_semanais || 0) / 2);
+      if (nPares <= 0) continue;
+      const pId = Number(d.professor_id);
+      const tId = Number(d.turma_id);
+      paresObrigPorProf.set(pId, (paresObrigPorProf.get(pId) || 0) + nPares);
+      if (!demsObrigPorTurma.has(tId)) demsObrigPorTurma.set(tId, []);
+      demsObrigPorTurma.get(tId).push({ professor_id: pId, disciplina_id: Number(d.disciplina_id), pares: nPares });
+    }
+
+    // 6A) Déficit Individual de Janelas Duplas Disjuntas (2h) do Professor na Semana
+    for (const [pId, paresExigidos] of paresObrigPorProf.entries()) {
+      let janelasAtuais = 0;
+      let janelasComRecreio = 0;
+
+      for (const dia of diasList) {
+        const tetoCpf =
+          dispoIdx?._interturno?.ativo &&
+          dispoIdx?._interturno?.maxAulasDiaModo === "hard" &&
+          dispoIdx?._interturno?.maxAulasDiaCpf > 0
+            ? Math.max(0, dispoIdx._interturno.maxAulasDiaCpf - (dispoIdx._interturno.cargaOutrosPorDia.get(`${pId}|${dia}`) || 0))
+            : periodosPorDia;
+        const maxPairsByCpf = Math.floor(tetoCpf / 2);
+
+        let capDiaAtual = 0;
+        let p = 1;
+        while (p < periodosPorDia) {
+          if (
+            professorPode(dispoIdx, pId, dia, p) &&
+            professorPode(dispoIdx, pId, dia, p + 1) &&
+            !isPairBlockedForProf(pairGovAudit, p, prefsAudit, pId, rawRegrasGerais)
+          ) {
+            capDiaAtual++;
+            p += 2;
+          } else {
+            p += 1;
+          }
+        }
+        janelasAtuais += Math.min(capDiaAtual, maxPairsByCpf);
+
+        let capDiaComRec = 0;
+        let q = 1;
+        while (q < periodosPorDia) {
+          const qInfo = pairGovAudit.getPairInfo(q);
+          const blockedEvenWithRecreio = pairGovAudit.isPairBlocked(q) && !qInfo?.cortaRecreio;
+          if (
+            !blockedEvenWithRecreio &&
+            professorPode(dispoIdx, pId, dia, q) &&
+            professorPode(dispoIdx, pId, dia, q + 1)
+          ) {
+            capDiaComRec++;
+            q += 2;
+          } else {
+            q += 1;
+          }
+        }
+        janelasComRecreio += Math.min(capDiaComRec, maxPairsByCpf);
+      }
+
+      if (paresExigidos > janelasAtuais) {
+        bloqueiosDuplasObrigatorias.push({
+          tipo: "DEFICIT_JANELAS_DUPLAS_PROFESSOR",
+          professor_id: pId,
+          pares_exigidos: paresExigidos,
+          janelas_duplas_atuais: janelasAtuais,
+          janelas_duplas_com_recreio: janelasComRecreio,
+          deficit_pares: paresExigidos - janelasAtuais,
+          resolve_com_recreio: janelasComRecreio >= paresExigidos,
+          autoriza_recreio_atual: professorAutorizaDuplaRecreio(prefsAudit, pId, rawRegrasGerais),
+          recreio_inicio: pairGovAudit.intAfter,
+          recreio_fim: pairGovAudit.intAfter > 0 ? pairGovAudit.intAfter + 1 : 0,
+        });
+      }
+    }
+
+    // 6B) Saturação Semanal de Pares 2h Obrigatórios na Mesma Turma (ex.: > 10 pares sem recreio num turno 3+3)
+    let capDiaTurmaSemRecreio = 0;
+    {
+      let p = 1;
+      while (p < periodosPorDia) {
+        if (!pairGovAudit.isPairBlocked(p)) {
+          capDiaTurmaSemRecreio++;
+          p += 2;
+        } else {
+          p += 1;
+        }
+      }
+    }
+    let capDiaTurmaComRecreio = 0;
+    {
+      let p = 1;
+      while (p < periodosPorDia) {
+        const pInfo = pairGovAudit.getPairInfo(p);
+        const blockedNonRec = pairGovAudit.isPairBlocked(p) && !pInfo?.cortaRecreio;
+        if (!blockedNonRec) {
+          capDiaTurmaComRecreio++;
+          p += 2;
+        } else {
+          p += 1;
+        }
+      }
+    }
+    const capSemanaTurmaSemRecreio = capDiaTurmaSemRecreio * diasList.length;
+    const capSemanaTurmaComRecreio = capDiaTurmaComRecreio * diasList.length;
+    const ganhoMaxRecreioSemanaTurma = Math.max(0, capSemanaTurmaComRecreio - capSemanaTurmaSemRecreio);
+
+    for (const tId of activeTurmas) {
+      const listaObrigT = demsObrigPorTurma.get(tId) || [];
+      const paresPoloT = hardPolo2hPairsByTurma.get(tId) || 0;
+      const paresObrigTurma = listaObrigT.reduce((acc, x) => acc + x.pares, 0) + paresPoloT;
+      if (paresObrigTurma <= capSemanaTurmaSemRecreio) continue;
+
+      let paresComRecreioAutT = 0;
+      const candidatosRecreioT = [];
+      for (const item of listaObrigT) {
+        if (professorAutorizaDuplaRecreio(prefsAudit, item.professor_id, rawRegrasGerais)) {
+          paresComRecreioAutT += item.pares;
+        } else if (!candidatosRecreioT.includes(item.professor_id)) {
+          candidatosRecreioT.push(item.professor_id);
+        }
+      }
+
+      const capEfetivaT = capSemanaTurmaSemRecreio + Math.min(ganhoMaxRecreioSemanaTurma, paresComRecreioAutT);
+      if (paresObrigTurma > capEfetivaT) {
+        bloqueiosDuplasObrigatorias.push({
+          tipo: "SATURACAO_PARES_TURMA_SEMANA",
+          turma_id: tId,
+          pares_obrigatorios_exigidos: paresObrigTurma,
+          capacidade_atual_pares: capEfetivaT,
+          capacidade_max_com_recreio: capSemanaTurmaComRecreio,
+          deficit_pares: paresObrigTurma - capEfetivaT,
+          resolve_com_recreio: paresObrigTurma <= capSemanaTurmaComRecreio && candidatosRecreioT.length > 0,
+          professores_candidatos_recreio: candidatosRecreioT,
+          professores_obrigatorios_turma: uniq(listaObrigT.map(x => x.professor_id)),
+          recreio_inicio: pairGovAudit.intAfter,
+          recreio_fim: pairGovAudit.intAfter > 0 ? pairGovAudit.intAfter + 1 : 0,
+        });
+      }
+    }
+
+    // 6C) Teorema da Congestão dos Horários Pivôs (#2 e #5 em turnos 3+3):
+    // Em todo segmento contíguo de até 3 aulas sem atravessar o recreio (ex.: [1,2,3] e [4,5,6]),
+    // qualquer dupla 2h ocupa obrigatoriamente o horário central do segmento (#2 ou #5).
+    if (paresObrigPorProf.size > 0 && activeTurmas.length >= 2) {
+      const segments = [];
+      let segStart = 1;
+      for (let p = 1; p < periodosPorDia; p++) {
+        if (pairGovAudit.isPairBlocked(p)) {
+          segments.push([segStart, p]);
+          segStart = p + 1;
+        }
+      }
+      segments.push([segStart, periodosPorDia]);
+
+      const allSegsAtMost3 = segments.every(([a, b]) => b - a + 1 <= 3);
+      if (allSegsAtMost3) {
+        const pivotSet = new Set();
+        for (const [a, b] of segments) {
+          const len = b - a + 1;
+          if (len === 2 || len === 3) {
+            pivotSet.add(b - 1);
+          }
+        }
+
+        if (pivotSet.size > 0) {
+          const totalPivotCellsShift = activeTurmas.length * diasList.length * pivotSet.size;
+          const totalObrigPairsShift =
+            Array.from(paresObrigPorProf.values()).reduce((acc, v) => acc + v, 0) +
+            Array.from(hardPolo2hPairsByTurma.values()).reduce((acc, v) => acc + v, 0);
+
+          let maxRecreioEscapeShift = 0;
+          if (
+            pairGovAudit.bloquearRecreio &&
+            pairGovAudit.intAfter > 0 &&
+            pairGovAudit.intAfter < periodosPorDia
+          ) {
+            for (const [pId, nP] of paresObrigPorProf.entries()) {
+              if (professorAutorizaDuplaRecreio(prefsAudit, pId, rawRegrasGerais)) {
+                maxRecreioEscapeShift += nP;
+              }
+            }
+            maxRecreioEscapeShift = Math.min(maxRecreioEscapeShift, activeTurmas.length * diasList.length);
+          }
+
+          const minNonRecreioMandatoryPairs = Math.max(0, totalObrigPairsShift - maxRecreioEscapeShift);
+          let totalForcedPivotLessons = 0;
+          const profsAltaCargaAfetados = [];
+
+          for (const [pId, exigida] of exigidaPorProf.entries()) {
+            const paresObProf = paresObrigPorProf.get(pId) || 0;
+            const nonPairLessons = Math.max(0, exigida - paresObProf * 2);
+            if (nonPairLessons <= 0) continue;
+
+            let availOutsidePivots = 0;
+            for (const dia of diasList) {
+              for (let per = 1; per <= periodosPorDia; per++) {
+                if (pivotSet.has(per)) continue;
+                if (professorPode(dispoIdx, pId, dia, per)) availOutsidePivots++;
+              }
+            }
+            const forcedOnPivots = Math.max(0, nonPairLessons - availOutsidePivots);
+            if (forcedOnPivots > 0) {
+              totalForcedPivotLessons += forcedOnPivots;
+              profsAltaCargaAfetados.push(pId);
+            }
+          }
+
+          if (minNonRecreioMandatoryPairs + totalForcedPivotLessons > totalPivotCellsShift) {
+            bloqueiosDuplasObrigatorias.push({
+              tipo: "CONGESTAO_PIVOS_DUPLAS_TURNO",
+              horarios_pivos: Array.from(pivotSet).sort((a, b) => a - b),
+              total_celulas_pivo: totalPivotCellsShift,
+              pares_obrigatorios_sem_recreio: minNonRecreioMandatoryPairs,
+              aulas_avulsas_forcadas_nos_pivos: totalForcedPivotLessons,
+              deficit_pivos: minNonRecreioMandatoryPairs + totalForcedPivotLessons - totalPivotCellsShift,
+              professores_obrigatorios: Array.from(paresObrigPorProf.keys()),
+              professores_alta_carga_afetados: profsAltaCargaAfetados,
+              recreio_inicio: pairGovAudit.intAfter,
+              recreio_fim: pairGovAudit.intAfter > 0 ? pairGovAudit.intAfter + 1 : 0,
+            });
+          }
+        }
+      }
+    }
+
     return {
       possui_bloqueio_hard: impossibilidadesHard.length > 0,
       impossibilidades_hard: impossibilidadesHard,
+      possui_bloqueio_duplas_obrigatorias: bloqueiosDuplasObrigatorias.length > 0,
+      bloqueios_duplas_obrigatorias: bloqueiosDuplasObrigatorias,
       bloqueios_pedagogicos: bloqueiosPedagogicos,
     };
   }
@@ -7585,11 +7838,274 @@ function solverWorkerBootstrap(workerScope) {
     }
 
     let fechou100Pedagogico = false;
+    let fechou100RecreioCirurgico = false;
     let melhorParcial = null;
+
+    // Mapa auxiliar de nomes dos professores para rótulos cirúrgicos claros
+    const profNameLookup = new Map();
+    if (payload?._nomes_professores && typeof payload._nomes_professores === "object") {
+      for (const [k, v] of Object.entries(payload._nomes_professores)) {
+        if (v) profNameLookup.set(toInt(k, 0), String(v));
+      }
+    }
+    for (const p of Array.isArray(payload?.professores) ? payload.professores : []) {
+      const pid = toInt(p?.id ?? p?.professor_id, 0);
+      if (pid && !profNameLookup.has(pid)) {
+        profNameLookup.set(pid, String(p.apelido || p.nome || `Prof. ${pid}`));
+      }
+    }
+    for (const m of Array.isArray(payload?.modulacao) ? payload.modulacao : []) {
+      const pid = toInt(m?.professor_id, 0);
+      if (pid && m?.professor_nome && !profNameLookup.has(pid)) {
+        profNameLookup.set(pid, String(m.professor_nome));
+      }
+    }
+    const formatProfList = (ids) => {
+      const names = ids.map((id) => profNameLookup.get(Number(id)) || `Prof. ${id}`);
+      if (names.length <= 3) return names.join(", ");
+      return `${names.slice(0, 3).join(", ")} (+${names.length - 3})`;
+    };
+
+    function clonePayloadWithTeacherPrefs(patchItems) {
+      const basePrefs =
+        payload?.preferencias instanceof Map
+          ? Object.fromEntries(payload.preferencias.entries())
+          : { ...(payload?.preferencias || {}) };
+      const nextPrefs = { ...basePrefs };
+      for (const it of patchItems) {
+        const pId = toInt(it.professor_id, 0);
+        if (!pId) continue;
+        const prev = nextPrefs[pId] || nextPrefs[String(pId)] || {};
+        const modo = it.modo_aulas_duplas;
+        const autRec = modo === "obrigatorio" ? Boolean(it.autorizar_dupla_recreio) : false;
+        nextPrefs[pId] = {
+          ...prev,
+          modo_aulas_duplas: modo,
+          obrigatorio_aula_dupla: modo === "obrigatorio",
+          prefere_aula_dupla: modo !== "simples",
+          prefere_aula_unica: modo === "simples",
+          autorizar_dupla_recreio: autRec,
+          regras_json: {
+            ...(prev?.regras_json || {}),
+            modo_aulas_duplas: modo,
+            autorizar_dupla_recreio: autRec,
+          },
+        };
+      }
+      return {
+        ...payload,
+        preferencias: nextPrefs,
+      };
+    }
+
+    const pairGovDiag = buildPairGovernanceIndex(rgOrig, turnoKey, periodosPorDia);
+    const demandasDiag = normalizeDemandas(payload);
+    const obrigProfsSet = new Set();
+    const obrigPairsCountMap = new Map();
+    const profTurmasDiagMap = new Map();
+    for (const d of demandasDiag) {
+      const pId = Number(d.professor_id);
+      if (!profTurmasDiagMap.has(pId)) profTurmasDiagMap.set(pId, new Set());
+      profTurmasDiagMap.get(pId).add(Number(d.turma_id));
+      if (getModoAulasDuplasProfessor(payload?.preferencias, pId, rgOrig) === "obrigatorio") {
+        obrigProfsSet.add(pId);
+        obrigPairsCountMap.set(pId, (obrigPairsCountMap.get(pId) || 0) + Math.floor((d.aulas_semanais || 0) / 2));
+      }
+    }
+
+    // ── PROBES CIRÚRGICOS POR PROFESSOR (OPÇÃO A: Autorizar Recreio | OPÇÃO B: Obrigatório -> Prioridade) ──
+    if (!auditoria.possui_bloqueio_hard && obrigProfsSet.size > 0 && baseNaoAloc > 0) {
+      const detailedNa = baseResult?.diagnostico?.nao_alocadas_detalhado || baseResult?.nao_alocadas || [];
+      const turmasComPendencia = new Set(detailedNa.map((x) => Number(x.turma_id)));
+      for (const b of auditoria.bloqueios_duplas_obrigatorias || []) {
+        if (b.turma_id) turmasComPendencia.add(Number(b.turma_id));
+      }
+      const profsDeficitJanelas = new Set(
+        (auditoria.bloqueios_duplas_obrigatorias || [])
+          .filter((b) => b.tipo === "DEFICIT_JANELAS_DUPLAS_PROFESSOR" && b.professor_id)
+          .map((b) => Number(b.professor_id))
+      );
+
+      const rankedObrigProfs = Array.from(obrigProfsSet).sort((a, b) => {
+        const scoreProf = (pId) => {
+          let sc = 0;
+          for (const na of detailedNa) {
+            if (Number(na.professor_id) === pId) {
+              sc += na.motivo === "IMPOSSIVEL_DUPLA_OBRIGATORIA_SEM_RECREIO" ? 220 : 120;
+            }
+          }
+          if (profsDeficitJanelas.has(pId)) sc += 95;
+          for (const tId of profTurmasDiagMap.get(pId) || []) {
+            if (turmasComPendencia.has(tId)) sc += 18;
+          }
+          sc += obrigPairsCountMap.get(pId) || 0;
+          return sc;
+        };
+        return scoreProf(b) - scoreProf(a);
+      });
+
+      const isRes100 = (r) =>
+        Boolean(
+          r &&
+            toInt(r.metrics?.aulas_nao_alocadas, 999) === 0 &&
+            toInt(r.metrics?.pares_obrigatorios_faltantes, 999) === 0 &&
+            toInt(r.metrics?.duplas_obrigatorias_prof_faltantes, 999) === 0
+        );
+
+      // Algoritmo Monotônico Top-Down + Poda Reversa:
+      // 1 probe (~30ms) testa se flexibilizar o grupo elegível fecha 100%; se fechar, poda reversa encontra o menor subconjunto irreduzível de professores!
+      const findMinimalTeacherSubset = (eligibleList, buildPatchItem, maxPruneBudgetMs = 460) => {
+        if (eligibleList.length === 0) return null;
+        const fullRes = runProbeMultiStart(
+          clonePayloadWithTeacherPrefs(eligibleList.map(buildPatchItem)),
+          7,
+          360
+        );
+        if (!fullRes) return null;
+
+        if (!isRes100(fullRes)) {
+          const naoAlocF = toInt(fullRes.metrics?.aulas_nao_alocadas, 9999);
+          if (naoAlocF < baseNaoAloc) {
+            return { fecha_100: false, subset: eligibleList, res: fullRes };
+          }
+          return null;
+        }
+
+        if (eligibleList.length === 1) {
+          return { fecha_100: true, subset: eligibleList, res: fullRes };
+        }
+
+        // Atalho rápido: testa se apenas o 1º professor gargalo sozinho já fecha 100%
+        const top1 = [eligibleList[0]];
+        const resTop1 = runProbeMultiStart(
+          clonePayloadWithTeacherPrefs(top1.map(buildPatchItem)),
+          6,
+          260
+        );
+        if (isRes100(resTop1)) {
+          return { fecha_100: true, subset: top1, res: resTop1 };
+        }
+
+        // Poda reversa do menos crítico para o mais crítico para isolar o subconjunto mínimo exato
+        let activeSubset = [...eligibleList];
+        let bestRes = fullRes;
+        const tStartPrune = Date.now();
+        for (let i = eligibleList.length - 1; i >= 0; i--) {
+          if (activeSubset.length <= 1) break;
+          if (Date.now() - tStartPrune >= maxPruneBudgetMs) break;
+          const candidateWithoutI = activeSubset.filter((id) => id !== eligibleList[i]);
+          const resTry = runProbeMultiStart(
+            clonePayloadWithTeacherPrefs(candidateWithoutI.map(buildPatchItem)),
+            5,
+            210
+          );
+          if (isRes100(resTry)) {
+            activeSubset = candidateWithoutI;
+            bestRes = resTry;
+          }
+        }
+        return { fecha_100: true, subset: activeSubset, res: bestRes };
+      };
+
+      // OPÇÃO A: Autorizar aula dupla separada pelo intervalo APENAS para o(s) professor(es) gargalo
+      if (bloquearRecreioAtivo && pairGovDiag.intAfter > 0 && pairGovDiag.intAfter < periodosPorDia) {
+        const eligRecreio = rankedObrigProfs.filter(
+          (pId) => !professorAutorizaDuplaRecreio(payload?.preferencias, pId, rgOrig)
+        );
+        const foundA = findMinimalTeacherSubset(
+          eligRecreio,
+          (pId) => ({ professor_id: pId, modo_aulas_duplas: "obrigatorio", autorizar_dupla_recreio: true }),
+          440
+        );
+        if (foundA) {
+          const patchPrefsA = foundA.subset.map((pId) => ({
+            professor_id: pId,
+            modo_aulas_duplas: "obrigatorio",
+            autorizar_dupla_recreio: true,
+          }));
+          const nomesA = formatProfList(foundA.subset);
+          const recLabel = `#${pairGovDiag.intAfter}–#${pairGovDiag.intAfter + 1}`;
+          const solA = {
+            id: "autorizar_recreio_professores_cirurgico",
+            acao_professor_tipo: "autorizar_recreio_prof",
+            professores_ids: foundA.subset,
+            patch_preferencias_professores: patchPrefsA,
+            patch_regras_gerais: {},
+            ignorar_fixos: false,
+            titulo:
+              foundA.subset.length === 1
+                ? `☕ Autorizar aula dupla separada pelo intervalo (${recLabel}) apenas para ${nomesA}`
+                : `☕ Autorizar aula dupla separada pelo intervalo (${recLabel}) para ${foundA.subset.length} professores (${nomesA})`,
+            descricao: `Mantém 100% das aulas duplas obrigatórias (🔒) e utiliza o intervalo (${recLabel}) somente em último caso (${foundA.res.metrics?.duplas_recreio_autorizadas || 0} dupla(s) no intervalo).`,
+            fecha_100: foundA.fecha_100,
+            alocadas: toInt(foundA.res.metrics?.aulas_alocadas, 0),
+            nao_alocadas: toInt(foundA.res.metrics?.aulas_nao_alocadas, 0),
+            ganho_aulas: baseNaoAloc - toInt(foundA.res.metrics?.aulas_nao_alocadas, 0),
+            demanda: demandaTotal,
+            cobertura: foundA.res.metrics?.cobertura_percentual || 100,
+            pares_geminados: foundA.res.metrics?.pares_geminados || 0,
+            duplas_recreio_autorizadas: foundA.res.metrics?.duplas_recreio_autorizadas || 0,
+            resultado_pronto: foundA.res,
+          };
+          if (foundA.fecha_100) {
+            fechou100Pedagogico = true;
+            fechou100RecreioCirurgico = true;
+            solucoesComprovadas.push(solA);
+          } else if (!melhorParcial || solA.alocadas > melhorParcial.alocadas) {
+            melhorParcial = solA;
+          }
+        }
+      }
+
+      // OPÇÃO B: Converter APENAS o(s) professor(es) gargalo de 🔒 Obrigatório para ⭐ Prioridade (mantendo recreio blindado!)
+      const foundB = findMinimalTeacherSubset(
+        rankedObrigProfs,
+        (pId) => ({ professor_id: pId, modo_aulas_duplas: "prioritario", autorizar_dupla_recreio: false }),
+        460
+      );
+      if (foundB) {
+        const patchPrefsB = foundB.subset.map((pId) => ({
+          professor_id: pId,
+          modo_aulas_duplas: "prioritario",
+          autorizar_dupla_recreio: false,
+        }));
+        const nomesB = formatProfList(foundB.subset);
+        const mantidosCount = Math.max(0, obrigProfsSet.size - foundB.subset.length);
+        const solB = {
+          id: "relaxar_obrigatorio_professores_cirurgico",
+          acao_professor_tipo: "relaxar_obrigatorio_prof",
+          professores_ids: foundB.subset,
+          patch_preferencias_professores: patchPrefsB,
+          patch_regras_gerais: {},
+          ignorar_fixos: false,
+          titulo:
+            foundB.subset.length === 1
+              ? `⭐ Mudar apenas ${nomesB} de 🔒 Obrigatório para ⭐ Prioridade Aulas Duplas`
+              : `⭐ Mudar ${foundB.subset.length} professores (${nomesB}) de 🔒 Obrigatório para ⭐ Prioridade`,
+          descricao: `Mantém o intervalo 100% blindado (0 duplas cortadas pelo recreio)${mantidosCount > 0 ? ` e preserva 🔒 Obrigatório intacto nos outros ${mantidosCount} professor(es)` : ""}, flexibilizando apenas onde era matematicamente impossível.`,
+          fecha_100: foundB.fecha_100,
+          alocadas: toInt(foundB.res.metrics?.aulas_alocadas, 0),
+          nao_alocadas: toInt(foundB.res.metrics?.aulas_nao_alocadas, 0),
+          ganho_aulas: baseNaoAloc - toInt(foundB.res.metrics?.aulas_nao_alocadas, 0),
+          demanda: demandaTotal,
+          cobertura: foundB.res.metrics?.cobertura_percentual || 100,
+          pares_geminados: foundB.res.metrics?.pares_geminados || 0,
+          duplas_recreio_autorizadas: foundB.res.metrics?.duplas_recreio_autorizadas || 0,
+          resultado_pronto: foundB.res,
+        };
+        if (foundB.fecha_100) {
+          fechou100Pedagogico = true;
+          solucoesComprovadas.push(solB);
+        } else if (!melhorParcial || solB.alocadas > melhorParcial.alocadas) {
+          melhorParcial = solB;
+        }
+      }
+    }
 
     if (!auditoria.possui_bloqueio_hard) {
       for (const cand of candidatos) {
         if (cand.id === "combo_pedagogico_completo" && fechou100Pedagogico) continue;
+        if (cand.id === "permitir_dupla_recreio" && fechou100RecreioCirurgico) continue;
         const probePl = clonePayloadWithRegras(
           cand.patch_regras_gerais,
           cand.ignorar_fixos ? { slots_fixos: [] } : {}
@@ -7598,7 +8114,9 @@ function solverWorkerBootstrap(workerScope) {
         if (!resCand) continue;
 
         const naoAlocCand = toInt(resCand.metrics?.aulas_nao_alocadas, 0);
-        const obrigFaltCand = toInt(resCand.metrics?.pares_obrigatorios_faltantes, 0);
+        const obrigFaltCand =
+          toInt(resCand.metrics?.pares_obrigatorios_faltantes, 0) +
+          toInt(resCand.metrics?.duplas_obrigatorias_prof_faltantes, 0);
         const alocCand = toInt(resCand.metrics?.aulas_alocadas, 0);
         const fecha100 = naoAlocCand === 0 && obrigFaltCand === 0;
         const melhoraReal =

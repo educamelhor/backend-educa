@@ -410,31 +410,45 @@ async function assembleEnrichedSolverPayload({
  * Retorna o payload enriquecido completo em < 200ms para o motor Solver 2.0
  * rodar em um Web Worker dedicado no navegador do cliente (sem timeout HTTP).
  */
-router.post("/solver-payload", requireEscola, async (req, res) => {
+async function handleSolverPayloadRequest(req, res) {
   try {
-    const turnoNorm = normalizeTurno(req.body?.turno);
+    const src = req.method === "GET" ? req.query : req.body;
+    const turnoNorm = normalizeTurno(src?.turno);
     if (!turnoNorm) {
       return res.status(400).json({ error: "turno inválido (ex: 'matutino')." });
     }
 
-    const ids = parseTurmaIds(req.body?.turma_ids);
-    if (!ids.length) {
-      return res.status(400).json({ error: "turma_ids inválido (ex: '147,148' ou [147,148])." });
-    }
-
-    const rawAnoSolver = req.body?.ano_ref ?? req.body?.ano_letivo ?? req.body?.ano;
+    const rawAnoSolver = src?.ano_ref ?? src?.ano_letivo ?? src?.ano;
     const anoRef =
       rawAnoSolver === null || rawAnoSolver === undefined || rawAnoSolver === ""
         ? null
         : Number(rawAnoSolver);
 
+    let ids = parseTurmaIds(src?.turma_ids);
+    if (!ids.length) {
+      const anoFiltro = normalizarAnoLetivoParam(anoRef, getAnoLetivoAtual());
+      const [rowsTurmas] = await pool.query(
+        `SELECT id FROM turmas
+          WHERE escola_id = ?
+            AND LOWER(TRIM(turno)) = ?
+            AND (? IS NULL OR ano = ?)
+          ORDER BY id ASC`,
+        [req.escolaId, turnoNorm, anoFiltro, anoFiltro]
+      );
+      ids = (rowsTurmas || []).map((r) => Number(r.id)).filter((n) => n > 0);
+    }
+
+    if (!ids.length) {
+      return res.status(400).json({ error: "Nenhuma turma encontrada para o turno/ano informado." });
+    }
+
     const nivel =
-      typeof req.body?.nivel === "string" && req.body.nivel.trim()
-        ? req.body.nivel.trim()
+      typeof src?.nivel === "string" && src.nivel.trim()
+        ? src.nivel.trim()
         : "fundamental_II";
 
-    const semestre = req.body?.semestre ? Number(req.body.semestre) : null;
-    const respeitarHorarioManual = req.body?.respeitar_horario_manual !== false;
+    const semestre = src?.semestre ? Number(src.semestre) : null;
+    const respeitarHorarioManual = src?.respeitar_horario_manual !== false && String(src?.respeitar_horario_manual) !== "false";
 
     const { payload, warnings_payload, payload_summary } = await assembleEnrichedSolverPayload({
       escolaId: req.escolaId,
@@ -453,13 +467,16 @@ router.post("/solver-payload", requireEscola, async (req, res) => {
       payload_summary,
     });
   } catch (e) {
-    console.error("POST /api/grade/solver-payload", e);
+    console.error(`${req.method} /api/grade/solver-payload`, e);
     return res.status(500).json({
       error: "Falha ao montar payload do solver.",
       details: !isProd() ? e?.message : undefined,
     });
   }
-});
+}
+
+router.post("/solver-payload", requireEscola, handleSolverPayloadRequest);
+router.get("/solver-payload", requireEscola, handleSolverPayloadRequest);
 
 /**
  * POST /api/grade/run-mock
