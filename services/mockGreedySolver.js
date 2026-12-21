@@ -10570,6 +10570,1388 @@ function solverWorkerBootstrap(workerScope) {
     };
   }
 
+  /**
+   * OTIMIZADOR PÓS-100% DE QUALIDADE E ERGONOMIA DOCENTE (PADRÃO URÂNIA+ NOS BASTIDORES):
+   * Executado automaticamente sobre uma cópia segura da grade recém-fechada sem quebrar NENHUMA regra aprovada:
+   *  - Prioridade 1: Evacuação completa de dias esparsos (1 ou 2 aulas no dia -> +1 dia inteiro de folga livre p/ o professor);
+   *  - Prioridade 2: Colapso de super-janelas (ex.: 1º e 6º horário com 4 vagos no meio -> aulas coladas em bloco contínuo);
+   *  - Prioridade 3: Fechamento de janelas simples (1 horário vago interno) sem prejudicar colegas (Guarda Estrita de Pareto).
+   */
+  function otimizarQualidadeDocentePos100(payload, baseResult, options = {}) {
+    const startOpt = Date.now();
+    const maxBudgetMs = clamp(toInt(options?.maxBudgetMs, 650), 80, 4000);
+    const allowPartialGrid = Boolean(options?.allowPartialGrid);
+    const targetFilterSet =
+      Array.isArray(options?.targetProfIds) && options.targetProfIds.length > 0
+        ? new Set(options.targetProfIds.map(Number).filter(n => n > 0))
+        : null;
+
+    const emptyReturn = {
+      aplicavel: false,
+      tempo_ms: 0,
+      melhorias: [],
+      dias_folga_ganhos_total: 0,
+      janelas_eliminadas_total: 0,
+      janelas_antes: toInt(baseResult?.metrics?.janelas_docentes, 0),
+      janelas_depois: toInt(baseResult?.metrics?.janelas_docentes, 0),
+      grade_por_turma_otimizada: null,
+      grade_por_professor_otimizada: null,
+      metrics_otimizadas: null,
+    };
+
+    if (!baseResult?.grade_por_turma || typeof baseResult.grade_por_turma !== "object") {
+      return emptyReturn;
+    }
+    if (!allowPartialGrid && toInt(baseResult?.metrics?.aulas_nao_alocadas, 0) > 0) {
+      return emptyReturn;
+    }
+
+    const diasList =
+      Array.isArray(payload?.dias_semana) && payload.dias_semana.length > 0
+        ? payload.dias_semana.map(Number).filter(n => n >= 1 && n <= 6)
+        : [1, 2, 3, 4, 5];
+    const periodosPorDia = clamp(toInt(payload?.periodos_por_dia, 6), 1, 12);
+    const DIAS_PT_OPT = {
+      1: "Segunda-feira",
+      2: "Terça-feira",
+      3: "Quarta-feira",
+      4: "Quinta-feira",
+      5: "Sexta-feira",
+      6: "Sábado",
+    };
+
+    const configPedagogica = payload?.config_pedagogica || payload?.configPedagogica || null;
+    const rc01MaxConsecutivas = readRc01MaxConsecutivas(configPedagogica);
+    const rc02Cfg = readRc02Config(configPedagogica);
+    const turnoKey = String(payload?.turno || "matutino").toLowerCase();
+    const rawRegrasGerais = configPedagogica?.regras_gerais || null;
+    const pairGov = buildPairGovernanceIndex(rawRegrasGerais, turnoKey, periodosPorDia);
+    const exclMapRoot = buildExcludentesMap(rawRegrasGerais);
+    const recIdxRoot = buildRecursosFisicosIndex(rawRegrasGerais, payload?.recursos_fisicos);
+
+    const turmaIds = uniq([
+      ...normalizeTurmaIds(payload),
+      ...Object.keys(baseResult.grade_por_turma || {}).map(k => toInt(k, 0)).filter(n => n > 0),
+    ]);
+    const demandasNorm = normalizeDemandas(payload);
+    const dispoIdx = buildDisponibilidadeIndex(
+      payload?.disponibilidades,
+      diasList,
+      periodosPorDia,
+      payload?.restricoes_interturno,
+      rawRegrasGerais
+    );
+
+    const nomesProfLookup = new Map();
+    if (payload?._nomes_professores && typeof payload._nomes_professores === "object") {
+      for (const [k, v] of Object.entries(payload._nomes_professores)) {
+        if (v) nomesProfLookup.set(toInt(k, 0), String(v).trim());
+      }
+    }
+    for (const m of Array.isArray(payload?.modulacao) ? payload.modulacao : []) {
+      const pid = toInt(m?.professor_id, 0);
+      const nm = m?.professor_nome || m?.apelido || m?.nome;
+      if (pid && nm && !nomesProfLookup.has(pid)) nomesProfLookup.set(pid, String(nm).trim());
+    }
+    const getProfLabel = (pid) => nomesProfLookup.get(Number(pid)) || `Prof. #${pid}`;
+
+    // 1) Clona `grade_por_turma` e reconstrói `grade_por_professor` 100% consistente + hidrata flags de Polo e Dupla Obrigatória
+    const gpt = cloneGradeMap(baseResult.grade_por_turma);
+    const allProfIdsSet = new Set([
+      ...demandasNorm.map(d => toInt(d.professor_id, 0)),
+      ...Object.keys(baseResult.grade_por_professor || {}).map(k => toInt(k, 0)),
+    ]);
+    for (const [tIdStr, diasObj] of Object.entries(gpt)) {
+      const tId = toInt(tIdStr, 0);
+      if (!tId || !diasObj) continue;
+      if (!Object.prototype.hasOwnProperty.call(diasObj, "_turmaId")) {
+        Object.defineProperty(diasObj, "_turmaId", { value: tId, enumerable: false, configurable: true });
+      }
+      for (const d of diasList) {
+        const row = diasObj[d] || {};
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const c = row[p];
+          if (c?.professor_id) allProfIdsSet.add(toInt(c.professor_id, 0));
+          for (const cp of Array.isArray(c?.co_professores) ? c.co_professores : []) {
+            allProfIdsSet.add(toInt(cp, 0));
+          }
+        }
+      }
+    }
+    allProfIdsSet.delete(0);
+    const allProfIds = Array.from(allProfIdsSet).sort((a, b) => a - b);
+
+    const gpp = initGradePorProfessor(allProfIds, diasList, periodosPorDia);
+    // Preserva fixos externos de outros turnos que já estivessem em `baseResult.grade_por_professor`
+    const turmaSetLocal = new Set(turmaIds.map(Number));
+    for (const [pIdStr, diasObjP] of Object.entries(baseResult.grade_por_professor || {})) {
+      const pId = toInt(pIdStr, 0);
+      if (!pId || !diasObjP) continue;
+      for (const d of diasList) {
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const cpCell = diasObjP?.[d]?.[p];
+          if (cpCell && cpCell.turma_id && !turmaSetLocal.has(Number(cpCell.turma_id))) {
+            ensurePath(gpp, pId, d);
+            gpp[pId][d][p] = { ...cpCell, locked: true };
+          }
+        }
+      }
+    }
+
+    for (const [tIdStr, diasObj] of Object.entries(gpt)) {
+      const tId = toInt(tIdStr, 0);
+      if (!tId || !diasObj) continue;
+      for (const d of diasList) {
+        const row = diasObj[d] || {};
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const c = row[p];
+          if (!c || !c.professor_id) continue;
+          const pId = toInt(c.professor_id, 0);
+          ensurePath(gpp, pId, d);
+          const prevP = gpp[pId][d][p];
+          if (prevP && Number(prevP.turma_id) !== tId) {
+            const unidas = uniq([
+              ...(Array.isArray(prevP.turmas_unidas) ? prevP.turmas_unidas : [Number(prevP.turma_id)]),
+              tId,
+            ]);
+            c.permitir_turmas_unidas = true;
+            if (gpt[prevP.turma_id]?.[d]?.[p]) gpt[prevP.turma_id][d][p].permitir_turmas_unidas = true;
+            gpp[pId][d][p] = {
+              ...prevP,
+              locked: Boolean(prevP.locked || c.locked),
+              locked_simultaneo: Boolean(prevP.locked_simultaneo || c.locked_simultaneo),
+              permitir_turmas_unidas: true,
+              turmas_unidas: unidas,
+            };
+          } else {
+            gpp[pId][d][p] = {
+              turma_id: tId,
+              disciplina_id: Number(c.disciplina_id),
+              ...(c.locked ? { locked: true } : {}),
+              ...(c.locked_simultaneo ? { locked_simultaneo: true } : {}),
+              ...(c.locked_dupla_obrigatoria ? { locked_dupla_obrigatoria: true } : {}),
+              ...(c.dupla_obrigatoria_uid ? { dupla_obrigatoria_uid: c.dupla_obrigatoria_uid } : {}),
+              ...(c.permitir_turmas_unidas ? { permitir_turmas_unidas: true } : {}),
+            };
+          }
+          if (Array.isArray(c.co_professores) && c.co_professores.length > 0) {
+            for (const cp of c.co_professores) {
+              ensurePath(gpp, cp, d);
+              gpp[cp][d][p] = {
+                turma_id: tId,
+                disciplina_id: Number(c.disciplina_id),
+                co_docencia: true,
+                ...(c.locked ? { locked: true } : {}),
+                ...(c.locked_simultaneo ? { locked_simultaneo: true } : {}),
+              };
+            }
+          }
+        }
+      }
+    }
+
+    const blocosSimultaneos = resolveBlocosSimultaneosEngine(
+      payload,
+      rawRegrasGerais,
+      demandasNorm.map(d => ({ ...d, aulas_restantes: d.aulas_semanais })),
+      turmaIds,
+      turnoKey
+    );
+
+    // Reidrata blindagem `locked_simultaneo` para grades carregadas do banco (Rascunho Salvo)
+    for (const b of blocosSimultaneos) {
+      const bItems = Array.isArray(b?.demandas) ? b.demandas : [];
+      if (bItems.length < 2) continue;
+      for (const d of diasList) {
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const allMatch = bItems.every(it => {
+            const cell = gpt[it.turma_id]?.[d]?.[p];
+            return (
+              cell &&
+              Number(cell.disciplina_id) === Number(it.disciplina_id) &&
+              Number(cell.professor_id) === Number(it.professor_id)
+            );
+          });
+          if (allMatch) {
+            for (const it of bItems) {
+              if (gpt[it.turma_id]?.[d]?.[p]) gpt[it.turma_id][d][p].locked_simultaneo = true;
+              if (gpp[it.professor_id]?.[d]?.[p]) gpp[it.professor_id][d][p].locked_simultaneo = true;
+              for (const cp of Array.isArray(it.co_professores) ? it.co_professores : []) {
+                if (gpp[cp]?.[d]?.[p]) gpp[cp][d][p].locked_simultaneo = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const poloNonSimplesPairsSet = new Set();
+    for (const b of blocosSimultaneos) {
+      const bItems = b.demandas || [];
+      if (bItems.some(it => getModoAulasDuplasProfessor(payload?.preferencias, it.professor_id, rawRegrasGerais) !== "simples")) {
+        for (const it of bItems) {
+          poloNonSimplesPairsSet.add(`${it.turma_id}|${it.disciplina_id}`);
+        }
+      }
+    }
+
+    const rgWork = {
+      ...(rawRegrasGerais || {}),
+      _turno: turnoKey,
+      _pairGov: pairGov,
+      _excludentesMap: exclMapRoot,
+      _recursosIdx: recIdxRoot,
+      _recursosFisicosIdx: recIdxRoot,
+      _gradePorTurmaRef: gpt,
+      _gradePorProfessorRef: gpp,
+      _dispoIdxRef: dispoIdx,
+      _preferenciasRef: payload?.preferencias || null,
+      _demandasNormRef: demandasNorm,
+    };
+    rgWork._tetoAulaSimplesMap = buildTetoAulaSimplesMap(
+      demandasNorm,
+      [],
+      dispoIdx,
+      diasList,
+      periodosPorDia,
+      payload?.preferencias,
+      rgWork,
+      poloNonSimplesPairsSet
+    );
+
+    // Reidrata `locked_dupla_obrigatoria` para todos os pares adjacentes existentes de professores 🔒 Obrigatórios
+    let uidHydrateSeq = 1;
+    for (const [tIdStr, diasObj] of Object.entries(gpt)) {
+      const tId = toInt(tIdStr, 0);
+      if (!tId || !diasObj) continue;
+      for (const d of diasList) {
+        const row = diasObj[d] || {};
+        let p = 1;
+        while (p < periodosPorDia) {
+          const c1 = row[p];
+          const c2 = row[p + 1];
+          if (
+            c1 &&
+            c2 &&
+            !c1.locked &&
+            !c2.locked &&
+            !c1.locked_simultaneo &&
+            !c2.locked_simultaneo &&
+            Number(c1.disciplina_id) === Number(c2.disciplina_id) &&
+            Number(c1.professor_id) === Number(c2.professor_id) &&
+            getModoAulasDuplasProfessor(payload?.preferencias, c1.professor_id, rgWork) === "obrigatorio"
+          ) {
+            const uid = c1.dupla_obrigatoria_uid || c2.dupla_obrigatoria_uid || `dupla_pos100_${uidHydrateSeq++}`;
+            c1.locked_dupla_obrigatoria = true;
+            c2.locked_dupla_obrigatoria = true;
+            c1.dupla_obrigatoria_uid = uid;
+            c2.dupla_obrigatoria_uid = uid;
+            const pid = Number(c1.professor_id);
+            if (gpp[pid]?.[d]?.[p]) {
+              gpp[pid][d][p].locked_dupla_obrigatoria = true;
+              gpp[pid][d][p].dupla_obrigatoria_uid = uid;
+            }
+            if (gpp[pid]?.[d]?.[p + 1]) {
+              gpp[pid][d][p + 1].locked_dupla_obrigatoria = true;
+              gpp[pid][d][p + 1].dupla_obrigatoria_uid = uid;
+            }
+            p += 2;
+          } else {
+            p += 1;
+          }
+        }
+      }
+    }
+
+    const countAllocatedCells = (gptObj) => {
+      let tot = 0;
+      for (const diasObj of Object.values(gptObj || {})) {
+        for (const d of diasList) {
+          const row = diasObj?.[d];
+          if (!row) continue;
+          for (let p = 1; p <= periodosPorDia; p++) {
+            if (row[p]?.professor_id) tot++;
+          }
+        }
+      }
+      return tot;
+    };
+
+    const baseCellCount = countAllocatedCells(gpt);
+    if (baseCellCount === 0) return emptyReturn;
+
+    const baseQual = evaluateGradePedagogicalQuality(
+      gpt,
+      diasList,
+      periodosPorDia,
+      rc01MaxConsecutivas,
+      rc02Cfg,
+      rgWork,
+      turnoKey,
+      dispoIdx,
+      blocosSimultaneos,
+      gpp
+    );
+
+    const availCapByProfDay = new Map();
+    for (const pid of allProfIds) {
+      const caps = [];
+      for (const d of diasList) {
+        let c = 0;
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (professorPode(dispoIdx, pid, d, p)) c++;
+        }
+        const dailyCap = dispoIdx?.dailyMaxByProf?.get(`${pid}|${d}`);
+        if (dailyCap !== undefined) c = Math.min(c, dailyCap);
+        caps.push(c);
+      }
+      caps.sort((a, b) => b - a);
+      availCapByProfDay.set(pid, caps);
+    }
+
+    function computeProfStats(gppObj, pid) {
+      const pGrade = gppObj?.[pid] || {};
+      const diasAtivos = [];
+      const porDia = new Map();
+      let totalAulas = 0;
+      let janelasTotal = 0;
+      let maiorJanelaDia = 0;
+      let diasUmaAula = 0;
+      let diasDuasAulas = 0;
+
+      for (const d of diasList) {
+        const row = pGrade[d] || {};
+        const periods = [];
+        let hasImmovable = false;
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const cell = row[p];
+          if (cell && (cell.turma_id || cell.disciplina_id)) {
+            periods.push(p);
+            if (
+              cell.locked ||
+              cell.locked_simultaneo ||
+              cell.co_docencia ||
+              (Array.isArray(cell.turmas_unidas) && cell.turmas_unidas.length > 1)
+            ) {
+              hasImmovable = true;
+            }
+          }
+        }
+        const count = periods.length;
+        if (count > 0) {
+          totalAulas += count;
+          diasAtivos.push(d);
+          const firstP = periods[0];
+          const lastP = periods[count - 1];
+          const janelas = count >= 2 ? lastP - firstP + 1 - count : 0;
+          janelasTotal += janelas;
+          if (janelas > maiorJanelaDia) maiorJanelaDia = janelas;
+          if (count === 1) diasUmaAula++;
+          else if (count === 2) diasDuasAulas++;
+          porDia.set(d, { count, firstP, lastP, janelas, periods, hasImmovable });
+        } else {
+          porDia.set(d, { count: 0, firstP: 0, lastP: 0, janelas: 0, periods: [], hasImmovable: false });
+        }
+      }
+
+      const caps = availCapByProfDay.get(pid) || [];
+      let accCap = 0;
+      let minDiasPossivel = 0;
+      for (const c of caps) {
+        if (accCap >= totalAulas) break;
+        if (c > 0) {
+          accCap += c;
+          minDiasPossivel++;
+        }
+      }
+      if (accCap < totalAulas) minDiasPossivel = diasAtivos.length;
+      const maxDiasPref = toInt(getPrefProfessor(payload?.preferencias, pid)?.max_dias_trabalho_semana, 0);
+      if (maxDiasPref > 0) minDiasPossivel = Math.min(minDiasPossivel, maxDiasPref);
+
+      const diasExtrasEvitaveis = Math.max(0, diasAtivos.length - minDiasPossivel);
+
+      let gapPain = 0;
+      for (const stD of porDia.values()) {
+        if (stD.janelas >= 3) gapPain += stD.janelas * 520 + 950;
+        else if (stD.janelas === 2) gapPain += stD.janelas * 460 + 480;
+        else if (stD.janelas === 1) gapPain += 390;
+      }
+
+      const sparsePain =
+        diasExtrasEvitaveis * 3100 +
+        (diasExtrasEvitaveis > 0 ? diasUmaAula * 950 + diasDuasAulas * 380 : diasUmaAula * 480);
+
+      return {
+        professor_id: pid,
+        totalAulas,
+        diasAtivos,
+        minDiasPossivel,
+        diasExtrasEvitaveis,
+        janelasTotal,
+        maiorJanelaDia,
+        diasUmaAula,
+        diasDuasAulas,
+        porDia,
+        painScore: sparsePain + gapPain,
+      };
+    }
+
+    function computeAllStats(gppObj) {
+      const map = new Map();
+      let totalPain = 0;
+      for (const pid of allProfIds) {
+        const st = computeProfStats(gppObj, pid);
+        map.set(pid, st);
+        totalPain += st.painScore;
+      }
+      return { map, totalPain };
+    }
+
+    const origBundle = computeAllStats(gpp);
+    const origStatsMap = origBundle.map;
+    let curStatsMap = origBundle.map;
+    let curGlobalPain = origBundle.totalPain;
+    let curParesGeminados = baseQual.paresGeminados;
+    const protectedImprovedProfs = new Set();
+
+    function syncRgRefs() {
+      rgWork._gradePorTurmaRef = gpt;
+      rgWork._gradePorProfessorRef = gpp;
+    }
+
+    function restoreSnapshots(snapT, snapP) {
+      for (const k of Object.keys(gpt)) delete gpt[k];
+      for (const [k, v] of Object.entries(snapT)) {
+        if (!Object.prototype.hasOwnProperty.call(v, "_turmaId")) {
+          Object.defineProperty(v, "_turmaId", { value: toInt(k, 0), enumerable: false, configurable: true });
+        }
+        gpt[k] = v;
+      }
+      for (const k of Object.keys(gpp)) delete gpp[k];
+      for (const [k, v] of Object.entries(snapP)) gpp[k] = v;
+      syncRgRefs();
+    }
+
+    // Guarda Estrita de Pareto sobre colegas: proibido estragar a agenda de outro professor para melhorar o alvo!
+    function areColleaguesUninjured(targetPid, nextMapOpt = null, allowSingleLessonDayTrade = false) {
+      const mapAfter = nextMapOpt || computeAllStats(gpp).map;
+      for (const otherPid of allProfIds) {
+        if (otherPid === targetPid) continue;
+        const stB = curStatsMap.get(otherPid);
+        const stA = mapAfter.get(otherPid);
+        const stO = origStatsMap.get(otherPid);
+        if (!stB || !stA || !stO) continue;
+
+        if (stA.diasAtivos.length > stB.diasAtivos.length) return false;
+        if (!allowSingleLessonDayTrade && stA.diasUmaAula > stB.diasUmaAula) return false;
+        if (stA.maiorJanelaDia > Math.max(1, stB.maiorJanelaDia)) return false;
+        if (stA.janelasTotal > stO.janelasTotal + 1 || stA.janelasTotal > stB.janelasTotal + 1) return false;
+
+        if (protectedImprovedProfs.has(otherPid)) {
+          if (stA.janelasTotal > stB.janelasTotal || stA.painScore > stB.painScore + 10) return false;
+        }
+      }
+      return true;
+    }
+
+    function acceptValidatedCommit(pid, validated) {
+      curStatsMap = validated.map;
+      curGlobalPain = validated.totalPain;
+      curParesGeminados = validated.paresGeminados;
+      protectedImprovedProfs.add(pid);
+    }
+
+    function validateCandidateCommit(targetPid) {
+      syncRgRefs();
+      if (countAllocatedCells(gpt) !== baseCellCount) return null;
+
+      const q = evaluateGradePedagogicalQuality(
+        gpt,
+        diasList,
+        periodosPorDia,
+        rc01MaxConsecutivas,
+        rc02Cfg,
+        rgWork,
+        turnoKey,
+        dispoIdx,
+        blocosSimultaneos,
+        gpp
+      );
+
+      if (
+        q.violacoesIndisponibilidade > baseQual.violacoesIndisponibilidade ||
+        q.violacoesInterturno > baseQual.violacoesInterturno ||
+        q.violacoesCapacidadeSalas > baseQual.violacoesCapacidadeSalas ||
+        q.violacoesBlocosSimultaneos > baseQual.violacoesBlocosSimultaneos ||
+        q.violacoesSeparadasMesmoDia > baseQual.violacoesSeparadasMesmoDia ||
+        q.violacoesMaxDia > baseQual.violacoesMaxDia ||
+        q.violacoesParesBloqueados > baseQual.violacoesParesBloqueados ||
+        q.duplasRecreioAutorizadas > baseQual.duplasRecreioAutorizadas ||
+        q.violacoesDisciplinasExcludentes > baseQual.violacoesDisciplinasExcludentes ||
+        q.paresObrigatoriosFaltantes > baseQual.paresObrigatoriosFaltantes ||
+        q.duplasObrigatoriasProfFaltantes > baseQual.duplasObrigatoriasProfFaltantes
+      ) {
+        return null;
+      }
+
+      const nextBundle = computeAllStats(gpp);
+      const stBeforeTarget = curStatsMap.get(targetPid);
+      const stAfterTarget = nextBundle.map.get(targetPid);
+      if (!stBeforeTarget || !stAfterTarget) return null;
+
+      const ganhouDiaFolga = stAfterTarget.diasAtivos.length < stBeforeTarget.diasAtivos.length;
+      const minPairsAllowed = ganhouDiaFolga ? Math.max(0, curParesGeminados - 1) : curParesGeminados;
+      if (q.paresGeminados < minPairsAllowed) return null;
+
+      if (stAfterTarget.painScore > stBeforeTarget.painScore - 80) return null;
+      if (nextBundle.totalPain > curGlobalPain - 100) return null;
+      if (!areColleaguesUninjured(targetPid, nextBundle.map, ganhouDiaFolga)) return null;
+
+      return { ...nextBundle, paresGeminados: q.paresGeminados };
+    }
+
+    function countProfLessonsOnDay(pIdCheck, dCheck) {
+      const row = gpp[pIdCheck]?.[dCheck];
+      if (!row) return 0;
+      let c = 0;
+      for (let p = 1; p <= periodosPorDia; p++) if (row[p]) c++;
+      return c;
+    }
+
+    function projectedDayGap(pIdCheck, dCheck, pAdd) {
+      const row = gpp[pIdCheck]?.[dCheck] || {};
+      const ps = [];
+      for (let p = 1; p <= periodosPorDia; p++) if (row[p]) ps.push(p);
+      if (!ps.includes(pAdd)) ps.push(pAdd);
+      if (ps.length < 2) return 0;
+      ps.sort((a, b) => a - b);
+      return ps[ps.length - 1] - ps[0] + 1 - ps.length;
+    }
+
+    function canDirectPlaceInTurmaAt(tId, pIdX, discX, dX, pX) {
+      return (
+        !gpt[tId]?.[dX]?.[pX] &&
+        !gpp[pIdX]?.[dX]?.[pX] &&
+        professorPodeSemEvitarForte(dispoIdx, pIdX, dX, pX) &&
+        canProfRespectDailyCpfCap(dispoIdx, gpp[pIdX], pIdX, dX, 1) &&
+        canUseRecursosFisicosAt(gpt, rgWork, dX, pX, discX, tId, null, true) &&
+        canPlaceDiscInTurmaSlot({
+          turmaGrade: gpt[tId],
+          dia: dX,
+          periodo: pX,
+          disciplinaId: discX,
+          professorId: pIdX,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais: rgWork,
+          strictPedagogical: true,
+        })
+      );
+    }
+
+    function relocateDisplacedSingle(tId, discOcc, profOcc, preferredDia, preferredPer) {
+      const stOccB = curStatsMap.get(profOcc);
+      const curActiveWithoutOcc = diasList.filter(d => countProfLessonsOnDay(profOcc, d) > 0);
+
+      if (preferredDia && preferredPer) {
+        const directDaysOcc = curActiveWithoutOcc.includes(preferredDia)
+          ? curActiveWithoutOcc.length
+          : curActiveWithoutOcc.length + 1;
+        const curGapOccPref = stOccB?.porDia?.get(preferredDia)?.janelas || 0;
+        const projGapOccPref = projectedDayGap(profOcc, preferredDia, preferredPer);
+
+        // Tier 1: Troca direta 100% indolor para o colega (0 dia extra e 0 janela nova)
+        const zeroPainDirectForOcc =
+          !stOccB || (directDaysOcc <= stOccB.diasAtivos.length && projGapOccPref <= curGapOccPref);
+
+        if (zeroPainDirectForOcc && canDirectPlaceInTurmaAt(tId, profOcc, discOcc, preferredDia, preferredPer)) {
+          setSlot(gpt, gpp, tId, profOcc, preferredDia, preferredPer, discOcc);
+          return true;
+        }
+
+        // Tier 2: Rotação 1-hop intra-turma 100% indolor (0 dia extra e 0 janela nova nos colegas)
+        if (!gpt[tId]?.[preferredDia]?.[preferredPer]) {
+          for (const dMid of diasList) {
+            const midDaysOcc = curActiveWithoutOcc.includes(dMid)
+              ? curActiveWithoutOcc.length
+              : curActiveWithoutOcc.length + 1;
+            if (stOccB && midDaysOcc > stOccB.diasAtivos.length) continue;
+            const curGapOccMid = stOccB?.porDia?.get(dMid)?.janelas || 0;
+
+            for (let pMid = 1; pMid <= periodosPorDia; pMid++) {
+              if (dMid === preferredDia && pMid === preferredPer) continue;
+              if (gpp[profOcc]?.[dMid]?.[pMid]) continue;
+              if (!professorPodeSemEvitarForte(dispoIdx, profOcc, dMid, pMid)) continue;
+              if (!canProfRespectDailyCpfCap(dispoIdx, gpp[profOcc], profOcc, dMid, 1)) continue;
+              if (stOccB && projectedDayGap(profOcc, dMid, pMid) > curGapOccMid) continue;
+
+              const cellMid = gpt[tId]?.[dMid]?.[pMid];
+              if (!cellMid || !isCellMovableSingle(cellMid)) continue;
+              const profMid = Number(cellMid.professor_id);
+              const discMid = Number(cellMid.disciplina_id);
+              if (!profMid || profMid === profOcc) continue;
+
+              if (gpp[profMid]?.[preferredDia]?.[preferredPer]) continue;
+              if (!professorPodeSemEvitarForte(dispoIdx, profMid, preferredDia, preferredPer)) continue;
+              if (dMid !== preferredDia && !canProfRespectDailyCpfCap(dispoIdx, gpp[profMid], profMid, preferredDia, 1)) {
+                continue;
+              }
+
+              const stMidB = curStatsMap.get(profMid);
+              const midStayingOnDMid = countProfLessonsOnDay(profMid, dMid) > 1;
+              const midAlreadyOnPref = countProfLessonsOnDay(profMid, preferredDia) > 0;
+              if (dMid !== preferredDia && midStayingOnDMid && !midAlreadyOnPref) continue;
+              const curGapMidPref = stMidB?.porDia?.get(preferredDia)?.janelas || 0;
+              if (stMidB && projectedDayGap(profMid, preferredDia, preferredPer) > curGapMidPref) {
+                continue;
+              }
+
+              clearSlot(gpt, gpp, tId, profMid, dMid, pMid);
+              let okHop = false;
+              if (canDirectPlaceInTurmaAt(tId, profOcc, discOcc, dMid, pMid)) {
+                setSlot(gpt, gpp, tId, profOcc, dMid, pMid, discOcc);
+                if (canDirectPlaceInTurmaAt(tId, profMid, discMid, preferredDia, preferredPer)) {
+                  setSlot(gpt, gpp, tId, profMid, preferredDia, preferredPer, discMid);
+                  okHop =
+                    isTurmaDayPedagogicallyValid({
+                      turmaGrade: gpt[tId],
+                      dia: dMid,
+                      periodosPorDia,
+                      rc01MaxConsecutivas,
+                      rc02Cfg,
+                      regrasGerais: rgWork,
+                      strictPedagogical: true,
+                    }) &&
+                    (dMid === preferredDia ||
+                      isTurmaDayPedagogicallyValid({
+                        turmaGrade: gpt[tId],
+                        dia: preferredDia,
+                        periodosPorDia,
+                        rc01MaxConsecutivas,
+                        rc02Cfg,
+                        regrasGerais: rgWork,
+                        strictPedagogical: true,
+                      }));
+                  if (!okHop) clearSlot(gpt, gpp, tId, profMid, preferredDia, preferredPer);
+                }
+                if (!okHop) clearSlot(gpt, gpp, tId, profOcc, dMid, pMid);
+              }
+              if (okHop) return true;
+              setSlot(gpt, gpp, tId, profMid, dMid, pMid, discMid);
+            }
+          }
+        }
+
+        // Tier 3: Troca direta com tolerância máxima de 1 janela simples (aceita apenas se ganho global Pareto compensar muito, ex.: liberar dia inteiro ou extinguir super-janela de 4 vagos!)
+        const boundedDirectForOcc =
+          !stOccB ||
+          (directDaysOcc <= stOccB.diasAtivos.length && projGapOccPref <= Math.max(1, stOccB.maiorJanelaDia));
+        if (boundedDirectForOcc && canDirectPlaceInTurmaAt(tId, profOcc, discOcc, preferredDia, preferredPer)) {
+          setSlot(gpt, gpp, tId, profOcc, preferredDia, preferredPer, discOcc);
+          return true;
+        }
+      }
+
+      return tryPlaceWithAllOperators({
+        gradePorTurma: gpt,
+        gradePorProfessor: gpp,
+        dispoIdx,
+        diasList,
+        periodosPorDia,
+        turmaId: tId,
+        professorId: profOcc,
+        disciplinaId: discOcc,
+        rc01MaxConsecutivas,
+        rc02Cfg,
+        regrasGerais: rgWork,
+        turno: turnoKey,
+        preferencias: payload?.preferencias,
+        coProfessores: null,
+        strictPedagogical: true,
+      });
+    }
+
+    function isCellMovableSingle(c) {
+      if (!c) return false;
+      if (c.locked || c.locked_simultaneo || c.locked_dupla_obrigatoria) return false;
+      if (c.co_professores?.length || c.permitir_turmas_unidas) return false;
+      return true;
+    }
+
+    // Move 1 aula avulsa de `pid` de `(t0, dFrom, pFrom)` para `(t0, dTo, pTo)` (onde `pid` está livre!)
+    function executeSingleMoveInPlace(pid, t0, disc0, dFrom, pFrom, dTo, pTo) {
+      if (gpp[pid]?.[dTo]?.[pTo]) return false;
+      if (!professorPodeSemEvitarForte(dispoIdx, pid, dTo, pTo)) return false;
+      if (dTo !== dFrom && !canProfRespectDailyCpfCap(dispoIdx, gpp[pid], pid, dTo, 1)) return false;
+
+      const occ = gpt[t0]?.[dTo]?.[pTo] || null;
+      if (occ && !isCellMovableSingle(occ)) return false;
+
+      clearSlot(gpt, gpp, t0, pid, dFrom, pFrom);
+      let occInfo = null;
+      if (occ) {
+        occInfo = { disc: Number(occ.disciplina_id), prof: Number(occ.professor_id) };
+        clearSlot(gpt, gpp, t0, occInfo.prof, dTo, pTo);
+      }
+
+      if (
+        !canUseRecursosFisicosAt(gpt, rgWork, dTo, pTo, disc0, t0, null, true) ||
+        !canPlaceDiscInTurmaSlot({
+          turmaGrade: gpt[t0],
+          dia: dTo,
+          periodo: pTo,
+          disciplinaId: disc0,
+          professorId: pid,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais: rgWork,
+          strictPedagogical: true,
+        })
+      ) {
+        return false;
+      }
+
+      setSlot(gpt, gpp, t0, pid, dTo, pTo, disc0);
+
+      if (
+        !isTurmaDayPedagogicallyValid({
+          turmaGrade: gpt[t0],
+          dia: dTo,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais: rgWork,
+          strictPedagogical: true,
+        }) ||
+        (dFrom !== dTo &&
+          !isTurmaDayPedagogicallyValid({
+            turmaGrade: gpt[t0],
+            dia: dFrom,
+            periodosPorDia,
+            rc01MaxConsecutivas,
+            rc02Cfg,
+            regrasGerais: rgWork,
+            strictPedagogical: true,
+          }))
+      ) {
+        return false;
+      }
+
+      if (occInfo) {
+        if (!relocateDisplacedSingle(t0, occInfo.disc, occInfo.prof, dFrom, pFrom)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Move 1 bloco geminado 2h intacto de `pid` de `(t0, dFrom, pSFrom..pSFrom+1)` para `(t0, dTo, pSTo..pSTo+1)`
+    function executePairBlockMoveInPlace(pid, t0, disc0, meta0, dFrom, pSFrom, dTo, pSTo) {
+      if (pSTo < 1 || pSTo + 1 > periodosPorDia) return false;
+      if (isPairBlockedForProf(pairGov, pSTo, payload?.preferencias, pid, rgWork, t0, dTo)) return false;
+
+      const overlap1 = dTo === dFrom && (pSTo === pSFrom || pSTo === pSFrom + 1);
+      const overlap2 = dTo === dFrom && (pSTo + 1 === pSFrom || pSTo + 1 === pSFrom + 1);
+      if (!overlap1 && gpp[pid]?.[dTo]?.[pSTo]) return false;
+      if (!overlap2 && gpp[pid]?.[dTo]?.[pSTo + 1]) return false;
+      if (
+        !professorPodeSemEvitarForte(dispoIdx, pid, dTo, pSTo) ||
+        !professorPodeSemEvitarForte(dispoIdx, pid, dTo, pSTo + 1)
+      ) {
+        return false;
+      }
+      if (dTo !== dFrom && !canProfRespectDailyCpfCap(dispoIdx, gpp[pid], pid, dTo, 2)) return false;
+      if (dTo !== dFrom && countDiscInDay(gpt[t0], dTo, disc0) > 0) return false;
+
+      const occ1 = overlap1 ? null : gpt[t0]?.[dTo]?.[pSTo] || null;
+      const occ2 = overlap2 ? null : gpt[t0]?.[dTo]?.[pSTo + 1] || null;
+
+      // Caso A: destino ocupado por outra dupla 2h intacta móvel (mesmo que seja `locked_dupla_obrigatoria`!)
+      const destIsIntactMovablePair =
+        occ1 &&
+        occ2 &&
+        !occ1.locked &&
+        !occ2.locked &&
+        !occ1.locked_simultaneo &&
+        !occ2.locked_simultaneo &&
+        !occ1.co_professores?.length &&
+        !occ2.co_professores?.length &&
+        !occ1.permitir_turmas_unidas &&
+        !occ2.permitir_turmas_unidas &&
+        Number(occ1.disciplina_id) === Number(occ2.disciplina_id) &&
+        Number(occ1.professor_id) === Number(occ2.professor_id) &&
+        (!occ1.locked_dupla_obrigatoria || occ1.dupla_obrigatoria_uid === occ2.dupla_obrigatoria_uid);
+
+      if (destIsIntactMovablePair && dTo !== dFrom) {
+        const profB = Number(occ1.professor_id);
+        const discB = Number(occ1.disciplina_id);
+        const metaB = occ1.locked_dupla_obrigatoria
+          ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: occ1.dupla_obrigatoria_uid }
+          : null;
+
+        if (
+          isPairBlockedForProf(pairGov, pSFrom, payload?.preferencias, profB, rgWork, t0, dFrom) ||
+          gpp[profB]?.[dFrom]?.[pSFrom] ||
+          gpp[profB]?.[dFrom]?.[pSFrom + 1] ||
+          !professorPodeSemEvitarForte(dispoIdx, profB, dFrom, pSFrom) ||
+          !professorPodeSemEvitarForte(dispoIdx, profB, dFrom, pSFrom + 1) ||
+          !canProfRespectDailyCpfCap(dispoIdx, gpp[profB], profB, dFrom, 2) ||
+          countDiscInDay(gpt[t0], dFrom, discB) > 0
+        ) {
+          return false;
+        }
+
+        clearSlot(gpt, gpp, t0, pid, dFrom, pSFrom);
+        clearSlot(gpt, gpp, t0, pid, dFrom, pSFrom + 1);
+        clearSlot(gpt, gpp, t0, profB, dTo, pSTo);
+        clearSlot(gpt, gpp, t0, profB, dTo, pSTo + 1);
+
+        setSlot(gpt, gpp, t0, pid, dTo, pSTo, disc0, false, [], meta0);
+        setSlot(gpt, gpp, t0, pid, dTo, pSTo + 1, disc0, false, [], meta0);
+        setSlot(gpt, gpp, t0, profB, dFrom, pSFrom, discB, false, [], metaB);
+        setSlot(gpt, gpp, t0, profB, dFrom, pSFrom + 1, discB, false, [], metaB);
+
+        return (
+          isTurmaDayPedagogicallyValid({
+            turmaGrade: gpt[t0],
+            dia: dTo,
+            periodosPorDia,
+            rc01MaxConsecutivas,
+            rc02Cfg,
+            regrasGerais: rgWork,
+            strictPedagogical: true,
+          }) &&
+          isTurmaDayPedagogicallyValid({
+            turmaGrade: gpt[t0],
+            dia: dFrom,
+            periodosPorDia,
+            rc01MaxConsecutivas,
+            rc02Cfg,
+            regrasGerais: rgWork,
+            strictPedagogical: true,
+          }) &&
+          areRecursosFisicosValidInDays(gpt, rgWork, uniq([dFrom, dTo]), periodosPorDia, true)
+        );
+      }
+
+      // Caso B: ocupantes são células simples móveis
+      if ((occ1 && !isCellMovableSingle(occ1)) || (occ2 && !isCellMovableSingle(occ2))) {
+        return false;
+      }
+
+      const displaced = [];
+      clearSlot(gpt, gpp, t0, pid, dFrom, pSFrom);
+      clearSlot(gpt, gpp, t0, pid, dFrom, pSFrom + 1);
+      if (occ1) {
+        displaced.push({ disc: Number(occ1.disciplina_id), prof: Number(occ1.professor_id), prefP: pSFrom });
+        clearSlot(gpt, gpp, t0, occ1.professor_id, dTo, pSTo);
+      }
+      if (occ2) {
+        displaced.push({ disc: Number(occ2.disciplina_id), prof: Number(occ2.professor_id), prefP: pSFrom + 1 });
+        clearSlot(gpt, gpp, t0, occ2.professor_id, dTo, pSTo + 1);
+      }
+
+      if (
+        !canUseRecursosFisicosAt(gpt, rgWork, dTo, pSTo, disc0, t0, null, true) ||
+        !canUseRecursosFisicosAt(gpt, rgWork, dTo, pSTo + 1, disc0, t0, null, true)
+      ) {
+        return false;
+      }
+
+      setSlot(gpt, gpp, t0, pid, dTo, pSTo, disc0, false, [], meta0);
+      setSlot(gpt, gpp, t0, pid, dTo, pSTo + 1, disc0, false, [], meta0);
+
+      if (
+        !isTurmaDayPedagogicallyValid({
+          turmaGrade: gpt[t0],
+          dia: dTo,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais: rgWork,
+          strictPedagogical: true,
+        }) ||
+        (dFrom !== dTo &&
+          !isTurmaDayPedagogicallyValid({
+            turmaGrade: gpt[t0],
+            dia: dFrom,
+            periodosPorDia,
+            rc01MaxConsecutivas,
+            rc02Cfg,
+            regrasGerais: rgWork,
+            strictPedagogical: true,
+          }))
+      ) {
+        return false;
+      }
+
+      for (const dp of displaced) {
+        if (!relocateDisplacedSingle(t0, dp.disc, dp.prof, dFrom, dp.prefP)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // Pontua quão bom é o horário livre `(dDest, pDest)` para receber uma aula de `pid` (menor score = mais contíguo / fecha buraco!)
+    function scoreTargetSlotForProf(pid, dDest, pDest) {
+      const rowP = gpp[pid]?.[dDest] || {};
+      const ps = [];
+      for (let p = 1; p <= periodosPorDia; p++) {
+        if (rowP[p]) ps.push(p);
+      }
+      if (ps.length === 0) return 5000;
+      const newPs = [...ps, pDest].sort((a, b) => a - b);
+      const oldGaps = ps[ps.length - 1] - ps[0] + 1 - ps.length;
+      const newGaps = newPs[newPs.length - 1] - newPs[0] + 1 - newPs.length;
+      const gapDelta = newGaps - oldGaps; // negativo se FECHOU uma janela existente!
+      const isAdj = ps.some(x => Math.abs(x - pDest) === 1);
+      return gapDelta * 500 + (isAdj ? -120 : 200) - ps.length * 10;
+    }
+
+    // ── OPERADOR 1: Evacuação Completa de Dia Esparso (1 ou 2 aulas no dia -> +1 Dia de Folga!) ──
+    function tryEvacuateSparseDaysOfProf(pid) {
+      let evacuatedAny = false;
+      for (let guard = 0; guard < 3; guard++) {
+        if (Date.now() - startOpt >= maxBudgetMs) break;
+        const st = curStatsMap.get(pid);
+        if (!st || st.diasExtrasEvitaveis <= 0) break;
+
+        // Ordena dias candidatos priorizando: 1 aula isolada OU 2 aulas c/ super-janela (ex.: Quarta do PROF_23 antes de Segunda!)
+        const sparseCandidates = st.diasAtivos
+          .map(d => ({ d, info: st.porDia.get(d) }))
+          .filter(({ info }) => info && !info.hasImmovable && info.count >= 1 && info.count <= 2)
+          .sort((a, b) => {
+            const painA = a.info.janelas * 520 + (a.info.count === 1 ? 1300 : 400);
+            const painB = b.info.janelas * 520 + (b.info.count === 1 ? 1300 : 400);
+            return painB - painA;
+          });
+
+        if (sparseCandidates.length === 0) break;
+
+        let freedOneDay = false;
+        for (const { d: dSparse, info } of sparseCandidates) {
+          if (Date.now() - startOpt >= maxBudgetMs) break;
+          const otherActiveDays = st.diasAtivos.filter(x => x !== dSparse);
+          if (otherActiveDays.length === 0) continue;
+
+          const ps = info.periods;
+          const cFirst = gpp[pid]?.[dSparse]?.[ps[0]];
+          if (!cFirst) continue;
+
+          // Subcaso 1A: Dia esparso contém 1 dupla geminada intacta (ex.: Segunda #5-#6 em 9º ANO J)
+          const isIntact2h =
+            ps.length === 2 &&
+            ps[1] === ps[0] + 1 &&
+            gpp[pid]?.[dSparse]?.[ps[1]] &&
+            Number(gpp[pid][dSparse][ps[1]].turma_id) === Number(cFirst.turma_id) &&
+            Number(gpp[pid][dSparse][ps[1]].disciplina_id) === Number(cFirst.disciplina_id);
+
+          if (isIntact2h) {
+            const t0 = Number(cFirst.turma_id);
+            const disc0 = Number(cFirst.disciplina_id);
+            const cellTurma0 = gpt[t0]?.[dSparse]?.[ps[0]];
+            if (!cellTurma0 || cellTurma0.co_professores?.length || cellTurma0.permitir_turmas_unidas) continue;
+            const meta0 = cellTurma0.locked_dupla_obrigatoria
+              ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: cellTurma0.dupla_obrigatoria_uid }
+              : null;
+
+            const targetWindows = [];
+            for (const dDest of otherActiveDays) {
+              for (let pSTo = 1; pSTo < periodosPorDia; pSTo++) {
+                if (gpp[pid]?.[dDest]?.[pSTo] || gpp[pid]?.[dDest]?.[pSTo + 1]) continue;
+                if (isPairBlockedForProf(pairGov, pSTo, payload?.preferencias, pid, rgWork, t0, dDest)) continue;
+                if (
+                  !professorPodeSemEvitarForte(dispoIdx, pid, dDest, pSTo) ||
+                  !professorPodeSemEvitarForte(dispoIdx, pid, dDest, pSTo + 1)
+                ) {
+                  continue;
+                }
+                const sc =
+                  scoreTargetSlotForProf(pid, dDest, pSTo) + scoreTargetSlotForProf(pid, dDest, pSTo + 1);
+                targetWindows.push({ dDest, pSTo, sc });
+              }
+            }
+            targetWindows.sort((a, b) => a.sc - b.sc);
+
+            for (const { dDest, pSTo } of targetWindows) {
+              const snapT = cloneGradeMap(gpt);
+              const snapP = cloneGradeMap(gpp);
+              const okMove = executePairBlockMoveInPlace(pid, t0, disc0, meta0, dSparse, ps[0], dDest, pSTo);
+              if (okMove) {
+                const validated = validateCandidateCommit(pid);
+                if (validated) {
+                  acceptValidatedCommit(pid, validated);
+                  freedOneDay = true;
+                  evacuatedAny = true;
+                  break;
+                }
+              }
+              restoreSnapshots(snapT, snapP);
+            }
+            if (freedOneDay) break;
+          }
+
+          // Subcaso 1B: 1 aula isolada OU 2 aulas avulsas (ex.: Quarta #1 em 8º ANO H e #6 em 8º ANO I!)
+          const lessonsToEvac = [];
+          let canBreakAll = true;
+          for (const pOrig of ps) {
+            const cpInfo = gpp[pid]?.[dSparse]?.[pOrig];
+            const tIdL = Number(cpInfo?.turma_id || 0);
+            const cellTL = gpt[tIdL]?.[dSparse]?.[pOrig];
+            if (!tIdL || !cellTL || !isCellMovableSingle(cellTL)) {
+              canBreakAll = false;
+              break;
+            }
+            lessonsToEvac.push({ t0: tIdL, disc0: Number(cellTL.disciplina_id), pOrig });
+          }
+          if (!canBreakAll) continue;
+
+          const snapTDay = cloneGradeMap(gpt);
+          const snapPDay = cloneGradeMap(gpp);
+          let allMovedOut = true;
+
+          for (const itemL of lessonsToEvac) {
+            const slotCands = [];
+            for (const dDest of otherActiveDays) {
+              for (let pDest = 1; pDest <= periodosPorDia; pDest++) {
+                if (gpp[pid]?.[dDest]?.[pDest]) continue;
+                if (!professorPodeSemEvitarForte(dispoIdx, pid, dDest, pDest)) continue;
+                slotCands.push({
+                  dDest,
+                  pDest,
+                  sc: scoreTargetSlotForProf(pid, dDest, pDest),
+                });
+              }
+            }
+            slotCands.sort((a, b) => a.sc - b.sc);
+
+            let movedThisLesson = false;
+            for (const { dDest, pDest } of slotCands) {
+              const snapStepT = cloneGradeMap(gpt);
+              const snapStepP = cloneGradeMap(gpp);
+              if (
+                executeSingleMoveInPlace(pid, itemL.t0, itemL.disc0, dSparse, itemL.pOrig, dDest, pDest) &&
+                areColleaguesUninjured(pid, null, true)
+              ) {
+                movedThisLesson = true;
+                break;
+              }
+              restoreSnapshots(snapStepT, snapStepP);
+            }
+
+            if (!movedThisLesson) {
+              allMovedOut = false;
+              break;
+            }
+          }
+
+          if (allMovedOut) {
+            const validated = validateCandidateCommit(pid);
+            if (validated) {
+              acceptValidatedCommit(pid, validated);
+              freedOneDay = true;
+              evacuatedAny = true;
+              break;
+            }
+          }
+          restoreSnapshots(snapTDay, snapPDay);
+        }
+
+        if (!freedOneDay) break;
+      }
+      return evacuatedAny;
+    }
+
+    // ── OPERADOR 2 & 3: Colapso de Super-Janelas e Janelas Simples (Intra-Dia e Inter-Dias) ──
+    function tryCollapseGapsOfProf(pid) {
+      let improvedAny = false;
+      for (let pass = 0; pass < 4; pass++) {
+        if (Date.now() - startOpt >= maxBudgetMs) break;
+        const st = curStatsMap.get(pid);
+        if (!st || st.janelasTotal <= 0) break;
+
+        let stepImproved = false;
+        const daysWithGaps = st.diasAtivos
+          .map(d => ({ d, info: st.porDia.get(d) }))
+          .filter(({ info }) => info && info.janelas > 0)
+          .sort((a, b) => b.info.janelas - a.info.janelas);
+
+        for (const { d, info } of daysWithGaps) {
+          if (stepImproved || Date.now() - startOpt >= maxBudgetMs) break;
+          const ps = info.periods;
+
+          // Prioriza mover as pontas isoladas (firstP e lastP) que causam o buraco!
+          const candidateOrigins = uniq([ps[0], ps[ps.length - 1], ...ps]);
+
+          for (const pFrom of candidateOrigins) {
+            if (stepImproved) break;
+            const cpCell = gpp[pid]?.[d]?.[pFrom];
+            const t0 = Number(cpCell?.turma_id || 0);
+            const cellT0 = gpt[t0]?.[d]?.[pFrom];
+            if (!t0 || !cellT0) continue;
+
+            // A) Se `pFrom` faz parte de uma dupla 2h móvel dentro do dia `d`, tenta deslizar o bloco 2h inteiro p/ fechar a janela
+            const partnerP =
+              pFrom < periodosPorDia &&
+              gpt[t0]?.[d]?.[pFrom + 1] &&
+              Number(gpt[t0][d][pFrom + 1].disciplina_id) === Number(cellT0.disciplina_id) &&
+              Number(gpt[t0][d][pFrom + 1].professor_id) === pid
+                ? pFrom + 1
+                : null;
+
+            if (
+              partnerP &&
+              !cellT0.locked &&
+              !cellT0.locked_simultaneo &&
+              !cellT0.co_professores?.length &&
+              !cellT0.permitir_turmas_unidas
+            ) {
+              const meta0 = cellT0.locked_dupla_obrigatoria
+                ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: cellT0.dupla_obrigatoria_uid }
+                : null;
+              for (let pSTo = 1; pSTo < periodosPorDia; pSTo++) {
+                if (pSTo === pFrom) continue;
+                const remPs = ps.filter(x => x !== pFrom && x !== partnerP);
+                const newPs = uniq([...remPs, pSTo, pSTo + 1]).sort((a, b) => a - b);
+                if (newPs.length !== ps.length) continue;
+                const newGaps = newPs[newPs.length - 1] - newPs[0] + 1 - newPs.length;
+                if (newGaps >= info.janelas) continue;
+
+                const snapT = cloneGradeMap(gpt);
+                const snapP = cloneGradeMap(gpp);
+                if (executePairBlockMoveInPlace(pid, t0, Number(cellT0.disciplina_id), meta0, d, pFrom, d, pSTo)) {
+                  const validated = validateCandidateCommit(pid);
+                  if (validated) {
+                    acceptValidatedCommit(pid, validated);
+                    stepImproved = true;
+                    improvedAny = true;
+                    break;
+                  }
+                }
+                restoreSnapshots(snapT, snapP);
+              }
+              if (stepImproved) break;
+            }
+
+            if (!isCellMovableSingle(cellT0)) continue;
+            const disc0 = Number(cellT0.disciplina_id);
+
+            // B) Compactação Intra-Dia: move `(d, pFrom)` para um slot vazio `(d, pTo)` no mesmo dia `d` que reduza `janelas`
+            const intraTargets = [];
+            for (let pTo = 1; pTo <= periodosPorDia; pTo++) {
+              if (pTo === pFrom || gpp[pid]?.[d]?.[pTo]) continue;
+              if (!professorPodeSemEvitarForte(dispoIdx, pid, d, pTo)) continue;
+              const nextPs = [...ps.filter(x => x !== pFrom), pTo].sort((a, b) => a - b);
+              const nextGaps = nextPs.length >= 2 ? nextPs[nextPs.length - 1] - nextPs[0] + 1 - nextPs.length : 0;
+              if (nextGaps < info.janelas) {
+                intraTargets.push({ pTo, nextGaps });
+              }
+            }
+            intraTargets.sort((a, b) => a.nextGaps - b.nextGaps);
+
+            for (const { pTo } of intraTargets) {
+              const snapT = cloneGradeMap(gpt);
+              const snapP = cloneGradeMap(gpp);
+              if (executeSingleMoveInPlace(pid, t0, disc0, d, pFrom, d, pTo)) {
+                const validated = validateCandidateCommit(pid);
+                if (validated) {
+                  acceptValidatedCommit(pid, validated);
+                  stepImproved = true;
+                  improvedAny = true;
+                  break;
+                }
+              }
+              restoreSnapshots(snapT, snapP);
+            }
+            if (stepImproved) break;
+
+            // C) Resgate Inter-Dias de Ponta Causadora de Janela: transfere `(d, pFrom)` para slot contíguo/buraco em outro dia ativo `dOther`
+            const remOnD = ps.filter(x => x !== pFrom);
+            const remGapsOnD =
+              remOnD.length >= 2 ? remOnD[remOnD.length - 1] - remOnD[0] + 1 - remOnD.length : 0;
+            if (remOnD.length >= 2 && remGapsOnD < info.janelas) {
+              const interTargets = [];
+              for (const dOther of st.diasAtivos) {
+                if (dOther === d) continue;
+                for (let pTo = 1; pTo <= periodosPorDia; pTo++) {
+                  if (gpp[pid]?.[dOther]?.[pTo]) continue;
+                  if (!professorPodeSemEvitarForte(dispoIdx, pid, dOther, pTo)) continue;
+                  const sc = scoreTargetSlotForProf(pid, dOther, pTo);
+                  if (sc <= 0) interTargets.push({ dOther, pTo, sc });
+                }
+              }
+              interTargets.sort((a, b) => a.sc - b.sc);
+
+              for (const { dOther, pTo } of interTargets) {
+                const snapT = cloneGradeMap(gpt);
+                const snapP = cloneGradeMap(gpp);
+                if (executeSingleMoveInPlace(pid, t0, disc0, d, pFrom, dOther, pTo)) {
+                  const validated = validateCandidateCommit(pid);
+                  if (validated) {
+                    acceptValidatedCommit(pid, validated);
+                    stepImproved = true;
+                    improvedAny = true;
+                    break;
+                  }
+                }
+                restoreSnapshots(snapT, snapP);
+              }
+            }
+          }
+        }
+
+        if (!stepImproved) break;
+      }
+      return improvedAny;
+    }
+
+    // Seleciona e ordena os professores candidatos por criticidade ergonômica real:
+    // Prioridade máxima para professores presos na escola com super-janelas (ex.: #1 e #6 = 4 vagos!) e múltiplas janelas,
+    // seguidos por dias esparsos evitáveis sem janelas.
+    const candidatePriorityScore = st =>
+      (st.maiorJanelaDia >= 3 ? 60000 : st.maiorJanelaDia === 2 ? 35000 : 0) +
+      st.janelasTotal * 4500 +
+      st.painScore;
+
+    const candidateProfs = allProfIds
+      .filter(pid => !targetFilterSet || targetFilterSet.has(pid))
+      .map(pid => origStatsMap.get(pid))
+      .filter(st => st && st.totalAulas > 0 && (st.diasExtrasEvitaveis > 0 || st.janelasTotal > 0))
+      .sort((a, b) => candidatePriorityScore(b) - candidatePriorityScore(a));
+
+    for (const stCand of candidateProfs) {
+      if (Date.now() - startOpt >= maxBudgetMs) break;
+      const pid = stCand.professor_id;
+      tryEvacuateSparseDaysOfProf(pid);
+      tryCollapseGapsOfProf(pid);
+      // Se o colapso de janelas reduziu algum dia para 1 aula avulsa, tenta novamente evacuar o dia inteiro!
+      const stMid = curStatsMap.get(pid);
+      if (stMid && stMid.diasExtrasEvitaveis > 0 && stMid.diasUmaAula > 0) {
+        tryEvacuateSparseDaysOfProf(pid);
+      }
+    }
+
+    // Compila o relatório Antes × Depois apenas para os professores que obtiveram melhoria real verificada
+    const melhorias = [];
+    let diasFolgaGanhosTotal = 0;
+    let janelasAntesGlobal = 0;
+    let janelasDepoisGlobal = 0;
+
+    for (const pid of allProfIds) {
+      const stOrig = origStatsMap.get(pid);
+      const stFinal = curStatsMap.get(pid);
+      if (!stOrig || !stFinal) continue;
+      janelasAntesGlobal += stOrig.janelasTotal;
+      janelasDepoisGlobal += stFinal.janelasTotal;
+
+      const diasGanhos = stOrig.diasAtivos.length - stFinal.diasAtivos.length;
+      const janelasEliminadas = stOrig.janelasTotal - stFinal.janelasTotal;
+      const maiorJanelaReduzida = stOrig.maiorJanelaDia - stFinal.maiorJanelaDia;
+
+      if (diasGanhos > 0 || janelasEliminadas > 0 || (diasGanhos === 0 && janelasEliminadas === 0 && maiorJanelaReduzida > 0)) {
+        const finalSet = new Set(stFinal.diasAtivos);
+        const diasLiberados = stOrig.diasAtivos.filter(d => !finalSet.has(d));
+        const diasLiberadosNomes = diasLiberados.map(d => DIAS_PT_OPT[d] || `Dia ${d}`);
+
+        if (diasGanhos > 0) diasFolgaGanhosTotal += diasGanhos;
+
+        const partesGanho = [];
+        if (diasLiberadosNomes.length > 0) {
+          partesGanho.push(
+            `Liberado(a) de ${diasLiberadosNomes.join(" e ")} (+${diasLiberadosNomes.length} dia${diasLiberadosNomes.length > 1 ? "s" : ""} livre${diasLiberadosNomes.length > 1 ? "s" : ""})`
+          );
+        }
+        if (janelasEliminadas > 0) {
+          partesGanho.push(
+            stFinal.janelasTotal === 0
+              ? `zerou todas as ${janelasEliminadas} janela(s)`
+              : `-${janelasEliminadas} janela(s) eliminada(s)`
+          );
+        } else if (maiorJanelaReduzida > 0) {
+          partesGanho.push(`reduziu maior buraco de ${stOrig.maiorJanelaDia} p/ ${stFinal.maiorJanelaDia} aula(s)`);
+        }
+
+        const piorDiaOrig = stOrig.diasAtivos
+          .map(d => ({ d, info: stOrig.porDia.get(d) }))
+          .sort((a, b) => (b.info?.janelas || 0) - (a.info?.janelas || 0))[0];
+        const obsPiorAntes =
+          piorDiaOrig?.info?.janelas >= 2
+            ? ` (${DIAS_PT_OPT[piorDiaOrig.d] || `Dia ${piorDiaOrig.d}`} c/ ${piorDiaOrig.info.janelas} vagos entre aulas)`
+            : "";
+
+        melhorias.push({
+          professor_id: pid,
+          professor_nome: getProfLabel(pid),
+          total_aulas: stFinal.totalAulas,
+          dias_antes: stOrig.diasAtivos.length,
+          dias_depois: stFinal.diasAtivos.length,
+          dias_liberados: diasLiberados,
+          dias_liberados_nomes: diasLiberadosNomes,
+          janelas_antes: stOrig.janelasTotal,
+          janelas_depois: stFinal.janelasTotal,
+          maior_janela_antes: stOrig.maiorJanelaDia,
+          maior_janela_depois: stFinal.maiorJanelaDia,
+          resumo_curto: partesGanho.join(" e "),
+          detalhe_antes: `${stOrig.diasAtivos.length} dia(s) na escola • ${stOrig.janelasTotal} janela(s)${obsPiorAntes}`,
+          detalhe_depois: `${stFinal.diasAtivos.length} dia(s) na escola${
+            diasLiberadosNomes.length > 0 ? ` (${diasLiberadosNomes.join(" e ")} 100% livre)` : ""
+          } • ${stFinal.janelasTotal === 0 ? "0 janelas (aulas contínuas)" : `${stFinal.janelasTotal} janela(s)`}`,
+        });
+      }
+    }
+
+    melhorias.sort((a, b) => {
+      const dA = (a.dias_antes - a.dias_depois) * 100 + (a.janelas_antes - a.janelas_depois);
+      const dB = (b.dias_antes - b.dias_depois) * 100 + (b.janelas_antes - b.janelas_depois);
+      return dB - dA;
+    });
+
+    if (melhorias.length === 0) {
+      return {
+        ...emptyReturn,
+        tempo_ms: Date.now() - startOpt,
+        janelas_antes: janelasAntesGlobal,
+        janelas_depois: janelasAntesGlobal,
+      };
+    }
+
+    const finalQual = evaluateGradePedagogicalQuality(
+      gpt,
+      diasList,
+      periodosPorDia,
+      rc01MaxConsecutivas,
+      rc02Cfg,
+      rgWork,
+      turnoKey,
+      dispoIdx,
+      blocosSimultaneos,
+      gpp
+    );
+
+    const metricsOtimizadas = {
+      ...(baseResult.metrics || {}),
+      janelas_docentes: finalQual.janelasDocentesTotal,
+      pares_geminados: finalQual.paresGeminados,
+      duplas_recreio_autorizadas: finalQual.duplasRecreioAutorizadas,
+    };
+
+    return {
+      aplicavel: true,
+      tempo_ms: Date.now() - startOpt,
+      melhorias,
+      dias_folga_ganhos_total: diasFolgaGanhosTotal,
+      janelas_eliminadas_total: Math.max(0, janelasAntesGlobal - janelasDepoisGlobal),
+      janelas_antes: janelasAntesGlobal,
+      janelas_depois: janelasDepoisGlobal,
+      grade_por_turma_otimizada: gpt,
+      grade_por_professor_otimizada: gpp,
+      metrics_otimizadas: metricsOtimizadas,
+    };
+  }
+
   // Se estiver executando dentro de um Web Worker
   if (workerScope && typeof workerScope.postMessage === "function") {
     let stopRequested = false;
@@ -10655,6 +12037,8 @@ function solverWorkerBootstrap(workerScope) {
                   finalResult,
                   sendDiagHeartbeat
                 );
+              } else if (toInt(finalResult?.metrics?.aulas_alocadas, 0) > 0) {
+                finalResult.otimizacao_docente_pos100 = otimizarQualidadeDocentePos100(rawPayload, finalResult);
               }
 
               workerScope.postMessage({
@@ -10710,6 +12094,9 @@ function solverWorkerBootstrap(workerScope) {
                 cleanPerfectFoundCount >= 25
               ) {
                 finalizeResultWithDiff(bestResult);
+                if (bestResult && toInt(bestResult?.metrics?.aulas_alocadas, 0) > 0) {
+                  bestResult.otimizacao_docente_pos100 = otimizarQualidadeDocentePos100(rawPayload, bestResult);
+                }
                 workerScope.postMessage({
                   type: "done",
                   iter,
@@ -10748,13 +12135,21 @@ function solverWorkerBootstrap(workerScope) {
     };
   }
 
-  return { runGreedySolver, auditarImpossibilidadeMatematica, buildDiagnosticoCerteiroUrania, computeGradeDiffRatio, buildPrevGradeIndex };
+  return {
+    runGreedySolver,
+    auditarImpossibilidadeMatematica,
+    buildDiagnosticoCerteiroUrania,
+    otimizarQualidadeDocentePos100,
+    computeGradeDiffRatio,
+    buildPrevGradeIndex,
+  };
 }
 
 const localInstance = solverWorkerBootstrap(null);
 export const runGreedySolverLocal = localInstance.runGreedySolver;
 export const auditarImpossibilidadeMatematicaLocal = localInstance.auditarImpossibilidadeMatematica;
 export const buildDiagnosticoCerteiroUraniaLocal = localInstance.buildDiagnosticoCerteiroUrania;
+export const otimizarQualidadeDocentePos100Local = localInstance.otimizarQualidadeDocentePos100;
 
 /**
  * Executa o Motor Solver 2.0 em um Web Worker real (Blob Worker),
@@ -10766,4 +12161,5 @@ export default {
   runGreedySolver,
   auditarImpossibilidadeMatematica: auditarImpossibilidadeMatematicaLocal,
   buildDiagnosticoCerteiroUrania: buildDiagnosticoCerteiroUraniaLocal,
+  otimizarQualidadeDocentePos100: otimizarQualidadeDocentePos100Local,
 };
