@@ -30,6 +30,9 @@ function solverWorkerBootstrap(workerScope) {
     const out = {};
     for (const [id, diasObj] of Object.entries(gradeMap || {})) {
       out[id] = {};
+      if (diasObj && diasObj._turmaId) {
+        Object.defineProperty(out[id], "_turmaId", { value: Number(diasObj._turmaId), enumerable: false });
+      }
       for (const [d, perObj] of Object.entries(diasObj || {})) {
         out[id][d] = {};
         for (const [p, cell] of Object.entries(perObj || {})) {
@@ -56,8 +59,12 @@ function solverWorkerBootstrap(workerScope) {
 
       if (status === "indisponivel" || status === "bloqueado" || status === "excluir") {
         idx.set(`${profId}|${dia}|${per}`, "indisponivel");
-      } else if (status === "evitar") {
+      } else if (status === "evitar_forte") {
         if (idx.get(`${profId}|${dia}|${per}`) !== "indisponivel") {
+          idx.set(`${profId}|${dia}|${per}`, "evitar_forte");
+        }
+      } else if (status === "evitar") {
+        if (!idx.has(`${profId}|${dia}|${per}`)) {
           idx.set(`${profId}|${dia}|${per}`, "evitar");
         }
       }
@@ -211,6 +218,15 @@ function solverWorkerBootstrap(workerScope) {
     return dispoIdx.get(`${professorId}|${dia}|${periodo}`) === "evitar";
   }
 
+  function professorEvitaForte(dispoIdx, professorId, dia, periodo) {
+    if (!dispoIdx) return false;
+    return dispoIdx.get(`${professorId}|${dia}|${periodo}`) === "evitar_forte";
+  }
+
+  function professorPodeSemEvitarForte(dispoIdx, professorId, dia, periodo) {
+    return professorPode(dispoIdx, professorId, dia, periodo) && !professorEvitaForte(dispoIdx, professorId, dia, periodo);
+  }
+
   function countProfessorAvailableSlots(dispoIdx, professorId, diasList, periodosPorDia) {
     let available = 0;
     for (const d of diasList) {
@@ -279,6 +295,116 @@ function solverWorkerBootstrap(workerScope) {
     if (!rc02Cfg) return 2;
     const override = rc02Cfg.porDisciplina?.[disciplinaId];
     return clamp(toInt(override ?? rc02Cfg.maxPadrao ?? 2, 2), 1, 6);
+  }
+
+  function getPrefProfessor(preferencias, professorId) {
+    if (!preferencias || !professorId) return null;
+    const pNum = toInt(professorId, 0);
+    if (!pNum) return null;
+    if (preferencias instanceof Map) {
+      return preferencias.get(pNum) || preferencias.get(String(pNum)) || null;
+    }
+    return preferencias[pNum] || preferencias[String(pNum)] || null;
+  }
+
+  function getModoAulasDuplasProfessor(preferencias, professorId, regrasGerais = null) {
+    const prefsSrc = preferencias || regrasGerais?._preferenciasRef || null;
+    const pref = getPrefProfessor(prefsSrc, professorId);
+    const modoRaw = String(pref?.modo_aulas_duplas || pref?.regras_json?.modo_aulas_duplas || "")
+      .trim()
+      .toLowerCase();
+    if (modoRaw === "obrigatorio" || pref?.obrigatorio_aula_dupla) return "obrigatorio";
+    if (modoRaw === "simples" || pref?.prefere_aula_unica) return "simples";
+    if (modoRaw === "prioritario" || pref?.prefere_aula_dupla) return "prioritario";
+    return regrasGerais && regrasGerais.preferencia_aulas_duplas === false ? "simples" : "prioritario";
+  }
+
+  function professorAutorizaDuplaRecreio(preferencias, professorId, regrasGerais = null) {
+    const prefsSrc = preferencias || regrasGerais?._preferenciasRef || null;
+    const pref = getPrefProfessor(prefsSrc, professorId);
+    if (!pref) return false;
+    const modo = getModoAulasDuplasProfessor(prefsSrc, professorId, regrasGerais);
+    if (modo !== "obrigatorio") return false;
+    return Boolean(pref.autorizar_dupla_recreio ?? pref?.regras_json?.autorizar_dupla_recreio);
+  }
+
+  function isPairBlockedForProf(pairGov, pStart, preferencias, professorId, regrasGerais = null) {
+    if (!pairGov) return false;
+    if (!pairGov.isPairBlocked(pStart)) return false;
+    const pInfo = pairGov.getPairInfo(pStart);
+    if (pInfo?.cortaRecreio && professorId && professorAutorizaDuplaRecreio(preferencias, professorId, regrasGerais)) {
+      return false;
+    }
+    return true;
+  }
+
+  function buildTetoAulaSimplesMap(
+    demandasNorm,
+    validFixos,
+    dispoIdx,
+    diasList,
+    periodosPorDia,
+    preferencias,
+    regrasGerais,
+    poloNonSimplesPairsSet = null
+  ) {
+    const map = new Map();
+    if (!Array.isArray(demandasNorm) || demandasNorm.length === 0) return map;
+
+    const diasLivresPorProf = new Map();
+    const countDiasLivres = (pId) => {
+      if (diasLivresPorProf.has(pId)) return diasLivresPorProf.get(pId);
+      let c = 0;
+      for (const d of diasList) {
+        let okDia = false;
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (professorPode(dispoIdx, pId, d, p)) {
+            okDia = true;
+            break;
+          }
+        }
+        if (okDia) c++;
+      }
+      const res = Math.max(1, c);
+      diasLivresPorProf.set(pId, res);
+      return res;
+    };
+
+    const fixosPorTurmaDiscDia = new Map();
+    for (const sf of validFixos || []) {
+      const k = `${sf.turma_id}|${sf.disciplina_id}|${sf.dia}`;
+      fixosPorTurmaDiscDia.set(k, (fixosPorTurmaDiscDia.get(k) || 0) + 1);
+    }
+
+    for (const dem of demandasNorm) {
+      const pId = toInt(dem.professor_id, 0);
+      const tId = toInt(dem.turma_id, 0);
+      const dId = toInt(dem.disciplina_id, 0);
+      if (!pId || !tId || !dId) continue;
+      if (poloNonSimplesPairsSet && poloNonSimplesPairsSet.has(`${tId}|${dId}`)) continue;
+      if (getModoAulasDuplasProfessor(preferencias, pId, regrasGerais) !== "simples") continue;
+
+      const diasLivres = countDiasLivres(pId);
+      let teto = Math.max(1, Math.ceil((dem.aulas_semanais || 1) / diasLivres));
+      for (const dia of diasList) {
+        const fxDia = fixosPorTurmaDiscDia.get(`${tId}|${dId}|${dia}`) || 0;
+        if (fxDia > teto) teto = fxDia;
+      }
+      map.set(`${tId}|${dId}`, teto);
+    }
+    return map;
+  }
+
+  function getMaxAulasDiaEfetivo(turmaId, disciplinaId, professorId, rc02Cfg, regrasGerais) {
+    const baseMax = getRc02MaxForDisc(rc02Cfg, disciplinaId);
+    const tetoSimplesMap = regrasGerais?._tetoAulaSimplesMap;
+    if (tetoSimplesMap && turmaId && disciplinaId) {
+      const tetoSimples = tetoSimplesMap.get(`${Number(turmaId)}|${Number(disciplinaId)}`);
+      if (tetoSimples !== undefined) {
+        return Math.min(baseMax, tetoSimples);
+      }
+    }
+    return baseMax;
   }
 
   function countDiscInDay(turmaGrade, dia, disciplinaId) {
@@ -722,6 +848,7 @@ function solverWorkerBootstrap(workerScope) {
     dia,
     periodo,
     disciplinaId,
+    professorId = 0,
     periodosPorDia,
     rc01MaxConsecutivas = 2,
     rc02Cfg = null,
@@ -732,6 +859,7 @@ function solverWorkerBootstrap(workerScope) {
     let countExisting = 0;
     let minP = periodo;
     let maxP = periodo;
+    let resolvedProfId = toInt(professorId, 0);
     const exclMap = strictPedagogical ? buildExcludentesMap(regrasGerais) : null;
     const exclSet = exclMap ? exclMap.get(Number(disciplinaId)) : null;
 
@@ -745,6 +873,7 @@ function solverWorkerBootstrap(workerScope) {
       }
       if (cellDiscId === Number(disciplinaId)) {
         countExisting++;
+        if (!resolvedProfId && cell.professor_id) resolvedProfId = Number(cell.professor_id);
         if (p < minP) minP = p;
         if (p > maxP) maxP = p;
       }
@@ -753,7 +882,13 @@ function solverWorkerBootstrap(workerScope) {
     if (countExisting === 0) return true;
 
     const totalAfter = countExisting + 1;
-    const maxDia = getRc02MaxForDisc(rc02Cfg, disciplinaId);
+    const maxDia = getMaxAulasDiaEfetivo(
+      turmaGrade?._turmaId || 0,
+      disciplinaId,
+      resolvedProfId,
+      rc02Cfg,
+      regrasGerais
+    );
     const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
 
     // Regra 1: Jamais permitir aulas separadas da mesma disciplina no mesmo dia (ex: 1º e 6º horário)
@@ -761,14 +896,14 @@ function solverWorkerBootstrap(workerScope) {
       return false;
     }
 
-    // Regra 2: Respeitar máximo de aulas por dia, máximo de consecutivas e bloqueio de recreio/pares bloqueados
+    // Regra 2: Respeitar máximo de aulas por dia (incluindo Aula Simples = 1/dia), máximo de consecutivas e bloqueio de recreio/pares
     if (strictPedagogical) {
       if (totalAfter > maxDia) return false;
       if (totalAfter > rc01MaxConsecutivas) return false;
 
       const pairGov = buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
       for (let p = minP; p < maxP; p++) {
-        if (pairGov.isPairBlocked(p)) {
+        if (isPairBlockedForProf(pairGov, p, null, resolvedProfId, regrasGerais)) {
           return false;
         }
       }
@@ -799,10 +934,11 @@ function solverWorkerBootstrap(workerScope) {
       const dId = Number(cell.disciplina_id);
       let st = byDisc.get(dId);
       if (!st) {
-        st = { count: 0, minP: p, maxP: p, allLocked: true };
+        st = { count: 0, minP: p, maxP: p, allLocked: true, profId: toInt(cell.professor_id, 0) };
         byDisc.set(dId, st);
       }
       st.count++;
+      if (!st.profId && cell.professor_id) st.profId = toInt(cell.professor_id, 0);
       if (p < st.minP) st.minP = p;
       if (p > st.maxP) st.maxP = p;
       if (!cell.locked) st.allLocked = false;
@@ -819,12 +955,18 @@ function solverWorkerBootstrap(workerScope) {
       }
 
       if (strictPedagogical) {
-        const maxDia = getRc02MaxForDisc(rc02Cfg, dId);
+        const maxDia = getMaxAulasDiaEfetivo(
+          turmaGrade?._turmaId || 0,
+          dId,
+          st.profId,
+          rc02Cfg,
+          regrasGerais
+        );
         if (st.count > maxDia) return false;
         if (st.count > rc01MaxConsecutivas) return false;
 
         for (let p = st.minP; p < st.maxP; p++) {
-          if (pairGov.isPairBlocked(p)) {
+          if (isPairBlockedForProf(pairGov, p, null, st.profId, regrasGerais)) {
             return false;
           }
         }
@@ -909,7 +1051,9 @@ function solverWorkerBootstrap(workerScope) {
   }) {
     let score = 0;
 
-    if (professorEvita(dispoIdx, professorId, dia, periodo)) {
+    if (professorEvitaForte(dispoIdx, professorId, dia, periodo)) {
+      score += 135000;
+    } else if (professorEvita(dispoIdx, professorId, dia, periodo)) {
       score += 1800;
     }
     if (professorEvitaInterturno(dispoIdx, professorId, dia, periodo)) {
@@ -950,11 +1094,12 @@ function solverWorkerBootstrap(workerScope) {
     const leftSame = leftCell && Number(leftCell.disciplina_id) === Number(disciplinaId);
     const rightSame = rightCell && Number(rightCell.disciplina_id) === Number(disciplinaId);
 
+    const modoDuplasProf = getModoAulasDuplasProfessor(null, professorId, regrasGerais);
+    const profPrefereUnica = modoDuplasProf === "simples" || Boolean(preferenciasProfessor?.prefere_aula_unica);
     const prefDuplasEscola = regrasGerais ? Boolean(regrasGerais.preferencia_aulas_duplas) : true;
-    const profPrefereUnica = Boolean(preferenciasProfessor?.prefere_aula_unica);
-    const prefDuplas = prefDuplasEscola && !profPrefereUnica;
+    const prefDuplas = modoDuplasProf === "obrigatorio" || modoDuplasProf === "prioritario" || (prefDuplasEscola && !profPrefereUnica);
     const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
-    const maxDia = getRc02MaxForDisc(rc02Cfg, disciplinaId);
+    const maxDia = getMaxAulasDiaEfetivo(turmaGrade?._turmaId || 0, disciplinaId, professorId, rc02Cfg, regrasGerais);
     const inDay = countDiscInDay(turmaGrade, dia, disciplinaId);
     const strictCap = !!rc02Cfg?.strictCapMock;
 
@@ -986,20 +1131,24 @@ function solverWorkerBootstrap(workerScope) {
       if (leftSame || rightSame) {
         const pStart = leftSame ? periodo - 1 : periodo;
         const pInfo = pairGov.getPairInfo(pStart);
-        if (pInfo?.modo === "bloqueado") {
+        const blockedForThisProf = isPairBlockedForProf(pairGov, pStart, null, professorId, regrasGerais);
+        if (blockedForThisProf) {
           score += 85000;
         } else if (consec <= rc01MaxConsecutivas && inDay < maxDia) {
-          score += pInfo ? pInfo.pairScoreBonus : -4800;
+          // Se o par corta o recreio mas foi autorizado individualmente pelo diretor p/ este professor, usa apenas como última opção (-1800 vs -5200/-7500)
+          score += pInfo?.modo === "bloqueado" ? -1800 : pInfo ? pInfo.pairScoreBonus : -4800;
         }
       } else if (inDay === 0) {
-        // Verifica se este slot possui vizinho imediato livre e permitido pela governança da escola para formar aula dupla depois
+        // Verifica se este slot possui vizinho imediato livre e permitido pela governança da escola/professor para formar aula dupla depois
         const leftInfo = periodo > 1 ? pairGov.getPairInfo(periodo - 1) : null;
         const rightInfo = periodo < periodosPorDia ? pairGov.getPairInfo(periodo) : null;
+        const leftBlocked = periodo > 1 ? isPairBlockedForProf(pairGov, periodo - 1, null, professorId, regrasGerais) : true;
+        const rightBlocked = periodo < periodosPorDia ? isPairBlockedForProf(pairGov, periodo, null, professorId, regrasGerais) : true;
 
         const canPairLeft =
           periodo > 1 &&
           leftInfo &&
-          leftInfo.modo !== "bloqueado" &&
+          !leftBlocked &&
           !turmaGrade?.[dia]?.[periodo - 1] &&
           !profGrade?.[dia]?.[periodo - 1] &&
           professorPode(dispoIdx, professorId, dia, periodo - 1);
@@ -1007,14 +1156,14 @@ function solverWorkerBootstrap(workerScope) {
         const canPairRight =
           periodo < periodosPorDia &&
           rightInfo &&
-          rightInfo.modo !== "bloqueado" &&
+          !rightBlocked &&
           !turmaGrade?.[dia]?.[periodo + 1] &&
           !profGrade?.[dia]?.[periodo + 1] &&
           professorPode(dispoIdx, professorId, dia, periodo + 1);
 
         if (canPairLeft || canPairRight) {
-          const bonusLeft = canPairLeft ? leftInfo.seedScoreBonus : 0;
-          const bonusRight = canPairRight ? rightInfo.seedScoreBonus : 0;
+          const bonusLeft = canPairLeft ? (leftInfo.modo === "bloqueado" ? -120 : leftInfo.seedScoreBonus) : 0;
+          const bonusRight = canPairRight ? (rightInfo.modo === "bloqueado" ? -120 : rightInfo.seedScoreBonus) : 0;
           score += Math.min(bonusLeft, bonusRight);
         } else {
           score += 650;
@@ -1064,6 +1213,7 @@ function solverWorkerBootstrap(workerScope) {
       }
     }
 
+    // Folga Móvel Automática (Urânia-Engine): se abrir este dia exceder `max_dias_trabalho_semana`, penaliza fortemente
     const maxDiasSemanaProf = toInt(preferenciasProfessor?.max_dias_trabalho_semana, 0);
     if (maxDiasSemanaProf > 0 && profDayCount === 0) {
       let diasAtivosProf = 0;
@@ -1082,10 +1232,20 @@ function solverWorkerBootstrap(workerScope) {
       }
     }
 
-    score += dia * 0.04;
+    const dayRank = regrasGerais?._dayRankMap ? (regrasGerais._dayRankMap.get(dia) ?? dia) : dia;
+    score += dayRank * (regrasGerais?._randomizeActive ? 2.2 : 0.04);
+    if (regrasGerais?._randomizeActive) {
+      score += (Math.random() - 0.5) * 32;
+    }
+    if (regrasGerais?._prevGradeIndex && turmaGrade?._turmaId) {
+      const prevEntry = regrasGerais._prevGradeIndex.get(`${turmaGrade._turmaId}|${dia}|${periodo}`);
+      if (prevEntry && prevEntry.disciplina_id === Number(disciplinaId)) {
+        score += 145;
+      }
+    }
 
     if (regrasGerais) {
-      if (evitaSepararRecreio && intAfter > 0) {
+      if (evitaSepararRecreio && intAfter > 0 && !professorAutorizaDuplaRecreio(null, professorId, regrasGerais)) {
         if (
           (periodo === intAfter && rightSame) ||
           (periodo === intAfter + 1 && leftSame)
@@ -1296,24 +1456,24 @@ function solverWorkerBootstrap(workerScope) {
           ? Math.min(baseSlack, ...coProfs.map(cp => profSlackMap.get(cp) ?? 30)) - 8
           : baseSlack;
       const pTurmas = profTurmasCount.get(d.professor_id)?.size || 1;
-      const groupJitter = randomize ? Math.random() * 5.0 : 0;
+      const groupJitter = randomize ? Math.random() * 14.0 : 0;
 
       for (let i = 0; i < count; i++) {
         let weight = 0;
-        const lessonJitter = randomize ? Math.random() * 1.5 : 0;
+        const lessonJitter = randomize ? Math.random() * 3.5 : 0;
 
         if (strategy === "dsatur_slack") {
-          weight = (40 - pSlack) * 500 + pTurmas * 80 + count * 15 + groupJitter * 20;
+          weight = (40 - pSlack) * 500 + pTurmas * 80 + count * 15 + groupJitter * 42;
         } else if (strategy === "group_turma") {
-          weight = pLoad * 250 + (d.turma_id % 50) * 10 + groupJitter * 10 + count;
+          weight = pLoad * 250 + (d.turma_id % 50) * 10 + groupJitter * 25 + count;
         } else if (strategy === "weight_desc") {
-          weight = count * 100 + pLoad * 2 + lessonJitter;
+          weight = count * 100 + pLoad * 2 + groupJitter * 18 + lessonJitter;
         } else if (strategy === "reverse_weight") {
-          weight = (20 - count) * 100 + pLoad * 2 + lessonJitter;
+          weight = (20 - count) * 100 + pLoad * 2 + groupJitter * 18 + lessonJitter;
         } else if (strategy === "random") {
           weight = Math.random() * 1000;
         } else {
-          weight = pLoad * 120 + (35 - pSlack) * 80 + count * 10 + lessonJitter;
+          weight = pLoad * 120 + (35 - pSlack) * 80 + count * 10 + groupJitter * 20 + lessonJitter;
         }
 
         lessons.push({
@@ -1348,8 +1508,55 @@ function solverWorkerBootstrap(workerScope) {
 
   function initGradePorTurma(turmaIds, diasList, periodosPorDia) {
     const out = {};
-    for (const id of turmaIds) out[id] = initEmptyGridForEntity(diasList, periodosPorDia);
+    for (const id of turmaIds) {
+      const g = initEmptyGridForEntity(diasList, periodosPorDia);
+      Object.defineProperty(g, "_turmaId", { value: Number(id), enumerable: false });
+      out[id] = g;
+    }
     return out;
+  }
+
+  function buildPrevGradeIndex(gradeAnterior) {
+    const map = new Map();
+    if (!gradeAnterior || typeof gradeAnterior !== "object") return map;
+    for (const [tIdStr, diasObj] of Object.entries(gradeAnterior)) {
+      const tId = toInt(tIdStr, 0);
+      if (!tId || !diasObj) continue;
+      for (const [dStr, perObj] of Object.entries(diasObj)) {
+        const d = toInt(dStr, 0);
+        if (!d || !perObj) continue;
+        for (const [pStr, cell] of Object.entries(perObj)) {
+          const p = toInt(pStr, 0);
+          if (!p || !cell || !cell.disciplina_id) continue;
+          map.set(`${tId}|${d}|${p}`, {
+            disciplina_id: Number(cell.disciplina_id),
+            professor_id: Number(cell.professor_id || 0),
+            locked: Boolean(cell.locked),
+          });
+        }
+      }
+    }
+    return map;
+  }
+
+  function computeGradeDiffRatio(gradePorTurma, prevIdx) {
+    if (!prevIdx || prevIdx.size === 0 || !gradePorTurma) return 0;
+    let comparable = 0;
+    let different = 0;
+    for (const [key, prevCell] of prevIdx.entries()) {
+      if (prevCell.locked) continue;
+      const [tStr, dStr, pStr] = key.split("|");
+      const curCell = gradePorTurma?.[tStr]?.[dStr]?.[pStr] || gradePorTurma?.[Number(tStr)]?.[Number(dStr)]?.[Number(pStr)] || null;
+      comparable++;
+      if (
+        !curCell ||
+        Number(curCell.disciplina_id) !== prevCell.disciplina_id ||
+        Number(curCell.professor_id) !== prevCell.professor_id
+      ) {
+        different++;
+      }
+    }
+    return comparable > 0 ? different / comparable : 0;
   }
 
   function initGradePorProfessor(profIds, diasList, periodosPorDia) {
@@ -1359,14 +1566,14 @@ function solverWorkerBootstrap(workerScope) {
   }
 
   function isCellProtected(cell) {
-    return Boolean(cell && (cell.locked || cell.locked_simultaneo));
+    return Boolean(cell && (cell.locked || cell.locked_simultaneo || cell.locked_dupla_obrigatoria));
   }
 
   function isCellLocked(gradePorTurma, gradePorProfessor, turmaId, profId, d, p) {
     const cT = turmaId ? gradePorTurma?.[turmaId]?.[d]?.[p] : null;
-    if (cT && (cT.locked || cT.locked_simultaneo)) return true;
+    if (cT && (cT.locked || cT.locked_simultaneo || cT.locked_dupla_obrigatoria)) return true;
     const cP = profId ? gradePorProfessor?.[profId]?.[d]?.[p] : null;
-    if (cP && (cP.locked || cP.locked_simultaneo)) return true;
+    if (cP && (cP.locked || cP.locked_simultaneo || cP.locked_dupla_obrigatoria)) return true;
     return false;
   }
 
@@ -1423,6 +1630,8 @@ function solverWorkerBootstrap(workerScope) {
       if (extraMeta.bloco_simultaneo_id) cellT.bloco_simultaneo_id = extraMeta.bloco_simultaneo_id;
       if (extraMeta.bloco_simultaneo_nome) cellT.bloco_simultaneo_nome = extraMeta.bloco_simultaneo_nome;
       if (extraMeta.locked_simultaneo) cellT.locked_simultaneo = true;
+      if (extraMeta.locked_dupla_obrigatoria) cellT.locked_dupla_obrigatoria = true;
+      if (extraMeta.dupla_obrigatoria_uid) cellT.dupla_obrigatoria_uid = extraMeta.dupla_obrigatoria_uid;
       if (extraMeta.permitir_turmas_unidas) cellT.permitir_turmas_unidas = true;
       if (extraMeta.united_room_key) cellT.united_room_key = extraMeta.united_room_key;
       if (toInt(extraMeta.extra_rooms_count, 0) > 0) cellT.extra_rooms_count = toInt(extraMeta.extra_rooms_count, 0);
@@ -1477,6 +1686,8 @@ function solverWorkerBootstrap(workerScope) {
         disciplina_id: discId,
         ...(locked ? { locked: true } : {}),
         ...(extraMeta?.locked_simultaneo ? { locked_simultaneo: true } : {}),
+        ...(extraMeta?.locked_dupla_obrigatoria ? { locked_dupla_obrigatoria: true } : {}),
+        ...(extraMeta?.dupla_obrigatoria_uid ? { dupla_obrigatoria_uid: extraMeta.dupla_obrigatoria_uid } : {}),
         ...(extraMeta?.bloco_simultaneo_id ? { bloco_simultaneo_id: extraMeta.bloco_simultaneo_id } : {}),
         ...(extraMeta?.permitir_turmas_unidas ? { permitir_turmas_unidas: true } : {}),
       };
@@ -1519,7 +1730,11 @@ function solverWorkerBootstrap(workerScope) {
     const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
     const recIdx = buildRecursosFisicosIndex(regrasGerais);
 
-    for (const bloco of blocosSimultaneos) {
+    const blocosOrdenados = randomize
+      ? [...blocosSimultaneos].sort(() => Math.random() - 0.5)
+      : blocosSimultaneos;
+
+    for (const bloco of blocosOrdenados) {
       const items = bloco.demandas || [];
       if (items.length < 2) continue;
 
@@ -1543,6 +1758,7 @@ function solverWorkerBootstrap(workerScope) {
           motivo: motivoConflito,
           detalhe: bloco.motivo_conflito_polo || null,
         });
+        // Fail-Closed: se o bloco é hard, retira as aulas do pool avulso para jamais espalhar aulas dessincronizadas
         if (bloco.modo === "hard") {
           for (const it of items) {
             const qtdRemover = Math.min(it.aulas_restantes || 0, bloco.aulas_sincronizadas || 0);
@@ -1590,6 +1806,7 @@ function solverWorkerBootstrap(workerScope) {
               Number(cell.professor_id) === Number(it.professor_id)
             ) {
               matchCount++;
+              // Anota metadados de super-aula mesmo nos slots fixos já existentes
               const meta = buildItemMeta(it);
               cell.bloco_simultaneo_id = meta.bloco_simultaneo_id;
               cell.bloco_simultaneo_nome = meta.bloco_simultaneo_nome;
@@ -1620,6 +1837,7 @@ function solverWorkerBootstrap(workerScope) {
             sincronizadasCount++;
             superAulasAlocadas += items.length;
           } else if (matchCount > 0 && missingItems.length > 0) {
+            // Tenta propagar para as turmas irmãs que ainda têm saldo restante
             const canPropagateAll = missingItems.every(it => {
               if ((it.aulas_restantes || 0) <= 0) return false;
               if (gradePorTurma[it.turma_id]?.[d]?.[p]) return false;
@@ -1677,6 +1895,7 @@ function solverWorkerBootstrap(workerScope) {
       let faltam = Math.min(Math.max(0, bloco.aulas_sincronizadas - sincronizadasCount), maxRestantesComum);
 
       const canPlaceBlockAtPeriod = (dia, periodo, extraDayLessons = 1) => {
+        // 1) Verifica turmas e TODOS os M professores do Polo (incluindo co_professores / salas extras do Caso B M > K)
         const checkedProfs = new Set();
         const checkSingleProf = (pId) => {
           if (!pId || checkedProfs.has(pId)) return true;
@@ -1715,6 +1934,7 @@ function solverWorkerBootstrap(workerScope) {
           if (!checkSingleProf(ep)) return false;
         }
 
+        // 2) Verifica capacidade de Salas/Laboratórios/Quadras somando todas as M salas simultâneas do Polo (unidas contam 1)
         if (recIdx && recIdx.hardList.length > 0) {
           for (const rec of recIdx.hardList) {
             let blockDemandOnRec = 0;
@@ -1743,6 +1963,7 @@ function solverWorkerBootstrap(workerScope) {
       if (faltam >= 2 && prefDuplas && rc01MaxConsecutivas >= 2) {
         while (faltam >= 2) {
           let bestPair = null;
+          const validPairs = [];
           for (const dia of diasList) {
             const canAnyTake2InDay = items.every(
               it =>
@@ -1793,12 +2014,24 @@ function solverWorkerBootstrap(workerScope) {
               }
               const pInfo = pairGov.getPairInfo(pStart);
               totalScore += (pInfo?.pairScoreBonus || -4000) * items.length;
-              if (randomize) totalScore += (Math.random() - 0.5) * 450;
+              if (randomize) {
+                // Amplitude proporcional ao tamanho do Polo para explorar diferentes dias e janelas (#1-#2, #4-#5, #2-#3, #5-#6)
+                totalScore += (Math.random() - 0.5) * 9500 * Math.max(1, items.length);
+              }
 
+              const candObj = { dia, pStart, pEnd, score: totalScore };
+              validPairs.push(candObj);
               if (!bestPair || totalScore < bestPair.score) {
-                bestPair = { dia, pStart, pEnd, score: totalScore };
+                bestPair = candObj;
               }
             }
+          }
+
+          if (randomize && validPairs.length > 1 && Math.random() < 0.35) {
+            // Evita escolher janelas com evitar_forte quando houver janela limpa
+            const cleanPairs = validPairs.filter(vp => vp.score < 50000);
+            const pool = cleanPairs.length > 0 ? cleanPairs : validPairs;
+            bestPair = pool[Math.floor(Math.random() * pool.length)];
           }
 
           if (!bestPair) break;
@@ -1914,20 +2147,839 @@ function solverWorkerBootstrap(workerScope) {
     return { superAulasAlocadas, divergencias, forcedUnplaced };
   }
 
-  function isPartOfGeminatedMandatoryPair(turmaGrade, dia, periodo, pairGov) {
-    if (!pairGov) return false;
+  function isMovableIntactMandatoryPair(c1, c2) {
+    if (!c1 || !c2) return false;
+    if (c1.locked || c2.locked || c1.locked_simultaneo || c2.locked_simultaneo) return false;
+    if (c1.co_professores?.length || c2.co_professores?.length) return false;
+    if (!c1.locked_dupla_obrigatoria || !c2.locked_dupla_obrigatoria) return false;
+    if (!c1.dupla_obrigatoria_uid || c1.dupla_obrigatoria_uid !== c2.dupla_obrigatoria_uid) return false;
+    return Number(c1.disciplina_id) === Number(c2.disciplina_id) && Number(c1.professor_id) === Number(c2.professor_id);
+  }
+
+  function isPartOfGeminatedMandatoryPair(turmaGrade, dia, periodo, pairGov, shieldMode = "mandatory_slots", regrasGerais = null) {
+    if (!pairGov || !shieldMode) return false;
     const row = turmaGrade?.[dia] || {};
     const cell = row[periodo];
     if (!cell || !cell.disciplina_id) return false;
-    if (periodo > 1 && pairGov.isPairMandatory(periodo - 1)) {
+    if (cell.locked_dupla_obrigatoria) return true;
+    const shieldPrio =
+      shieldMode === "all_pairs" &&
+      getModoAulasDuplasProfessor(null, cell.professor_id, regrasGerais) !== "simples";
+    if (
+      periodo > 1 &&
+      (pairGov.isPairMandatory(periodo - 1) ||
+        (shieldPrio && !isPairBlockedForProf(pairGov, periodo - 1, null, cell.professor_id, regrasGerais)))
+    ) {
       const left = row[periodo - 1];
       if (left && Number(left.disciplina_id) === Number(cell.disciplina_id)) return true;
     }
-    if (periodo < pairGov.periodosPorDia && pairGov.isPairMandatory(periodo)) {
+    if (
+      periodo < pairGov.periodosPorDia &&
+      (pairGov.isPairMandatory(periodo) ||
+        (shieldPrio && !isPairBlockedForProf(pairGov, periodo, null, cell.professor_id, regrasGerais)))
+    ) {
       const right = row[periodo + 1];
       if (right && Number(right.disciplina_id) === Number(cell.disciplina_id)) return true;
     }
     return false;
+  }
+
+  /**
+   * FASE -0.5 (Urânia-Engine): Alocação Atômica de Blocos 2h para Professores com 🔒 Obrigatório Aulas Duplas
+   * Respeita estritamente:
+   *  - Cada professor configurado com `modo_aulas_duplas === 'obrigatorio'` tem floor(carga/2) pares 2h indivisíveis;
+   *  - Exceção individual de intervalo (`autorizar_dupla_recreio`) usada APENAS em último caso (+6500 score penalty vs pares limpos);
+   *  - Deslizamento intra-dia (#4-#5 -> #5-#6 / #3-#4), permutações 2h e Cadeias de Kempe de Blocos 2h;
+   *  - Modo Fail-Closed: jamais quebra dupla obrigatória em 2 aulas simples (sinaliza impossibilidade exata).
+   */
+  function allocateTeacherMandatoryPairsPhase({
+    demandasAjustadas,
+    gradePorTurma,
+    gradePorProfessor,
+    dispoIdx,
+    diasList,
+    periodosPorDia,
+    rc01MaxConsecutivas,
+    rc02Cfg,
+    regrasGerais,
+    turno,
+    preferencias = null,
+    randomize = false,
+  }) {
+    const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
+    const exclMap = buildExcludentesMap(regrasGerais);
+    const recIdx = buildRecursosFisicosIndex(regrasGerais);
+    const forcedMandatoryUnplaced = [];
+    let pairUidSeq = 1;
+
+    function nextPairMeta(existingUid = null) {
+      return {
+        locked_dupla_obrigatoria: true,
+        dupla_obrigatoria_uid: existingUid || `dupla_ob_${pairUidSeq++}`,
+      };
+    }
+
+    function canPairFitDirect(tId, dId, pId, dia, pStart, allowRecreioProbe = false) {
+      const pEnd = pStart + 1;
+      if (pStart < 1 || pEnd > periodosPorDia) return false;
+      if (!allowRecreioProbe) {
+        if (isPairBlockedForProf(pairGov, pStart, preferencias, pId, regrasGerais)) return false;
+      } else {
+        const pInfo = pairGov.getPairInfo(pStart);
+        if (pairGov.isPairBlocked(pStart) && !pInfo?.cortaRecreio) return false;
+      }
+
+      const tGrade = gradePorTurma[tId];
+      const pGrade = gradePorProfessor[pId];
+      if (tGrade?.[dia]?.[pStart] || tGrade?.[dia]?.[pEnd]) return false;
+      if (pGrade?.[dia]?.[pStart] || pGrade?.[dia]?.[pEnd]) return false;
+      if (!professorPode(dispoIdx, pId, dia, pStart) || !professorPode(dispoIdx, pId, dia, pEnd)) return false;
+      if (!canProfRespectDailyCpfCap(dispoIdx, pGrade, pId, dia, 2)) return false;
+      if (
+        !canUseRecursosFisicosAt(gradePorTurma, regrasGerais, dia, pStart, dId, tId, null, true) ||
+        !canUseRecursosFisicosAt(gradePorTurma, regrasGerais, dia, pEnd, dId, tId, null, true)
+      ) {
+        return false;
+      }
+
+      const row = tGrade?.[dia] || {};
+      const exclSet = exclMap ? exclMap.get(Number(dId)) : null;
+      let existingCount = 0;
+      let minP = pStart;
+      let maxP = pEnd;
+
+      for (let p = 1; p <= periodosPorDia; p++) {
+        const c = row[p];
+        if (!c || !c.disciplina_id) continue;
+        const cd = Number(c.disciplina_id);
+        if (exclSet && exclSet.has(cd)) return false;
+        if (cd === Number(dId)) {
+          existingCount++;
+          if (p < minP) minP = p;
+          if (p > maxP) maxP = p;
+        }
+      }
+
+      const totalAfter = existingCount + 2;
+      const maxDia = Math.min(getMaxAulasDiaEfetivo(tId, dId, pId, rc02Cfg, regrasGerais), rc01MaxConsecutivas);
+      if (totalAfter > maxDia) return false;
+
+      if (existingCount > 0) {
+        const proibirSep = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+        if (proibirSep && maxP - minP + 1 !== totalAfter) return false;
+        if (!allowRecreioProbe) {
+          for (let q = minP; q < maxP; q++) {
+            if (isPairBlockedForProf(pairGov, q, preferencias, pId, regrasGerais)) return false;
+          }
+        }
+      }
+
+      return true;
+    }
+
+    function scorePairWindow(tId, dId, pId, dia, pStart) {
+      const pEnd = pStart + 1;
+      let score = 0;
+      for (const per of [pStart, pEnd]) {
+        if (professorEvitaForte(dispoIdx, pId, dia, per)) score += 135000;
+        else if (professorEvita(dispoIdx, pId, dia, per)) score += 1800;
+        if (professorEvitaInterturno(dispoIdx, pId, dia, per)) score += 28000;
+      }
+      if (exceedsSoftDailyCpfCap(dispoIdx, gradePorProfessor[pId], pId, dia)) {
+        score += 25000;
+      }
+      if (recIdx?.byDisc?.has(toInt(dId, 0))) {
+        for (const rec of recIdx.byDisc.get(toInt(dId, 0)) || []) {
+          const u1 = countRecursoUsageAt(gradePorTurma, rec, dia, pStart, tId, null);
+          const u2 = countRecursoUsageAt(gradePorTurma, rec, dia, pEnd, tId, null);
+          const uMax = Math.max(u1, u2);
+          if (rec.modo === "soft" && uMax >= rec.capacidade) score += 32000;
+          else if (uMax > 0) score += uMax * 20;
+        }
+      }
+
+      const pInfo = pairGov.getPairInfo(pStart);
+      if (pInfo?.modo === "obrigatorio") {
+        score -= 8500 + Math.max(0, 8 - (pInfo.rank || 0)) * 280;
+      } else if (pInfo?.modo === "prioritario") {
+        score -= 6200 + Math.max(0, 8 - (pInfo.rank || 0)) * 220;
+      } else if (pInfo?.modo === "permitido") {
+        score -= 3700 + Math.max(0, 8 - (pInfo.rank || 0)) * 140;
+      } else {
+        // Par #3-#4 atravessando o recreio (autorizado p/ este professor): usado ESTRITAMENTE em último caso!
+        score += 6800;
+      }
+
+      // Balanceamento de Congestão de Coluna Horária (Teorema de Hall em Pares Sincronizados):
+      // Evita que 100% das turmas travem #1-#2 e #4-#5 simultaneamente deixando zero janelas em #1,#2,#4,#5
+      // para professores de alta carga (28h-30h) de Aula Simples / Prioridade.
+      if (pInfo?.modo !== "bloqueado" && pInfo?.modo !== "obrigatorio") {
+        const allTurmaEntries = Object.entries(gradePorTurma || {});
+        const nTurmas = allTurmaEntries.length;
+        if (nTurmas >= 4) {
+          let occCol1 = 0;
+          let occCol2 = 0;
+          for (const [otherT, tG] of allTurmaEntries) {
+            if (Number(otherT) === Number(tId)) continue;
+            if (tG?.[dia]?.[pStart]) occCol1++;
+            if (tG?.[dia]?.[pEnd]) occCol2++;
+          }
+          const avgRatio = (occCol1 + occCol2) / (2 * Math.max(1, nTurmas - 1));
+          if (avgRatio > 0.45) {
+            score += Math.round((avgRatio - 0.45) * 6400);
+          }
+        }
+      }
+
+      const prefP = getPrefProfessor(preferencias, pId) || {};
+      const profRow = gradePorProfessor[pId]?.[dia] || {};
+      let profDayCount = 0;
+      for (let p = 1; p <= periodosPorDia; p++) {
+        if (profRow[p]) profDayCount++;
+      }
+      if (prefP.evitar_janela_interna !== false && profDayCount > 0) {
+        const adjLeft = pStart > 1 && Boolean(profRow[pStart - 1]);
+        const adjRight = pEnd < periodosPorDia && Boolean(profRow[pEnd + 1]);
+        if (adjLeft || adjRight) score -= 750;
+        else score += 2200;
+      }
+
+      const maxDiasP = toInt(prefP.max_dias_trabalho_semana, 0);
+      if (maxDiasP > 0 && profDayCount === 0) {
+        let diasAtivos = 0;
+        for (const kD of diasList) {
+          if (countProfLessonsInDay(gradePorProfessor[pId], kD) > 0) diasAtivos++;
+        }
+        if (diasAtivos >= maxDiasP) score += 45000;
+      }
+
+      if (regrasGerais?._prevGradeIndex) {
+        const prev1 = regrasGerais._prevGradeIndex.get(`${tId}|${dia}|${pStart}`);
+        const prev2 = regrasGerais._prevGradeIndex.get(`${tId}|${dia}|${pEnd}`);
+        if (prev1?.disciplina_id === Number(dId) && prev2?.disciplina_id === Number(dId)) {
+          score += 320;
+        }
+      }
+
+      const dayRank = regrasGerais?._dayRankMap ? (regrasGerais._dayRankMap.get(dia) ?? dia) : dia;
+      score += dayRank * (randomize ? 18 : 0.4);
+      if (randomize) {
+        score += (Math.random() - 0.5) * 1650;
+      }
+      return score;
+    }
+
+    function placeIntactPair(tId, dId, pId, dia, pStart, existingUid = null) {
+      const meta = nextPairMeta(existingUid);
+      setSlot(gradePorTurma, gradePorProfessor, tId, pId, dia, pStart, dId, false, [], meta);
+      setSlot(gradePorTurma, gradePorProfessor, tId, pId, dia, pStart + 1, dId, false, [], meta);
+      return meta.dupla_obrigatoria_uid;
+    }
+
+    function clearIntactPair(tId, pId, dia, pStart) {
+      clearSlot(gradePorTurma, gradePorProfessor, tId, pId, dia, pStart);
+      clearSlot(gradePorTurma, gradePorProfessor, tId, pId, dia, pStart + 1);
+    }
+
+    // Etapa 0: Se houver 1 aula isolada fixada manualmente (📌) de um professor 🔒 Obrigatório,
+    // tenta completar o vizinho adjacente p±1 para fechar o par sem ferir a Hierarquia Soberana
+    for (const d of demandasAjustadas) {
+      if (Array.isArray(d.co_professores) && d.co_professores.length > 0) continue;
+      if (getModoAulasDuplasProfessor(preferencias, d.professor_id, regrasGerais) !== "obrigatorio") continue;
+      const totalPairsExpected = Math.floor((d.aulas_semanais || 0) / 2);
+      if (totalPairsExpected <= 0 || (d.aulas_restantes || 0) <= 0) continue;
+
+      const tGrade = gradePorTurma[d.turma_id];
+      if (!tGrade) continue;
+
+      let existingPairs = 0;
+      const isolatedPins = [];
+      for (const dia of diasList) {
+        const row = tGrade[dia] || {};
+        const slotsDisc = [];
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (row[p] && Number(row[p].disciplina_id) === Number(d.disciplina_id)) {
+            slotsDisc.push(p);
+          }
+        }
+        if (slotsDisc.length === 1) {
+          isolatedPins.push({ dia, pPin: slotsDisc[0] });
+        } else if (slotsDisc.length >= 2) {
+          let i = 0;
+          while (i < slotsDisc.length - 1) {
+            if (slotsDisc[i + 1] === slotsDisc[i] + 1) {
+              existingPairs++;
+              i += 2;
+            } else {
+              i += 1;
+            }
+          }
+        }
+      }
+
+      while (
+        existingPairs + Math.floor((d.aulas_restantes || 0) / 2) < totalPairsExpected &&
+        (d.aulas_restantes || 0) >= 1 &&
+        isolatedPins.length > 0
+      ) {
+        const { dia, pPin } = isolatedPins.shift();
+        const neighbors = [pPin + 1, pPin - 1]
+          .filter(pAdj => pAdj >= 1 && pAdj <= periodosPorDia)
+          .filter(pAdj => !isPairBlockedForProf(pairGov, Math.min(pPin, pAdj), preferencias, d.professor_id, regrasGerais))
+          .sort((a, b) => {
+            const wA = pairGov.getPairInfo(Math.min(pPin, a))?.qualityWeight || 0;
+            const wB = pairGov.getPairInfo(Math.min(pPin, b))?.qualityWeight || 0;
+            return wB - wA;
+          });
+
+        for (const pAdj of neighbors) {
+          if (
+            !tGrade[dia]?.[pAdj] &&
+            !gradePorProfessor[d.professor_id]?.[dia]?.[pAdj] &&
+            professorPode(dispoIdx, d.professor_id, dia, pAdj) &&
+            canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[d.professor_id], d.professor_id, dia, 1) &&
+            canUseRecursosFisicosAt(gradePorTurma, regrasGerais, dia, pAdj, d.disciplina_id, d.turma_id, null, true) &&
+            canPlaceDiscInTurmaSlot({
+              turmaGrade: tGrade,
+              dia,
+              periodo: pAdj,
+              disciplinaId: d.disciplina_id,
+              professorId: d.professor_id,
+              periodosPorDia,
+              rc01MaxConsecutivas,
+              rc02Cfg,
+              regrasGerais,
+              strictPedagogical: true,
+            })
+          ) {
+            const meta = nextPairMeta();
+            setSlot(gradePorTurma, gradePorProfessor, d.turma_id, d.professor_id, dia, pAdj, d.disciplina_id, false, [], meta);
+            if (tGrade[dia]?.[pPin] && !tGrade[dia][pPin].locked_simultaneo) {
+              tGrade[dia][pPin].locked_dupla_obrigatoria = true;
+              tGrade[dia][pPin].dupla_obrigatoria_uid = meta.dupla_obrigatoria_uid;
+            }
+            if (gradePorProfessor[d.professor_id]?.[dia]?.[pPin] && !gradePorProfessor[d.professor_id][dia][pPin].locked_simultaneo) {
+              gradePorProfessor[d.professor_id][dia][pPin].locked_dupla_obrigatoria = true;
+              gradePorProfessor[d.professor_id][dia][pPin].dupla_obrigatoria_uid = meta.dupla_obrigatoria_uid;
+            }
+            d.aulas_restantes = Math.max(0, (d.aulas_restantes || 0) - 1);
+            existingPairs++;
+            break;
+          }
+        }
+      }
+    }
+
+    // Etapa 1: Extrai e reserva atomicamente floor(aulas_restantes / 2) blocos de 2h
+    const pairTasks = [];
+    const pairsCountByProf = new Map();
+    const pairsCountByTurma = new Map();
+
+    for (const d of demandasAjustadas) {
+      if (Array.isArray(d.co_professores) && d.co_professores.length > 0) continue;
+      if (getModoAulasDuplasProfessor(preferencias, d.professor_id, regrasGerais) !== "obrigatorio") continue;
+
+      const pairsCount = Math.floor((d.aulas_restantes || 0) / 2);
+      if (pairsCount <= 0) continue;
+
+      // Reserva imediatamente para que JAMAIS sejam pulverizadas em aulas simples de 1h
+      d.aulas_restantes = Math.max(0, (d.aulas_restantes || 0) - pairsCount * 2);
+
+      const maxDiaAllowed = Math.min(
+        getMaxAulasDiaEfetivo(d.turma_id, d.disciplina_id, d.professor_id, rc02Cfg, regrasGerais),
+        rc01MaxConsecutivas
+      );
+      if (maxDiaAllowed < 2) {
+        for (let k = 0; k < pairsCount * 2; k++) {
+          forcedMandatoryUnplaced.push({
+            turma_id: d.turma_id,
+            disciplina_id: d.disciplina_id,
+            professor_id: d.professor_id,
+            co_professores: [],
+            _motivoForcado: "IMPOSSIVEL_DUPLA_OBRIGATORIA_PROFESSOR",
+          });
+        }
+        continue;
+      }
+
+      pairsCountByProf.set(d.professor_id, (pairsCountByProf.get(d.professor_id) || 0) + pairsCount);
+      pairsCountByTurma.set(d.turma_id, (pairsCountByTurma.get(d.turma_id) || 0) + pairsCount);
+      for (let k = 0; k < pairsCount; k++) {
+        pairTasks.push({
+          turma_id: d.turma_id,
+          disciplina_id: d.disciplina_id,
+          professor_id: d.professor_id,
+          pair_index: k,
+        });
+      }
+    }
+
+    if (pairTasks.length === 0) {
+      return { forcedMandatoryUnplaced };
+    }
+
+    // Etapa 2: Ordenação DSATUR exata por folga de janelas disjuntas de 2h do professor
+    const maxDisjointPairsProfMap = new Map();
+    for (const pId of pairsCountByProf.keys()) {
+      let cap = 0;
+      for (const dia of diasList) {
+        let p = 1;
+        while (p < periodosPorDia) {
+          if (
+            !gradePorProfessor[pId]?.[dia]?.[p] &&
+            !gradePorProfessor[pId]?.[dia]?.[p + 1] &&
+            professorPode(dispoIdx, pId, dia, p) &&
+            professorPode(dispoIdx, pId, dia, p + 1) &&
+            !isPairBlockedForProf(pairGov, p, preferencias, pId, regrasGerais)
+          ) {
+            cap++;
+            p += 2;
+          } else {
+            p += 1;
+          }
+        }
+      }
+      maxDisjointPairsProfMap.set(pId, cap);
+    }
+
+    for (const pt of pairTasks) {
+      const cap = maxDisjointPairsProfMap.get(pt.professor_id) || 0;
+      const req = pairsCountByProf.get(pt.professor_id) || 1;
+      const slack = cap - req;
+      const tLoad = pairsCountByTurma.get(pt.turma_id) || 1;
+      const jitter = randomize ? (Math.random() - 0.5) * 2.2 : 0;
+      pt._priority = slack - tLoad * 0.08 + jitter;
+    }
+    pairTasks.sort((a, b) => {
+      if (a._priority !== b._priority) return a._priority - b._priority;
+      if (a.turma_id !== b.turma_id) return a.turma_id - b.turma_id;
+      return a.disciplina_id - b.disciplina_id;
+    });
+
+    function findBestDirectWindow(tId, dId, pId) {
+      let best = null;
+      for (const dia of diasList) {
+        for (const pStart of pairGov.orderedStarts) {
+          if (!canPairFitDirect(tId, dId, pId, dia, pStart, false)) continue;
+          const sc = scorePairWindow(tId, dId, pId, dia, pStart);
+          if (!best || sc < best.score) {
+            best = { dia, pStart, score: sc };
+          }
+        }
+      }
+      return best;
+    }
+
+    // Desliza um par obrigatório móvel já alocado dentro do mesmo dia (ex.: #4-#5 -> #5-#6 para abrir #3-#4, ou #4-#5 -> #3-#4 para abrir #5-#6)
+    function tryIntraDaySlideToPlacePair(tId, dId, pId) {
+      const tGrade = gradePorTurma[tId];
+      if (!tGrade) return false;
+
+      const diasOrder = randomize && regrasGerais?._dayRankMap
+        ? [...diasList].sort((a, b) => (regrasGerais._dayRankMap.get(a) || a) - (regrasGerais._dayRankMap.get(b) || b))
+        : diasList;
+
+      for (const dia of diasOrder) {
+        const row = tGrade[dia] || {};
+        for (let pExist = 1; pExist < periodosPorDia; pExist++) {
+          const c1 = row[pExist];
+          const c2 = row[pExist + 1];
+          if (!isMovableIntactMandatoryPair(c1, c2)) continue;
+
+          const profB = Number(c1.professor_id);
+          const discB = Number(c1.disciplina_id);
+          const uidB = c1.dupla_obrigatoria_uid;
+
+          clearIntactPair(tId, profB, dia, pExist);
+
+          let placedBoth = false;
+          for (const pAlt of pairGov.orderedStarts) {
+            if (pAlt === pExist) continue;
+            if (!canPairFitDirect(tId, discB, profB, dia, pAlt, false)) continue;
+            placeIntactPair(tId, discB, profB, dia, pAlt, uidB);
+
+            const bestTarget = [];
+            for (const pNew of pairGov.orderedStarts) {
+              if (canPairFitDirect(tId, dId, pId, dia, pNew, false)) {
+                bestTarget.push({ pNew, sc: scorePairWindow(tId, dId, pId, dia, pNew) });
+              }
+            }
+            bestTarget.sort((a, b) => a.sc - b.sc);
+            if (bestTarget.length > 0) {
+              placeIntactPair(tId, dId, pId, dia, bestTarget[0].pNew);
+              placedBoth = true;
+              break;
+            }
+
+            clearIntactPair(tId, profB, dia, pAlt);
+          }
+
+          if (placedBoth) return true;
+          placeIntactPair(tId, discB, profB, dia, pExist, uidB);
+        }
+      }
+      return false;
+    }
+
+    // Cadeia Alternante de Kempe em Blocos Inteiros de 2h (W_A <-> W_B)
+    function tryPairKempeChain(T0, D0, P0) {
+      const freeWindowsTurma = [];
+      const freeWindowsProf = [];
+
+      for (const dia of diasList) {
+        for (const pS of pairGov.orderedStarts) {
+          if (pS + 1 > periodosPorDia) continue;
+          if (!gradePorTurma[T0]?.[dia]?.[pS] && !gradePorTurma[T0]?.[dia]?.[pS + 1]) {
+            if (!isPairBlockedForProf(pairGov, pS, preferencias, P0, regrasGerais)) {
+              freeWindowsTurma.push({ d: dia, pS, sc: scorePairWindow(T0, D0, P0, dia, pS) });
+            }
+          }
+          if (
+            !gradePorProfessor[P0]?.[dia]?.[pS] &&
+            !gradePorProfessor[P0]?.[dia]?.[pS + 1] &&
+            professorPode(dispoIdx, P0, dia, pS) &&
+            professorPode(dispoIdx, P0, dia, pS + 1) &&
+            !isPairBlockedForProf(pairGov, pS, preferencias, P0, regrasGerais)
+          ) {
+            freeWindowsProf.push({ d: dia, pS, sc: scorePairWindow(T0, D0, P0, dia, pS) });
+          }
+        }
+      }
+
+      if (freeWindowsTurma.length === 0 || freeWindowsProf.length === 0) return false;
+      freeWindowsTurma.sort((a, b) => a.sc - b.sc);
+      freeWindowsProf.sort((a, b) => a.sc - b.sc);
+
+      function getAlignedIntactPairAtTurma(tId, dia, pS) {
+        const c1 = gradePorTurma[tId]?.[dia]?.[pS];
+        const c2 = gradePorTurma[tId]?.[dia]?.[pS + 1];
+        if (!c1 && !c2) return { empty: true };
+        if (isMovableIntactMandatoryPair(c1, c2)) {
+          return {
+            empty: false,
+            intact: true,
+            tId: Number(tId),
+            pId: Number(c1.professor_id),
+            discId: Number(c1.disciplina_id),
+            uid: c1.dupla_obrigatoria_uid,
+          };
+        }
+        return { empty: false, intact: false };
+      }
+
+      function getAlignedIntactPairAtProf(pId, dia, pS) {
+        const c1 = gradePorProfessor[pId]?.[dia]?.[pS];
+        const c2 = gradePorProfessor[pId]?.[dia]?.[pS + 1];
+        if (!c1 && !c2) return { empty: true };
+        if (!c1 || !c2 || Number(c1.turma_id) !== Number(c2.turma_id)) return { empty: false, intact: false };
+        return getAlignedIntactPairAtTurma(Number(c1.turma_id), dia, pS);
+      }
+
+      function tracePairChain(startProf, wA, wB, initAToB, initBToA, visitedT, visitedP) {
+        const movesAToB = [...initAToB];
+        const movesBToA = [...initBToA];
+        let currProf = Number(startProf);
+        let steps = 0;
+
+        while (steps < 30) {
+          steps++;
+          const stP = getAlignedIntactPairAtProf(currProf, wA.d, wA.pS);
+          if (stP.empty) return { ok: true, movesAToB, movesBToA };
+          if (!stP.intact || visitedT.has(stP.tId)) return { ok: false };
+
+          if (
+            !professorPodeSemEvitarForte(dispoIdx, currProf, wB.d, wB.pS) ||
+            !professorPodeSemEvitarForte(dispoIdx, currProf, wB.d, wB.pS + 1) ||
+            isPairBlockedForProf(pairGov, wB.pS, preferencias, currProf, regrasGerais)
+          ) {
+            return { ok: false };
+          }
+
+          visitedT.add(stP.tId);
+          movesAToB.push(stP);
+
+          const stT = getAlignedIntactPairAtTurma(stP.tId, wB.d, wB.pS);
+          if (stT.empty) return { ok: true, movesAToB, movesBToA };
+          if (!stT.intact || visitedP.has(stT.pId)) return { ok: false };
+
+          if (
+            !professorPodeSemEvitarForte(dispoIdx, stT.pId, wA.d, wA.pS) ||
+            !professorPodeSemEvitarForte(dispoIdx, stT.pId, wA.d, wA.pS + 1) ||
+            isPairBlockedForProf(pairGov, wA.pS, preferencias, stT.pId, regrasGerais)
+          ) {
+            return { ok: false };
+          }
+
+          visitedP.add(stT.pId);
+          movesBToA.push(stT);
+          currProf = stT.pId;
+        }
+        return { ok: false };
+      }
+
+      function applyAndVerifyPairKempe(wA, wB, placeAt, movesAToB, movesBToA) {
+        for (const m of movesAToB) clearIntactPair(m.tId, m.pId, wA.d, wA.pS);
+        for (const m of movesBToA) clearIntactPair(m.tId, m.pId, wB.d, wB.pS);
+
+        for (const m of movesAToB) placeIntactPair(m.tId, m.discId, m.pId, wB.d, wB.pS, m.uid);
+        for (const m of movesBToA) placeIntactPair(m.tId, m.discId, m.pId, wA.d, wA.pS, m.uid);
+
+        const targetW = placeAt === "A" ? wA : wB;
+        const newUid = placeIntactPair(T0, D0, P0, targetW.d, targetW.pS);
+
+        const affectedTurmas = uniq([T0, ...movesAToB.map(m => m.tId), ...movesBToA.map(m => m.tId)]);
+        const affectedProfs = uniq([P0, ...movesAToB.map(m => m.pId), ...movesBToA.map(m => m.pId)]);
+        const affectedDays = wA.d === wB.d ? [wA.d] : [wA.d, wB.d];
+
+        let valid = areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, affectedDays, periodosPorDia, true);
+        if (valid) {
+          for (const pCheck of affectedProfs) {
+            for (const dCheck of affectedDays) {
+              if (!canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[pCheck], pCheck, dCheck, 0)) {
+                valid = false;
+                break;
+              }
+            }
+            if (!valid) break;
+          }
+        }
+        if (valid) {
+          for (const tCheck of affectedTurmas) {
+            for (const dCheck of affectedDays) {
+              if (
+                !isTurmaDayPedagogicallyValid({
+                  turmaGrade: gradePorTurma[tCheck],
+                  dia: dCheck,
+                  periodosPorDia,
+                  rc01MaxConsecutivas,
+                  rc02Cfg,
+                  regrasGerais,
+                  strictPedagogical: true,
+                })
+              ) {
+                valid = false;
+                break;
+              }
+            }
+            if (!valid) break;
+          }
+        }
+
+        if (valid) return Boolean(newUid);
+
+        clearIntactPair(T0, P0, targetW.d, targetW.pS);
+        for (const m of movesAToB) clearIntactPair(m.tId, m.pId, wB.d, wB.pS);
+        for (const m of movesBToA) clearIntactPair(m.tId, m.pId, wA.d, wA.pS);
+
+        for (const m of movesAToB) placeIntactPair(m.tId, m.discId, m.pId, wA.d, wA.pS, m.uid);
+        for (const m of movesBToA) placeIntactPair(m.tId, m.discId, m.pId, wB.d, wB.pS, m.uid);
+        return false;
+      }
+
+      for (const wA of freeWindowsTurma) {
+        for (const wB of freeWindowsProf) {
+          if (wA.d === wB.d && Math.abs(wA.pS - wB.pS) < 2) continue;
+
+          // Componente 1: aloca (T0, D0, P0) em wA (livre em T0)
+          if (
+            professorPode(dispoIdx, P0, wA.d, wA.pS) &&
+            professorPode(dispoIdx, P0, wA.d, wA.pS + 1)
+          ) {
+            const res1 = tracePairChain(P0, wA, wB, [], [], new Set([T0]), new Set([P0]));
+            if (res1.ok && res1.movesAToB.length > 0) {
+              if (applyAndVerifyPairKempe(wA, wB, "A", res1.movesAToB, res1.movesBToA)) return true;
+            }
+          }
+
+          // Componente 2: aloca (T0, D0, P0) em wB (livre p/ P0), movendo o par ocupante de T0[wB] para T0[wA]
+          const occB = getAlignedIntactPairAtTurma(T0, wB.d, wB.pS);
+          if (
+            occB.intact &&
+            occB.pId !== P0 &&
+            professorPodeSemEvitarForte(dispoIdx, occB.pId, wA.d, wA.pS) &&
+            professorPodeSemEvitarForte(dispoIdx, occB.pId, wA.d, wA.pS + 1) &&
+            !isPairBlockedForProf(pairGov, wA.pS, preferencias, occB.pId, regrasGerais)
+          ) {
+            const res2 = tracePairChain(occB.pId, wA, wB, [], [occB], new Set([T0]), new Set([P0, occB.pId]));
+            if (res2.ok) {
+              if (applyAndVerifyPairKempe(wA, wB, "B", res2.movesAToB, res2.movesBToA)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+
+    // Realocação de par sobreposto desalinhado (ex.: P0 está em #2-#3 em T2 impedindo #1-#2 em T0, ou T0 tem par em #2-#3 impedindo #1-#2)
+    function tryUnalignedPairRelocation(T0, D0, P0) {
+      // A) Intra-Turma T0: P0 está livre em (dia, pS..pS+1), mas T0 tem 1 único par móvel sobreposto em (dia, pOcc..pOcc+1)
+      for (const dia of diasList) {
+        for (const pS of pairGov.orderedStarts) {
+          if (pS + 1 > periodosPorDia) continue;
+          if (isPairBlockedForProf(pairGov, pS, preferencias, P0, regrasGerais)) continue;
+          if (gradePorProfessor[P0]?.[dia]?.[pS] || gradePorProfessor[P0]?.[dia]?.[pS + 1]) continue;
+          if (!professorPode(dispoIdx, P0, dia, pS) || !professorPode(dispoIdx, P0, dia, pS + 1)) continue;
+
+          const rowT = gradePorTurma[T0]?.[dia] || {};
+          const uids = uniq([rowT[pS]?.dupla_obrigatoria_uid, rowT[pS + 1]?.dupla_obrigatoria_uid].filter(Boolean));
+          if (uids.length !== 1) continue;
+          if ((rowT[pS] && !rowT[pS].dupla_obrigatoria_uid) || (rowT[pS + 1] && !rowT[pS + 1].dupla_obrigatoria_uid)) continue;
+
+          let pOcc = 0;
+          for (let q = 1; q < periodosPorDia; q++) {
+            if (rowT[q]?.dupla_obrigatoria_uid === uids[0] && rowT[q + 1]?.dupla_obrigatoria_uid === uids[0]) {
+              pOcc = q;
+              break;
+            }
+          }
+          if (!pOcc || !isMovableIntactMandatoryPair(rowT[pOcc], rowT[pOcc + 1])) continue;
+
+          const profB = Number(rowT[pOcc].professor_id);
+          const discB = Number(rowT[pOcc].disciplina_id);
+          const uidB = uids[0];
+
+          clearIntactPair(T0, profB, dia, pOcc);
+          if (canPairFitDirect(T0, D0, P0, dia, pS, false)) {
+            placeIntactPair(T0, D0, P0, dia, pS);
+            const altForB = findBestDirectWindow(T0, discB, profB);
+            if (altForB) {
+              placeIntactPair(T0, discB, profB, altForB.dia, altForB.pStart, uidB);
+              return true;
+            }
+            clearIntactPair(T0, P0, dia, pS);
+          }
+          placeIntactPair(T0, discB, profB, dia, pOcc, uidB);
+        }
+      }
+
+      // B) Intra-Professor P0: T0 está livre em (dia, pS..pS+1), mas P0 tem 1 único par móvel sobreposto em outra turma T2
+      for (const dia of diasList) {
+        for (const pS of pairGov.orderedStarts) {
+          if (pS + 1 > periodosPorDia) continue;
+          if (isPairBlockedForProf(pairGov, pS, preferencias, P0, regrasGerais)) continue;
+          if (gradePorTurma[T0]?.[dia]?.[pS] || gradePorTurma[T0]?.[dia]?.[pS + 1]) continue;
+          if (!professorPode(dispoIdx, P0, dia, pS) || !professorPode(dispoIdx, P0, dia, pS + 1)) continue;
+
+          const rowP = gradePorProfessor[P0]?.[dia] || {};
+          const uids = uniq([rowP[pS]?.dupla_obrigatoria_uid, rowP[pS + 1]?.dupla_obrigatoria_uid].filter(Boolean));
+          if (uids.length !== 1) continue;
+          if ((rowP[pS] && !rowP[pS].dupla_obrigatoria_uid) || (rowP[pS + 1] && !rowP[pS + 1].dupla_obrigatoria_uid)) continue;
+
+          const t2 = Number((rowP[pS] || rowP[pS + 1])?.turma_id || 0);
+          if (!t2 || t2 === Number(T0)) continue;
+          const rowT2 = gradePorTurma[t2]?.[dia] || {};
+          let pOcc = 0;
+          for (let q = 1; q < periodosPorDia; q++) {
+            if (rowT2[q]?.dupla_obrigatoria_uid === uids[0] && rowT2[q + 1]?.dupla_obrigatoria_uid === uids[0]) {
+              pOcc = q;
+              break;
+            }
+          }
+          if (!pOcc || !isMovableIntactMandatoryPair(rowT2[pOcc], rowT2[pOcc + 1])) continue;
+
+          const disc2 = Number(rowT2[pOcc].disciplina_id);
+          const uid2 = uids[0];
+
+          clearIntactPair(t2, P0, dia, pOcc);
+          if (canPairFitDirect(T0, D0, P0, dia, pS, false)) {
+            placeIntactPair(T0, D0, P0, dia, pS);
+            const altT2 = findBestDirectWindow(t2, disc2, P0);
+            if (altT2) {
+              placeIntactPair(t2, disc2, P0, altT2.dia, altT2.pStart, uid2);
+              return true;
+            }
+            if (tryIntraDaySlideToPlacePair(t2, disc2, P0)) {
+              return true;
+            }
+            clearIntactPair(T0, P0, dia, pS);
+          }
+          placeIntactPair(t2, disc2, P0, dia, pOcc, uid2);
+        }
+      }
+
+      return false;
+    }
+
+    function tryPlaceOneMandatoryPair(pt) {
+      const { turma_id: tId, disciplina_id: dId, professor_id: pId } = pt;
+      const direct = findBestDirectWindow(tId, dId, pId);
+      if (direct) {
+        placeIntactPair(tId, dId, pId, direct.dia, direct.pStart);
+        return true;
+      }
+      if (tryIntraDaySlideToPlacePair(tId, dId, pId)) return true;
+      if (tryUnalignedPairRelocation(tId, dId, pId)) return true;
+      if (tryPairKempeChain(tId, dId, pId)) return true;
+      return false;
+    }
+
+    let pendingPairs = [];
+    for (const pt of pairTasks) {
+      if (!tryPlaceOneMandatoryPair(pt)) {
+        pendingPairs.push(pt);
+      }
+    }
+
+    // Segunda passagem de reparo em blocos 2h caso algum par tenha ficado bloqueado temporariamente
+    if (pendingPairs.length > 0) {
+      const stillPending = [];
+      for (const pt of pendingPairs) {
+        if (!tryPlaceOneMandatoryPair(pt)) {
+          stillPending.push(pt);
+        }
+      }
+      pendingPairs = stillPending;
+    }
+
+    // Classificação Fail-Closed exata: identifica se o único impedimento foi o bloqueio do intervalo (#3-#4)
+    for (const pt of pendingPairs) {
+      const { turma_id: tId, disciplina_id: dId, professor_id: pId } = pt;
+      let canFitWithRecreio = false;
+      const intAfter = pairGov.intAfter;
+
+      if (
+        pairGov.bloquearRecreio &&
+        intAfter > 0 &&
+        intAfter < periodosPorDia &&
+        !professorAutorizaDuplaRecreio(preferencias, pId, regrasGerais)
+      ) {
+        for (const dia of diasList) {
+          if (canPairFitDirect(tId, dId, pId, dia, intAfter, true)) {
+            canFitWithRecreio = true;
+            break;
+          }
+          if (countDiscInDay(gradePorTurma[tId], dia, dId) > 0) continue;
+          if (!professorPode(dispoIdx, pId, dia, intAfter) || !professorPode(dispoIdx, pId, dia, intAfter + 1)) continue;
+
+          let freeInTurmaDia = 0;
+          let freeInProfDia = 0;
+          for (let p = 1; p <= periodosPorDia; p++) {
+            if (!gradePorTurma[tId]?.[dia]?.[p]) freeInTurmaDia++;
+            if (!gradePorProfessor[pId]?.[dia]?.[p] && professorPode(dispoIdx, pId, dia, p)) freeInProfDia++;
+          }
+          if (freeInTurmaDia >= 2 && freeInProfDia >= 2) {
+            canFitWithRecreio = true;
+            break;
+          }
+        }
+      }
+
+      const motivo = canFitWithRecreio
+        ? "IMPOSSIVEL_DUPLA_OBRIGATORIA_SEM_RECREIO"
+        : "IMPOSSIVEL_DUPLA_OBRIGATORIA_PROFESSOR";
+
+      for (let k = 0; k < 2; k++) {
+        forcedMandatoryUnplaced.push({
+          turma_id: tId,
+          disciplina_id: dId,
+          professor_id: pId,
+          co_professores: [],
+          _motivoForcado: motivo,
+        });
+      }
+    }
+
+    return { forcedMandatoryUnplaced };
   }
 
   /**
@@ -2024,7 +3076,7 @@ function solverWorkerBootstrap(workerScope) {
           if (Array.isArray(d.co_professores) && d.co_professores.length > 0) return false;
           if (getRc02MaxForDisc(rc02Cfg, d.disciplina_id) < 2) return false;
           const pId = d.professor_id;
-          if (preferencias?.[pId]?.prefere_aula_unica) return false;
+          if (getModoAulasDuplasProfessor(preferencias, pId, regrasGerais) === "simples") return false;
           const tGrade = gradePorTurma[tId];
           if (countDiscInDay(tGrade, dia, d.disciplina_id) > 0) return false;
           const exclSet = exclMap ? exclMap.get(Number(d.disciplina_id)) : null;
@@ -2169,6 +3221,7 @@ function solverWorkerBootstrap(workerScope) {
             dia,
             periodo,
             disciplinaId,
+            professorId,
             periodosPorDia,
             rc01MaxConsecutivas,
             rc02Cfg,
@@ -2259,14 +3312,14 @@ function solverWorkerBootstrap(workerScope) {
     for (const cand of freeForProf) {
       const occ = turmaGrade?.[cand.d]?.[cand.p];
       if (!occ || occ.locked || occ.co_professores?.length) continue;
-      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, cand.d, cand.p, pairGov)) continue;
+      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, cand.d, cand.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
       const otherProf = occ.professor_id;
       const otherDisc = occ.disciplina_id;
       if (isCellLocked(gradePorTurma, gradePorProfessor, turmaId, otherProf, cand.d, cand.p)) continue;
 
       for (const empty of freeInTurma) {
         if (!gradePorProfessor[otherProf]?.[empty.d]?.[empty.p]) {
-          if (professorPode(dispoIdx, otherProf, empty.d, empty.p)) {
+          if (professorPodeSemEvitarForte(dispoIdx, otherProf, empty.d, empty.p)) {
             clearSlot(gradePorTurma, gradePorProfessor, turmaId, otherProf, cand.d, cand.p);
             setSlot(gradePorTurma, gradePorProfessor, turmaId, otherProf, empty.d, empty.p, otherDisc);
             setSlot(gradePorTurma, gradePorProfessor, turmaId, professorId, cand.d, cand.p, disciplinaId);
@@ -2348,7 +3401,7 @@ function solverWorkerBootstrap(workerScope) {
     for (const s1 of freeForProf) {
       const occB = turmaGrade?.[s1.d]?.[s1.p];
       if (!occB || occB.locked || occB.co_professores?.length) continue;
-      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov)) continue;
+      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
       const profB = occB.professor_id;
       const discB = occB.disciplina_id;
       if (isCellLocked(gradePorTurma, gradePorProfessor, turmaId, profB, s1.d, s1.p)) continue;
@@ -2358,7 +3411,7 @@ function solverWorkerBootstrap(workerScope) {
           if (d2 === s1.d && p2 === s1.p) continue;
           if (gradePorProfessor[profB]?.[d2]?.[p2]) continue;
           if (!professorPode(dispoIdx, profB, d2, p2)) continue;
-          if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d2, p2, pairGov)) continue;
+          if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d2, p2, pairGov, protectMandatoryPairs, regrasGerais)) continue;
 
           const occC = turmaGrade?.[d2]?.[p2];
           if (!occC || occC.locked || occC.co_professores?.length) continue;
@@ -2457,7 +3510,7 @@ function solverWorkerBootstrap(workerScope) {
     for (const s1 of freeForProf) {
       const occB = turmaGrade?.[s1.d]?.[s1.p];
       if (!occB || occB.locked || occB.co_professores?.length) continue;
-      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov)) continue;
+      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
       const profB = occB.professor_id;
       const discB = occB.disciplina_id;
       if (isCellLocked(gradePorTurma, gradePorProfessor, turmaId, profB, s1.d, s1.p)) continue;
@@ -2467,7 +3520,7 @@ function solverWorkerBootstrap(workerScope) {
           if (d2 === s1.d && p2 === s1.p) continue;
           if (gradePorProfessor[profB]?.[d2]?.[p2]) continue;
           if (!professorPode(dispoIdx, profB, d2, p2)) continue;
-          if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d2, p2, pairGov)) continue;
+          if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d2, p2, pairGov, protectMandatoryPairs, regrasGerais)) continue;
 
           const occC = turmaGrade?.[d2]?.[p2];
           if (!occC || occC.locked || occC.co_professores?.length) continue;
@@ -2481,7 +3534,7 @@ function solverWorkerBootstrap(workerScope) {
               if ((d3 === s1.d && p3 === s1.p) || (d3 === d2 && p3 === p2)) continue;
               if (gradePorProfessor[profC]?.[d3]?.[p3]) continue;
               if (!professorPode(dispoIdx, profC, d3, p3)) continue;
-              if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d3, p3, pairGov)) continue;
+              if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, d3, p3, pairGov, protectMandatoryPairs, regrasGerais)) continue;
 
               const occD = turmaGrade?.[d3]?.[p3];
               if (!occD || occD.locked || occD.co_professores?.length) continue;
@@ -2611,7 +3664,7 @@ function solverWorkerBootstrap(workerScope) {
 
       const t2Grade = gradePorTurma[t2Id];
       if (t2Grade?.[s1.d]?.[s1.p]?.co_professores?.length) continue;
-      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t2Grade, s1.d, s1.p, pairGov)) continue;
+      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t2Grade, s1.d, s1.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
 
       for (const s2 of freeForProf) {
         if (!t2Grade?.[s2.d]?.[s2.p]) {
@@ -2662,7 +3715,7 @@ function solverWorkerBootstrap(workerScope) {
       for (const s2 of freeForProf) {
         const occT2 = t2Grade?.[s2.d]?.[s2.p];
         if (!occT2 || occT2.locked || occT2.co_professores?.length) continue;
-        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t2Grade, s2.d, s2.p, pairGov)) continue;
+        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t2Grade, s2.d, s2.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
         const profQ = occT2.professor_id;
         const discQ = occT2.disciplina_id;
         if (profQ === professorId) continue;
@@ -2774,7 +3827,7 @@ function solverWorkerBootstrap(workerScope) {
     for (const s1 of freeForProf) {
       const occT = turmaGrade?.[s1.d]?.[s1.p];
       if (!occT || occT.locked || occT.co_professores?.length) continue;
-      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov)) continue;
+      if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, s1.d, s1.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
       const profB = occT.professor_id;
       const discB = occT.disciplina_id;
       if (isCellLocked(gradePorTurma, gradePorProfessor, turmaId, profB, s1.d, s1.p)) continue;
@@ -2792,7 +3845,7 @@ function solverWorkerBootstrap(workerScope) {
 
         const t3Grade = gradePorTurma[t3Id];
         if (t3Grade?.[emptyT.d]?.[emptyT.p]?.co_professores?.length) continue;
-        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t3Grade, emptyT.d, emptyT.p, pairGov)) continue;
+        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(t3Grade, emptyT.d, emptyT.p, pairGov, protectMandatoryPairs, regrasGerais)) continue;
 
         if (!t3Grade?.[s1.d]?.[s1.p] && professorPode(dispoIdx, profB, s1.d, s1.p)) {
           clearSlot(gradePorTurma, gradePorProfessor, t3Id, profB, emptyT.d, emptyT.p);
@@ -2855,6 +3908,594 @@ function solverWorkerBootstrap(workerScope) {
     return null;
   }
 
+  /**
+   * CADEIA ALTERNANTE DE KEMPE COMPLETA (Vizing / König Bipartite Edge Coloring):
+   * Resolve impasses de grades 100% lotadas (ex.: 13+ professores 30/30 sem horários vagos)
+   * percorrendo toda a componente conexa alternante entre um slot vago A da turma T0 e um slot vago B do professor P0,
+   * com profundidade arbitrária (2 a 30+ turmas/professores), preservando células protegidas (📌 e Polos) e validade pedagógica.
+   */
+  function tryFullKempeChainFlip(
+    gradePorTurma,
+    gradePorProfessor,
+    dispoIdx,
+    turmaId,
+    professorId,
+    disciplinaId,
+    diasList,
+    periodosPorDia,
+    rc01MaxConsecutivas = 2,
+    rc02Cfg = null,
+    regrasGerais = null,
+    strictPedagogical = true,
+    protectMandatoryPairs = false
+  ) {
+    const T0 = Number(turmaId);
+    const P0 = Number(professorId);
+    const D0 = Number(disciplinaId);
+    const turmaGrade = gradePorTurma[T0];
+    const profGrade = gradePorProfessor[P0];
+    if (!turmaGrade || !profGrade) return null;
+
+    const pairGov = protectMandatoryPairs
+      ? buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia)
+      : null;
+
+    const freeInTurma = [];
+    const freeForProf = [];
+
+    for (const d of diasList) {
+      for (let p = 1; p <= periodosPorDia; p++) {
+        if (!turmaGrade?.[d]?.[p]) freeInTurma.push({ d, p });
+        if (!profGrade?.[d]?.[p] && professorPode(dispoIdx, P0, d, p) && !professorEvitaForte(dispoIdx, P0, d, p)) {
+          freeForProf.push({ d, p });
+        }
+      }
+    }
+
+    // Se o professor só possui slots livres marcados como evitar_forte (modo probe diagnóstico), inclui-os ao final
+    if (freeForProf.length === 0) {
+      for (const d of diasList) {
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (!profGrade?.[d]?.[p] && professorPode(dispoIdx, P0, d, p)) {
+            freeForProf.push({ d, p });
+          }
+        }
+      }
+    }
+
+    if (freeInTurma.length === 0 || freeForProf.length === 0) return null;
+
+    function isMovableRegularCell(cellT, cellP) {
+      if (!cellT) return false;
+      if (isCellProtected(cellT) || (cellP && isCellProtected(cellP))) return false;
+      if (cellT.co_professores?.length || cellP?.co_docencia) return false;
+      if ((Array.isArray(cellT.turmas_unidas) && cellT.turmas_unidas.length > 1) ||
+          (Array.isArray(cellP?.turmas_unidas) && cellP.turmas_unidas.length > 1)) {
+        return false;
+      }
+      return true;
+    }
+
+    function traceAlternatingFromProfAtA(startProf, dA, pA, dB, pB, initialMovesAToB, initialMovesBToA, visitedT, visitedP) {
+      const movesAToB = [...initialMovesAToB];
+      const movesBToA = [...initialMovesBToA];
+      let currProf = Number(startProf);
+      let steps = 0;
+
+      while (steps < 40) {
+        steps++;
+        const cellP_A = gradePorProfessor[currProf]?.[dA]?.[pA];
+        if (!cellP_A) {
+          // Professor já está livre em A: cadeia alternante fechou com sucesso!
+          return { ok: true, movesAToB, movesBToA };
+        }
+        const tNext = Number(cellP_A.turma_id);
+        if (!tNext || !gradePorTurma[tNext] || visitedT.has(tNext)) return { ok: false };
+
+        const cellT_A = gradePorTurma[tNext]?.[dA]?.[pA];
+        if (!isMovableRegularCell(cellT_A, cellP_A) || Number(cellT_A.professor_id) !== currProf) {
+          return { ok: false };
+        }
+        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(gradePorTurma[tNext], dA, pA, pairGov, protectMandatoryPairs, regrasGerais)) {
+          return { ok: false };
+        }
+        if (!professorPodeSemEvitarForte(dispoIdx, currProf, dB, pB)) return { ok: false };
+
+        visitedT.add(tNext);
+        movesAToB.push({ tId: tNext, pId: currProf, discId: Number(cellT_A.disciplina_id) });
+
+        const cellT_B = gradePorTurma[tNext]?.[dB]?.[pB];
+        if (!cellT_B) {
+          // Turma tNext está vazia em B: cadeia alternante fechou com sucesso!
+          return { ok: true, movesAToB, movesBToA };
+        }
+        const pNext = Number(cellT_B.professor_id);
+        const cellP_B = pNext ? gradePorProfessor[pNext]?.[dB]?.[pB] : null;
+        if (!pNext || visitedP.has(pNext) || !isMovableRegularCell(cellT_B, cellP_B)) {
+          return { ok: false };
+        }
+        if (protectMandatoryPairs && isPartOfGeminatedMandatoryPair(gradePorTurma[tNext], dB, pB, pairGov, protectMandatoryPairs, regrasGerais)) {
+          return { ok: false };
+        }
+        if (!professorPodeSemEvitarForte(dispoIdx, pNext, dA, pA)) return { ok: false };
+
+        visitedP.add(pNext);
+        movesBToA.push({ tId: tNext, pId: pNext, discId: Number(cellT_B.disciplina_id) });
+        currProf = pNext;
+      }
+
+      return { ok: false };
+    }
+
+    function applyAndVerifyKempe(dA, pA, dB, pB, placeAtSlot, movesAToB, movesBToA) {
+      for (const m of movesAToB) clearSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dA, pA);
+      for (const m of movesBToA) clearSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dB, pB);
+
+      for (const m of movesAToB) setSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dB, pB, m.discId);
+      for (const m of movesBToA) setSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dA, pA, m.discId);
+
+      const targetD = placeAtSlot === "A" ? dA : dB;
+      const targetP = placeAtSlot === "A" ? pA : pB;
+      setSlot(gradePorTurma, gradePorProfessor, T0, P0, targetD, targetP, D0);
+
+      const affectedTurmas = uniq([T0, ...movesAToB.map(m => m.tId), ...movesBToA.map(m => m.tId)]);
+      const affectedProfs = uniq([P0, ...movesAToB.map(m => m.pId), ...movesBToA.map(m => m.pId)]);
+      const affectedDays = dA === dB ? [dA] : [dA, dB];
+
+      let allValid = areRecursosFisicosValidInDays(
+        gradePorTurma,
+        regrasGerais,
+        affectedDays,
+        periodosPorDia,
+        strictPedagogical
+      );
+      if (allValid) {
+        for (const pCheck of affectedProfs) {
+          for (const dCheck of affectedDays) {
+            if (!canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[pCheck], pCheck, dCheck, 0)) {
+              allValid = false;
+              break;
+            }
+          }
+          if (!allValid) break;
+        }
+      }
+      if (allValid) {
+        for (const tCheck of affectedTurmas) {
+          for (const dCheck of affectedDays) {
+            if (
+              !isTurmaDayPedagogicallyValid({
+                turmaGrade: gradePorTurma[tCheck],
+                dia: dCheck,
+                periodosPorDia,
+                rc01MaxConsecutivas,
+                rc02Cfg,
+                regrasGerais,
+                strictPedagogical,
+              })
+            ) {
+              allValid = false;
+              break;
+            }
+          }
+          if (!allValid) break;
+        }
+      }
+
+      if (allValid) {
+        return { dia: targetD, periodo: targetP };
+      }
+
+      // Rollback exato
+      clearSlot(gradePorTurma, gradePorProfessor, T0, P0, targetD, targetP);
+      for (const m of movesAToB) clearSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dB, pB);
+      for (const m of movesBToA) clearSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dA, pA);
+
+      for (const m of movesAToB) setSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dA, pA, m.discId);
+      for (const m of movesBToA) setSlot(gradePorTurma, gradePorProfessor, m.tId, m.pId, dB, pB, m.discId);
+      return null;
+    }
+
+    for (const sA of freeInTurma) {
+      const dA = sA.d;
+      const pA = sA.p;
+
+      for (const sB of freeForProf) {
+        const dB = sB.d;
+        const pB = sB.p;
+        if (dA === dB && pA === pB) continue;
+
+        // Componente 1: Aloca (T0, P0, D0) em A (vago em T0) e propaga a cadeia a partir da turma onde P0 estava em A
+        if (professorPode(dispoIdx, P0, dA, pA)) {
+          const visitedT1 = new Set([T0]);
+          const visitedP1 = new Set([P0]);
+          const res1 = traceAlternatingFromProfAtA(P0, dA, pA, dB, pB, [], [], visitedT1, visitedP1);
+          if (res1.ok && res1.movesAToB.length > 0) {
+            const committed = applyAndVerifyKempe(dA, pA, dB, pB, "A", res1.movesAToB, res1.movesBToA);
+            if (committed) return committed;
+          }
+        }
+
+        // Componente 2: Aloca (T0, P0, D0) em B (onde P0 já está livre), movendo o ocupante atual de T0[B] para T0[A] e propagando
+        const cellT0_B = turmaGrade?.[dB]?.[pB];
+        if (cellT0_B) {
+          const p1 = Number(cellT0_B.professor_id);
+          const cellP1_B = p1 ? gradePorProfessor[p1]?.[dB]?.[pB] : null;
+          if (
+            p1 &&
+            p1 !== P0 &&
+            isMovableRegularCell(cellT0_B, cellP1_B) &&
+            !(protectMandatoryPairs && isPartOfGeminatedMandatoryPair(turmaGrade, dB, pB, pairGov, protectMandatoryPairs, regrasGerais)) &&
+            professorPodeSemEvitarForte(dispoIdx, p1, dA, pA)
+          ) {
+            const visitedT2 = new Set([T0]);
+            const visitedP2 = new Set([P0, p1]);
+            const initBToA = [{ tId: T0, pId: p1, discId: Number(cellT0_B.disciplina_id) }];
+            const res2 = traceAlternatingFromProfAtA(p1, dA, pA, dB, pB, [], initBToA, visitedT2, visitedP2);
+            if (res2.ok) {
+              const committed = applyAndVerifyKempe(dA, pA, dB, pB, "B", res2.movesAToB, res2.movesBToA);
+              if (committed) return committed;
+            }
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Desliza elasticamente uma dupla obrigatória móvel intacta em 1 horário dentro do mesmo dia
+   * (ex.: #1-#2 <-> #2-#3 ou #4-#5 <-> #5-#6, sem jamais quebrá-la nem cortar recreio proibido)
+   * para abrir o slot exato que um professor de aula avulsa (1h) precisa na turma T0 ou em sua própria grade.
+   */
+  function trySlideMandatoryPairForSingle(
+    gradePorTurma,
+    gradePorProfessor,
+    dispoIdx,
+    turmaId,
+    professorId,
+    disciplinaId,
+    diasList,
+    periodosPorDia,
+    rc01MaxConsecutivas = 2,
+    rc02Cfg = null,
+    regrasGerais = null,
+    preferencias = null,
+    strictPedagogical = true
+  ) {
+    const T0 = Number(turmaId);
+    const P0 = Number(professorId);
+    const D0 = Number(disciplinaId);
+    const turmaGrade = gradePorTurma[T0];
+    const profGrade = gradePorProfessor[P0];
+    if (!turmaGrade || !profGrade) return null;
+
+    const pairGov = buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+
+    const freeInT0 = [];
+    for (const d of diasList) {
+      for (let p = 1; p <= periodosPorDia; p++) {
+        if (!turmaGrade?.[d]?.[p]) freeInT0.push({ d, p });
+      }
+    }
+
+    // Caso 1 (Intra-Turma T0): Em um dia `d`, desliza [Par, Par, Vago/Simples] <-> [Simples/Vago, Par, Par] em T0
+    for (const d of diasList) {
+      if (!canProfRespectDailyCpfCap(dispoIdx, profGrade, P0, d, 1)) continue;
+      const row = turmaGrade[d] || {};
+
+      for (let pA = 1; pA <= periodosPorDia - 2; pA++) {
+        const c1 = row[pA];
+        const c2 = row[pA + 1];
+        const c3 = row[pA + 2];
+
+        // 1A: Par obrigatório está em (pA, pA+1); desliza para (pA+1, pA+2) e aloca (T0, P0, D0) em pA
+        if (
+          isMovableIntactMandatoryPair(c1, c2) &&
+          !profGrade?.[d]?.[pA] &&
+          professorPode(dispoIdx, P0, d, pA) &&
+          canUseRecursosFisicosAt(gradePorTurma, regrasGerais, d, pA, D0, T0, null, strictPedagogical)
+        ) {
+          const profM = Number(c1.professor_id);
+          const discM = Number(c1.disciplina_id);
+          const metaM = { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: c1.dupla_obrigatoria_uid };
+
+          if (
+            profM !== P0 &&
+            !isPairBlockedForProf(pairGov, pA + 1, preferencias, profM, regrasGerais) &&
+            !gradePorProfessor[profM]?.[d]?.[pA + 2] &&
+            professorPodeSemEvitarForte(dispoIdx, profM, d, pA + 2) &&
+            canUseRecursosFisicosAt(gradePorTurma, regrasGerais, d, pA + 2, discM, T0, null, strictPedagogical)
+          ) {
+            if (!c3) {
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA, D0);
+
+              if (
+                isTurmaDayPedagogicallyValid({
+                  turmaGrade,
+                  dia: d,
+                  periodosPorDia,
+                  rc01MaxConsecutivas,
+                  rc02Cfg,
+                  regrasGerais,
+                  strictPedagogical,
+                })
+              ) {
+                return { dia: d, periodo: pA };
+              }
+
+              clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+            } else if (!isCellProtected(c3) && !c3.co_professores?.length) {
+              const profS = Number(c3.professor_id);
+              const discS = Number(c3.disciplina_id);
+              if (profS !== P0 && profS !== profM) {
+                for (const emp of freeInT0) {
+                  if (
+                    !gradePorProfessor[profS]?.[emp.d]?.[emp.p] &&
+                    professorPodeSemEvitarForte(dispoIdx, profS, emp.d, emp.p) &&
+                    (emp.d === d || canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[profS], profS, emp.d, 1))
+                  ) {
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profS, d, pA + 2);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profS, emp.d, emp.p, discS);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA, D0);
+
+                    const okD = isTurmaDayPedagogicallyValid({
+                      turmaGrade,
+                      dia: d,
+                      periodosPorDia,
+                      rc01MaxConsecutivas,
+                      rc02Cfg,
+                      regrasGerais,
+                      strictPedagogical,
+                    });
+                    const okEmp =
+                      emp.d === d ||
+                      isTurmaDayPedagogicallyValid({
+                        turmaGrade,
+                        dia: emp.d,
+                        periodosPorDia,
+                        rc01MaxConsecutivas,
+                        rc02Cfg,
+                        regrasGerais,
+                        strictPedagogical,
+                      });
+
+                    if (okD && okEmp && areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, uniq([d, emp.d]), periodosPorDia, strictPedagogical)) {
+                      return { dia: d, periodo: pA };
+                    }
+
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profS, emp.d, emp.p);
+
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profS, d, pA + 2, discS);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 1B: Par obrigatório está em (pA+1, pA+2); desliza para (pA, pA+1) e aloca (T0, P0, D0) em pA+2
+        if (
+          isMovableIntactMandatoryPair(c2, c3) &&
+          !profGrade?.[d]?.[pA + 2] &&
+          professorPode(dispoIdx, P0, d, pA + 2) &&
+          canUseRecursosFisicosAt(gradePorTurma, regrasGerais, d, pA + 2, D0, T0, null, strictPedagogical)
+        ) {
+          const profM = Number(c2.professor_id);
+          const discM = Number(c2.disciplina_id);
+          const metaM = { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: c2.dupla_obrigatoria_uid };
+
+          if (
+            profM !== P0 &&
+            !isPairBlockedForProf(pairGov, pA, preferencias, profM, regrasGerais) &&
+            !gradePorProfessor[profM]?.[d]?.[pA] &&
+            professorPodeSemEvitarForte(dispoIdx, profM, d, pA) &&
+            canUseRecursosFisicosAt(gradePorTurma, regrasGerais, d, pA, discM, T0, null, strictPedagogical)
+          ) {
+            if (!c1) {
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA + 2, D0);
+
+              if (
+                isTurmaDayPedagogicallyValid({
+                  turmaGrade,
+                  dia: d,
+                  periodosPorDia,
+                  rc01MaxConsecutivas,
+                  rc02Cfg,
+                  regrasGerais,
+                  strictPedagogical,
+                })
+              ) {
+                return { dia: d, periodo: pA + 2 };
+              }
+
+              clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA + 2);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA);
+              clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+              setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2, discM, false, [], metaM);
+            } else if (!isCellProtected(c1) && !c1.co_professores?.length) {
+              const profS = Number(c1.professor_id);
+              const discS = Number(c1.disciplina_id);
+              if (profS !== P0 && profS !== profM) {
+                for (const emp of freeInT0) {
+                  if (
+                    !gradePorProfessor[profS]?.[emp.d]?.[emp.p] &&
+                    professorPodeSemEvitarForte(dispoIdx, profS, emp.d, emp.p) &&
+                    (emp.d === d || canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[profS], profS, emp.d, 1))
+                  ) {
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profS, d, pA);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2);
+
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profS, emp.d, emp.p, discS);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA + 2, D0);
+
+                    const okD = isTurmaDayPedagogicallyValid({
+                      turmaGrade,
+                      dia: d,
+                      periodosPorDia,
+                      rc01MaxConsecutivas,
+                      rc02Cfg,
+                      regrasGerais,
+                      strictPedagogical,
+                    });
+                    const okEmp =
+                      emp.d === d ||
+                      isTurmaDayPedagogicallyValid({
+                        turmaGrade,
+                        dia: emp.d,
+                        periodosPorDia,
+                        rc01MaxConsecutivas,
+                        rc02Cfg,
+                        regrasGerais,
+                        strictPedagogical,
+                      });
+
+                    if (okD && okEmp && areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, uniq([d, emp.d]), periodosPorDia, strictPedagogical)) {
+                      return { dia: d, periodo: pA + 2 };
+                    }
+
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pA + 2);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1);
+                    clearSlot(gradePorTurma, gradePorProfessor, T0, profS, emp.d, emp.p);
+
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profS, d, pA, discS);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 1, discM, false, [], metaM);
+                    setSlot(gradePorTurma, gradePorProfessor, T0, profM, d, pA + 2, discM, false, [], metaM);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Caso 2 (Cross-Turma no próprio P0): T0 está vazio em (d, pTarget), mas P0 está regendo uma dupla obrigatória
+    // móvel em T2 que pode deslizar 1 período para o lado em T2 liberando P0 em (d, pTarget)
+    for (const emp of freeInT0) {
+      const { d, p: pTarget } = emp;
+      if (!professorPode(dispoIdx, P0, d, pTarget)) continue;
+      if (!canUseRecursosFisicosAt(gradePorTurma, regrasGerais, d, pTarget, D0, T0, null, strictPedagogical)) continue;
+      if (
+        !canPlaceDiscInTurmaSlot({
+          turmaGrade,
+          dia: d,
+          periodo: pTarget,
+          disciplinaId: D0,
+          professorId: P0,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais,
+          strictPedagogical,
+        })
+      ) {
+        continue;
+      }
+
+      const cp = profGrade?.[d]?.[pTarget];
+      if (!cp || !cp.locked_dupla_obrigatoria || Number(cp.turma_id) === T0) continue;
+      const t2 = Number(cp.turma_id);
+      const t2Grade = gradePorTurma[t2];
+      if (!t2Grade) continue;
+      const row2 = t2Grade[d] || {};
+
+      // Se a dupla de P0 em t2 está em (pTarget, pTarget+1) e pTarget+2 está vazio em t2 e P0
+      if (
+        pTarget + 2 <= periodosPorDia &&
+        isMovableIntactMandatoryPair(row2[pTarget], row2[pTarget + 1]) &&
+        !row2[pTarget + 2] &&
+        !profGrade?.[d]?.[pTarget + 2] &&
+        professorPodeSemEvitarForte(dispoIdx, P0, d, pTarget + 2) &&
+        !isPairBlockedForProf(pairGov, pTarget + 1, preferencias, P0, regrasGerais)
+      ) {
+        const disc2 = Number(row2[pTarget].disciplina_id);
+        const meta2 = { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: row2[pTarget].dupla_obrigatoria_uid };
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 1);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 1, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 2, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pTarget, D0);
+
+        if (
+          isTurmaDayPedagogicallyValid({ turmaGrade, dia: d, periodosPorDia, rc01MaxConsecutivas, rc02Cfg, regrasGerais, strictPedagogical }) &&
+          isTurmaDayPedagogicallyValid({ turmaGrade: t2Grade, dia: d, periodosPorDia, rc01MaxConsecutivas, rc02Cfg, regrasGerais, strictPedagogical }) &&
+          areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, [d], periodosPorDia, strictPedagogical)
+        ) {
+          return { dia: d, periodo: pTarget };
+        }
+
+        clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pTarget);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 1);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 2);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget + 1, disc2, false, [], meta2);
+      }
+
+      // Se a dupla de P0 em t2 está em (pTarget-1, pTarget) e pTarget-2 está vazio em t2 e P0
+      if (
+        pTarget - 2 >= 1 &&
+        isMovableIntactMandatoryPair(row2[pTarget - 1], row2[pTarget]) &&
+        !row2[pTarget - 2] &&
+        !profGrade?.[d]?.[pTarget - 2] &&
+        professorPodeSemEvitarForte(dispoIdx, P0, d, pTarget - 2) &&
+        !isPairBlockedForProf(pairGov, pTarget - 2, preferencias, P0, regrasGerais)
+      ) {
+        const disc2 = Number(row2[pTarget].disciplina_id);
+        const meta2 = { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: row2[pTarget].dupla_obrigatoria_uid };
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 1);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 2, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 1, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pTarget, D0);
+
+        if (
+          isTurmaDayPedagogicallyValid({ turmaGrade, dia: d, periodosPorDia, rc01MaxConsecutivas, rc02Cfg, regrasGerais, strictPedagogical }) &&
+          isTurmaDayPedagogicallyValid({ turmaGrade: t2Grade, dia: d, periodosPorDia, rc01MaxConsecutivas, rc02Cfg, regrasGerais, strictPedagogical }) &&
+          areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, [d], periodosPorDia, strictPedagogical)
+        ) {
+          return { dia: d, periodo: pTarget };
+        }
+
+        clearSlot(gradePorTurma, gradePorProfessor, T0, P0, d, pTarget);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 2);
+        clearSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 1);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget - 1, disc2, false, [], meta2);
+        setSlot(gradePorTurma, gradePorProfessor, t2, P0, d, pTarget, disc2, false, [], meta2);
+      }
+    }
+
+    return null;
+  }
+
   function tryPlaceWithAllOperators({
     gradePorTurma,
     gradePorProfessor,
@@ -2901,11 +4542,35 @@ function solverWorkerBootstrap(workerScope) {
 
     const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
     const hasMandatoryPairs = pairGov.orderedStarts.some(p => pairGov.isPairMandatory(p));
-    const protectionPasses = hasMandatoryPairs ? [true, false] : [false];
+    const prefDuplasAtiva = regrasGerais ? Boolean(regrasGerais.preferencia_aulas_duplas) : true;
+    const protectionPasses = hasMandatoryPairs
+      ? ["all_pairs", "mandatory_slots", false]
+      : prefDuplasAtiva
+      ? ["all_pairs", false]
+      : [false];
 
     for (const protectMandatoryPairs of protectionPasses) {
       if (
         trySingleSwap(
+          gradePorTurma,
+          gradePorProfessor,
+          dispoIdx,
+          turmaId,
+          professorId,
+          disciplinaId,
+          diasList,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais,
+          strictPedagogical,
+          protectMandatoryPairs
+        )
+      ) {
+        return true;
+      }
+      if (
+        tryFullKempeChainFlip(
           gradePorTurma,
           gradePorProfessor,
           dispoIdx,
@@ -2942,6 +4607,9 @@ function solverWorkerBootstrap(workerScope) {
       ) {
         return true;
       }
+      if (protectMandatoryPairs === "all_pairs" && !hasMandatoryPairs) {
+        continue;
+      }
       if (
         tryDoubleSwap(
           gradePorTurma,
@@ -2976,6 +4644,25 @@ function solverWorkerBootstrap(workerScope) {
           regrasGerais,
           strictPedagogical,
           protectMandatoryPairs
+        )
+      ) {
+        return true;
+      }
+      if (
+        trySlideMandatoryPairForSingle(
+          gradePorTurma,
+          gradePorProfessor,
+          dispoIdx,
+          turmaId,
+          professorId,
+          disciplinaId,
+          diasList,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais,
+          preferencias,
+          strictPedagogical
         )
       ) {
         return true;
@@ -3156,6 +4843,251 @@ function solverWorkerBootstrap(workerScope) {
     return bestQueue;
   }
 
+  /**
+   * Realoca blocos inteiros 2h de duplas obrigatórias (mantendo 100% sua integridade geminada `locked_dupla_obrigatoria`)
+   * quando o deslocamento de uma dupla inteira libera o slot exato que faltava para encaixar uma aula avulsa de 1h.
+   */
+  function tryRelocateMandatoryPairsForUnplaced({
+    gradePorTurma,
+    gradePorProfessor,
+    unplacedLessons,
+    dispoIdx,
+    diasList,
+    periodosPorDia,
+    rc01MaxConsecutivas,
+    rc02Cfg,
+    regrasGerais,
+    turno,
+    preferencias,
+    strictPedagogical = true,
+  }) {
+    if (!Array.isArray(unplacedLessons) || unplacedLessons.length === 0) return [];
+    const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
+    const remaining = [];
+
+    for (const item of unplacedLessons) {
+      if (item._motivoForcado || (Array.isArray(item.co_professores) && item.co_professores.length > 0)) {
+        remaining.push(item);
+        continue;
+      }
+
+      const T0 = Number(item.turma_id);
+      const D0 = Number(item.disciplina_id);
+      const P0 = Number(item.professor_id);
+
+      // Tenta primeiro operadores normais caso realocação anterior já tenha aberto caminho
+      if (
+        tryPlaceWithAllOperators({
+          gradePorTurma,
+          gradePorProfessor,
+          dispoIdx,
+          diasList,
+          periodosPorDia,
+          turmaId: T0,
+          professorId: P0,
+          disciplinaId: D0,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais,
+          turno,
+          preferencias,
+          coProfessores: null,
+          strictPedagogical,
+        })
+      ) {
+        continue;
+      }
+
+      // Coleta duplas obrigatórias móveis que envolvem T0 ou P0
+      const candidatePairs = [];
+      const seenUids = new Set();
+
+      const scanTurmaPairs = (tIdScan) => {
+        const tGrade = gradePorTurma[tIdScan];
+        if (!tGrade) return;
+        for (const d1 of diasList) {
+          const row = tGrade[d1] || {};
+          for (let pS1 = 1; pS1 < periodosPorDia; pS1++) {
+            const c1 = row[pS1];
+            const c2 = row[pS1 + 1];
+            if (!isMovableIntactMandatoryPair(c1, c2)) continue;
+            if (seenUids.has(c1.dupla_obrigatoria_uid)) continue;
+            seenUids.add(c1.dupla_obrigatoria_uid);
+            candidatePairs.push({
+              tPair: Number(tIdScan),
+              d1,
+              pS1,
+              discPair: Number(c1.disciplina_id),
+              profPair: Number(c1.professor_id),
+              uid: c1.dupla_obrigatoria_uid,
+            });
+          }
+        }
+      };
+
+      scanTurmaPairs(T0);
+      for (const d1 of diasList) {
+        const rowP = gradePorProfessor[P0]?.[d1] || {};
+        for (let p = 1; p <= periodosPorDia; p++) {
+          const cp = rowP[p];
+          if (cp && cp.locked_dupla_obrigatoria && Number(cp.turma_id) !== T0) {
+            scanTurmaPairs(Number(cp.turma_id));
+          }
+        }
+      }
+
+      let solvedThisItem = false;
+      for (const cand of candidatePairs) {
+        const { tPair, d1, pS1, discPair, profPair, uid } = cand;
+
+        // Procura janelas 2h alternativas (d2, pS2..pS2+1) onde profPair está livre e permitido
+        for (const d2 of diasList) {
+          for (const pS2 of pairGov.orderedStarts) {
+            if (pS2 + 1 > periodosPorDia) continue;
+            if (d2 === d1 && Math.abs(pS2 - pS1) < 2) continue;
+            if (isPairBlockedForProf(pairGov, pS2, preferencias, profPair, regrasGerais)) continue;
+            if (
+              (d2 !== d1 || (pS2 !== pS1 && pS2 !== pS1 + 1)) &&
+              gradePorProfessor[profPair]?.[d2]?.[pS2]
+            ) {
+              continue;
+            }
+            if (
+              (d2 !== d1 || (pS2 + 1 !== pS1 && pS2 + 1 !== pS1 + 1)) &&
+              gradePorProfessor[profPair]?.[d2]?.[pS2 + 1]
+            ) {
+              continue;
+            }
+            if (
+              !professorPodeSemEvitarForte(dispoIdx, profPair, d2, pS2) ||
+              !professorPodeSemEvitarForte(dispoIdx, profPair, d2, pS2 + 1)
+            ) {
+              continue;
+            }
+            if (d2 !== d1 && !canProfRespectDailyCpfCap(dispoIdx, gradePorProfessor[profPair], profPair, d2, 2)) {
+              continue;
+            }
+            if (d2 !== d1 && countDiscInDay(gradePorTurma[tPair], d2, discPair) > 0) continue;
+
+            const occ1 = gradePorTurma[tPair]?.[d2]?.[pS2];
+            const occ2 = gradePorTurma[tPair]?.[d2]?.[pS2 + 1];
+            if ((occ1 && (isCellProtected(occ1) || occ1.co_professores?.length)) ||
+                (occ2 && (isCellProtected(occ2) || occ2.co_professores?.length))) {
+              continue;
+            }
+
+            const snapT = cloneGradeMap(gradePorTurma);
+            const snapP = cloneGradeMap(gradePorProfessor);
+
+            clearSlot(gradePorTurma, gradePorProfessor, tPair, profPair, d1, pS1);
+            clearSlot(gradePorTurma, gradePorProfessor, tPair, profPair, d1, pS1 + 1);
+
+            const displaced = [];
+            if (occ1) {
+              clearSlot(gradePorTurma, gradePorProfessor, tPair, occ1.professor_id, d2, pS2);
+              displaced.push({ turma_id: tPair, disciplina_id: Number(occ1.disciplina_id), professor_id: Number(occ1.professor_id) });
+            }
+            if (occ2) {
+              clearSlot(gradePorTurma, gradePorProfessor, tPair, occ2.professor_id, d2, pS2 + 1);
+              displaced.push({ turma_id: tPair, disciplina_id: Number(occ2.disciplina_id), professor_id: Number(occ2.professor_id) });
+            }
+
+            const meta = { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: uid };
+            setSlot(gradePorTurma, gradePorProfessor, tPair, profPair, d2, pS2, discPair, false, [], meta);
+            setSlot(gradePorTurma, gradePorProfessor, tPair, profPair, d2, pS2 + 1, discPair, false, [], meta);
+
+            let okAll =
+              isTurmaDayPedagogicallyValid({
+                turmaGrade: gradePorTurma[tPair],
+                dia: d2,
+                periodosPorDia,
+                rc01MaxConsecutivas,
+                rc02Cfg,
+                regrasGerais,
+                strictPedagogical,
+              }) &&
+              (d1 === d2 ||
+                isTurmaDayPedagogicallyValid({
+                  turmaGrade: gradePorTurma[tPair],
+                  dia: d1,
+                  periodosPorDia,
+                  rc01MaxConsecutivas,
+                  rc02Cfg,
+                  regrasGerais,
+                  strictPedagogical,
+                })) &&
+              areRecursosFisicosValidInDays(gradePorTurma, regrasGerais, uniq([d1, d2]), periodosPorDia, strictPedagogical);
+
+            if (okAll) {
+              for (const ej of displaced) {
+                if (
+                  !tryPlaceWithAllOperators({
+                    gradePorTurma,
+                    gradePorProfessor,
+                    dispoIdx,
+                    diasList,
+                    periodosPorDia,
+                    turmaId: ej.turma_id,
+                    professorId: ej.professor_id,
+                    disciplinaId: ej.disciplina_id,
+                    rc01MaxConsecutivas,
+                    rc02Cfg,
+                    regrasGerais,
+                    turno,
+                    preferencias,
+                    coProfessores: null,
+                    strictPedagogical,
+                  })
+                ) {
+                  okAll = false;
+                  break;
+                }
+              }
+            }
+
+            if (okAll) {
+              okAll = tryPlaceWithAllOperators({
+                gradePorTurma,
+                gradePorProfessor,
+                dispoIdx,
+                diasList,
+                periodosPorDia,
+                turmaId: T0,
+                professorId: P0,
+                disciplinaId: D0,
+                rc01MaxConsecutivas,
+                rc02Cfg,
+                regrasGerais,
+                turno,
+                preferencias,
+                coProfessores: null,
+                strictPedagogical,
+              });
+            }
+
+            if (okAll) {
+              solvedThisItem = true;
+              break;
+            }
+
+            for (const k of Object.keys(gradePorTurma)) delete gradePorTurma[k];
+            for (const [k, v] of Object.entries(snapT)) gradePorTurma[k] = v;
+            for (const k of Object.keys(gradePorProfessor)) delete gradePorProfessor[k];
+            for (const [k, v] of Object.entries(snapP)) gradePorProfessor[k] = v;
+          }
+          if (solvedThisItem) break;
+        }
+        if (solvedThisItem) break;
+      }
+
+      if (!solvedThisItem) {
+        remaining.push(item);
+      }
+    }
+
+    return remaining;
+  }
+
   function inferirMotivoNaoAlocacao({
     turmaGrade,
     profGrade,
@@ -3203,6 +5135,72 @@ function solverWorkerBootstrap(workerScope) {
     if (livresDispoPura === 0) return "SEM_DISPONIBILIDADE_PROFESSOR";
     if (livresInterturno === 0) return "RESTRICAO_INTERTURNO_CPF";
     if (livresSala === 0) return "SEM_SALA_DISPONIVEL";
+
+    // Inspeciona exatamente QUAL regra pedagógica bloqueou os slots onde turma e professor estavam livres juntos
+    const rc01Max = clamp(toInt(regrasGerais?.max_aulas_mesmo_dia ?? 2, 2), 1, 6);
+    const rc02Fallback = readRc02Config({ regras_gerais: regrasGerais });
+    const maxDiaDisc = getMaxAulasDiaEfetivo(turmaId, disciplinaId, professorId, rc02Fallback, regrasGerais);
+    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+    const pairGov = buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+    const exclMap = buildExcludentesMap(regrasGerais);
+    const exclSet = exclMap ? exclMap.get(Number(disciplinaId)) : null;
+
+    let viuMaxDia = false;
+    let viuSeparadas = false;
+    let viuRecreio = false;
+    let viuExcludente = false;
+
+    for (const dia of diasList) {
+      if (!canProfRespectDailyCpfCap(dispoIdx, profGrade, professorId, dia, 1)) continue;
+      const row = turmaGrade?.[dia] || {};
+      for (let periodo = 1; periodo <= periodosPorDia; periodo++) {
+        if (row[periodo] || profGrade?.[dia]?.[periodo]) continue;
+        if (!professorPode(dispoIdx, professorId, dia, periodo)) continue;
+        if (!canUseRecursosFisicosAt(gradePorTurma, regrasGerais, dia, periodo, disciplinaId, turmaId, null, true)) continue;
+
+        let countExisting = 0;
+        let minP = periodo;
+        let maxP = periodo;
+        let bateuExcl = false;
+
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (p === periodo) continue;
+          const c = row[p];
+          if (!c || !c.disciplina_id) continue;
+          const cd = Number(c.disciplina_id);
+          if (exclSet && exclSet.has(cd)) bateuExcl = true;
+          if (cd === Number(disciplinaId)) {
+            countExisting++;
+            if (p < minP) minP = p;
+            if (p > maxP) maxP = p;
+          }
+        }
+
+        if (bateuExcl) {
+          viuExcludente = true;
+          continue;
+        }
+        const totalAfter = countExisting + 1;
+        if (totalAfter > maxDiaDisc || totalAfter > rc01Max) {
+          viuMaxDia = true;
+          continue;
+        }
+        if (proibirSeparadas && maxP - minP + 1 !== totalAfter) {
+          viuSeparadas = true;
+          continue;
+        }
+        for (let p = minP; p < maxP; p++) {
+          if (isPairBlockedForProf(pairGov, p, null, professorId, regrasGerais)) {
+            viuRecreio = true;
+          }
+        }
+      }
+    }
+
+    if (viuSeparadas) return "BLOQUEIO_AULAS_SEPARADAS_DIA";
+    if (viuMaxDia) return "LIMITE_MAX_AULAS_DIA";
+    if (viuRecreio) return "BLOQUEIO_DUPLA_RECREIO";
+    if (viuExcludente) return "DISCIPLINA_EXCLUDENTE_DIA";
     return "OUTRO";
   }
 
@@ -3255,6 +5253,8 @@ function solverWorkerBootstrap(workerScope) {
   }) {
     const prefDuplas = regrasGerais ? Boolean(regrasGerais.preferencia_aulas_duplas) : true;
     const pairGov = buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+    const profPodePol = (pId, d, p) =>
+      professorPode(dispoIdx, pId, d, p) && !professorEvitaForte(dispoIdx, pId, d, p);
 
     for (const [tIdStr, turmaGrade] of Object.entries(gradePorTurma)) {
       const tId = toInt(tIdStr, 0);
@@ -3275,7 +5275,7 @@ function solverWorkerBootstrap(workerScope) {
             const targets = [
               { moveFrom: p2, swapWith: p1 + 1, pairStart: p1 },
               { moveFrom: p1, swapWith: p2 - 1, pairStart: p2 - 1 },
-            ].filter(t => !pairGov.isPairBlocked(t.pairStart));
+            ].filter(t => !isPairBlockedForProf(pairGov, t.pairStart, preferencias, c1.professor_id, regrasGerais));
 
             for (const { moveFrom, swapWith } of targets) {
               const cellMove = row[moveFrom];
@@ -3289,9 +5289,9 @@ function solverWorkerBootstrap(workerScope) {
 
               if (
                 !gradePorProfessor[profM]?.[d]?.[swapWith] &&
-                professorPode(dispoIdx, profM, d, swapWith) &&
+                profPodePol(profM, d, swapWith) &&
                 !gradePorProfessor[profN]?.[d]?.[moveFrom] &&
-                professorPode(dispoIdx, profN, d, moveFrom)
+                profPodePol(profN, d, moveFrom)
               ) {
                 clearSlot(gradePorTurma, gradePorProfessor, tId, profM, d, moveFrom);
                 clearSlot(gradePorTurma, gradePorProfessor, tId, profN, d, swapWith);
@@ -3337,14 +5337,14 @@ function solverWorkerBootstrap(workerScope) {
           for (const p1 of candidatePeriodsOrder) {
             const c1 = turmaGrade[d1]?.[p1];
             if (!c1 || isCellProtected(c1) || c1.co_professores?.length) continue;
-            if (preferencias?.[c1.professor_id]?.prefere_aula_unica) continue;
+            if (getModoAulasDuplasProfessor(preferencias, c1.professor_id, regrasGerais) === "simples") continue;
             if (countDiscInDay(turmaGrade, d1, c1.disciplina_id) !== 1) continue;
 
             const adjCandidates = [p1 - 1, p1 + 1]
               .filter(pAdj => {
                 if (pAdj < 1 || pAdj > periodosPorDia) return false;
                 const pStart = Math.min(p1, pAdj);
-                return !pairGov.isPairBlocked(pStart);
+                return !isPairBlockedForProf(pairGov, pStart, preferencias, c1.professor_id, regrasGerais);
               })
               .sort((a, b) => {
                 const infoA = pairGov.getPairInfo(Math.min(p1, a));
@@ -3375,9 +5375,9 @@ function solverWorkerBootstrap(workerScope) {
 
                   if (
                     !gradePorProfessor[prof1]?.[d1]?.[pAdj] &&
-                    professorPode(dispoIdx, prof1, d1, pAdj) &&
+                    profPodePol(prof1, d1, pAdj) &&
                     !gradePorProfessor[profAdj]?.[d2]?.[p2] &&
-                    professorPode(dispoIdx, profAdj, d2, p2)
+                    profPodePol(profAdj, d2, p2)
                   ) {
                     clearSlot(gradePorTurma, gradePorProfessor, tId, profAdj, d1, pAdj);
                     clearSlot(gradePorTurma, gradePorProfessor, tId, prof1, d2, p2);
@@ -3437,13 +5437,19 @@ function solverWorkerBootstrap(workerScope) {
               const c2 = row[pA + 1];
               const c3 = row[pA + 2];
               if (!c1 || !c2 || !c3) continue;
-              if (isCellProtected(c1) || isCellProtected(c2) || isCellProtected(c3)) continue;
               if (c1.co_professores?.length || c2.co_professores?.length || c3.co_professores?.length) continue;
 
+              const rightIsMovableOb = isMovableIntactMandatoryPair(c2, c3) && !isCellProtected(c1);
+              const leftIsMovableOb = isMovableIntactMandatoryPair(c1, c2) && !isCellProtected(c3);
+              const allUnprotected = !isCellProtected(c1) && !isCellProtected(c2) && !isCellProtected(c3);
+              if (!allUnprotected && !rightIsMovableOb && !leftIsMovableOb) continue;
+
               const rightIsPair =
+                (allUnprotected || rightIsMovableOb) &&
                 Number(c2.disciplina_id) === Number(c3.disciplina_id) &&
                 Number(c1.disciplina_id) !== Number(c2.disciplina_id);
               const leftIsPair =
+                (allUnprotected || leftIsMovableOb) &&
                 Number(c1.disciplina_id) === Number(c2.disciplina_id) &&
                 Number(c3.disciplina_id) !== Number(c2.disciplina_id);
 
@@ -3461,14 +5467,21 @@ function solverWorkerBootstrap(workerScope) {
 
                 if (
                   !gradePorProfessor[prof1]?.[d]?.[pA + 2] &&
-                  professorPode(dispoIdx, prof1, d, pA + 2) &&
+                  profPodePol(prof1, d, pA + 2) &&
                   !gradePorProfessor[prof3]?.[d]?.[pA] &&
-                  professorPode(dispoIdx, prof3, d, pA)
+                  profPodePol(prof3, d, pA)
                 ) {
+                  const meta1 = leftIsMovableOb
+                    ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: c1.dupla_obrigatoria_uid }
+                    : null;
+                  const meta3 = rightIsMovableOb
+                    ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: c3.dupla_obrigatoria_uid }
+                    : null;
+
                   clearSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA);
                   clearSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA + 2);
-                  setSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA, disc3);
-                  setSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA + 2, disc1);
+                  setSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA, disc3, false, [], meta3);
+                  setSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA + 2, disc1, false, [], meta1);
 
                   if (
                     !isTurmaDayPedagogicallyValid({
@@ -3483,8 +5496,8 @@ function solverWorkerBootstrap(workerScope) {
                   ) {
                     clearSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA);
                     clearSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA + 2);
-                    setSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA, disc1);
-                    setSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA + 2, disc3);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, prof1, d, pA, disc1, false, [], meta1);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, prof3, d, pA + 2, disc3, false, [], meta3);
                   }
                 }
               }
@@ -3512,18 +5525,24 @@ function solverWorkerBootstrap(workerScope) {
               for (const pLow of [...pairGov.orderedStarts].reverse()) {
                 if (Math.abs(pLow - pHigh) < 2) continue; // precisa ser bloco disjunto
                 const infoLow = pairGov.getPairInfo(pLow);
-                if (!infoLow || infoLow.modo === "bloqueado") continue;
+                if (!infoLow) continue;
                 if (infoHigh.qualityWeight <= infoLow.qualityWeight) continue;
 
                 const cL1 = row[pLow];
                 const cL2 = row[pLow + 1];
-                if (!cL1 || !cL2 || isCellProtected(cL1) || isCellProtected(cL2)) continue;
+                if (!cL1 || !cL2) continue;
+                const isMovableObPair = isMovableIntactMandatoryPair(cL1, cL2);
+                if (!isMovableObPair && (isCellProtected(cL1) || isCellProtected(cL2))) continue;
                 if (cL1.co_professores?.length || cL2.co_professores?.length) continue;
                 if (Number(cL1.disciplina_id) !== Number(cL2.disciplina_id)) continue; // precisa ser dupla geminada
                 if (Number(cL1.professor_id) !== Number(cL2.professor_id)) continue;
 
                 const profD = cL1.professor_id;
                 const discD = cL1.disciplina_id;
+                const pairMetaD = isMovableObPair
+                  ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: cL1.dupla_obrigatoria_uid }
+                  : null;
+                if (isPairBlockedForProf(pairGov, pHigh, preferencias, profD, regrasGerais)) continue;
                 const profS1 = cH1.professor_id;
                 const discS1 = cH1.disciplina_id;
                 const profS2 = cH2.professor_id;
@@ -3532,8 +5551,8 @@ function solverWorkerBootstrap(workerScope) {
                 const profDCanHigh =
                   !gradePorProfessor[profD]?.[d]?.[pHigh] &&
                   !gradePorProfessor[profD]?.[d]?.[pHigh + 1] &&
-                  professorPode(dispoIdx, profD, d, pHigh) &&
-                  professorPode(dispoIdx, profD, d, pHigh + 1);
+                  profPodePol(profD, d, pHigh) &&
+                  profPodePol(profD, d, pHigh + 1);
 
                 if (!profDCanHigh) continue;
 
@@ -3548,10 +5567,10 @@ function solverWorkerBootstrap(workerScope) {
                   if (Number(profS1) === Number(profS2)) continue;
                   const s1Ok =
                     !gradePorProfessor[profS1]?.[d]?.[pForS1] &&
-                    professorPode(dispoIdx, profS1, d, pForS1);
+                    profPodePol(profS1, d, pForS1);
                   const s2Ok =
                     !gradePorProfessor[profS2]?.[d]?.[pForS2] &&
-                    professorPode(dispoIdx, profS2, d, pForS2);
+                    profPodePol(profS2, d, pForS2);
 
                   if (s1Ok && s2Ok) {
                     clearSlot(gradePorTurma, gradePorProfessor, tId, profS1, d, pHigh);
@@ -3559,8 +5578,8 @@ function solverWorkerBootstrap(workerScope) {
                     clearSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow);
                     clearSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow + 1);
 
-                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pHigh, discD);
-                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pHigh + 1, discD);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pHigh, discD, false, [], pairMetaD);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pHigh + 1, discD, false, [], pairMetaD);
                     setSlot(gradePorTurma, gradePorProfessor, tId, profS1, d, pForS1, discS1);
                     setSlot(gradePorTurma, gradePorProfessor, tId, profS2, d, pForS2, discS2);
 
@@ -3587,8 +5606,8 @@ function solverWorkerBootstrap(workerScope) {
 
                     setSlot(gradePorTurma, gradePorProfessor, tId, profS1, d, pHigh, discS1);
                     setSlot(gradePorTurma, gradePorProfessor, tId, profS2, d, pHigh + 1, discS2);
-                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow, discD);
-                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow + 1, discD);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow, discD, false, [], pairMetaD);
+                    setSlot(gradePorTurma, gradePorProfessor, tId, profD, d, pLow + 1, discD, false, [], pairMetaD);
                   }
                 }
                 if (swappedBlock) break;
@@ -3624,18 +5643,24 @@ function solverWorkerBootstrap(workerScope) {
 
                 for (const pLow of [...pairGov.orderedStarts].reverse()) {
                   const infoLow = pairGov.getPairInfo(pLow);
-                  if (!infoLow || infoLow.modo === "bloqueado") continue;
+                  if (!infoLow) continue;
                   if (infoHigh.qualityWeight <= infoLow.qualityWeight) continue;
 
                   const cL1 = row2[pLow];
                   const cL2 = row2[pLow + 1];
-                  if (!cL1 || !cL2 || isCellProtected(cL1) || isCellProtected(cL2)) continue;
+                  if (!cL1 || !cL2) continue;
+                  const isMovableObPair = isMovableIntactMandatoryPair(cL1, cL2);
+                  if (!isMovableObPair && (isCellProtected(cL1) || isCellProtected(cL2))) continue;
                   if (cL1.co_professores?.length || cL2.co_professores?.length) continue;
                   if (Number(cL1.disciplina_id) !== Number(cL2.disciplina_id)) continue;
                   if (Number(cL1.professor_id) !== Number(cL2.professor_id)) continue;
 
                   const profD = cL1.professor_id;
                   const discD = cL1.disciplina_id;
+                  const pairMetaD = isMovableObPair
+                    ? { locked_dupla_obrigatoria: true, dupla_obrigatoria_uid: cL1.dupla_obrigatoria_uid }
+                    : null;
+                  if (isPairBlockedForProf(pairGov, pHigh, preferencias, profD, regrasGerais)) continue;
                   const profS1 = cH1.professor_id;
                   const discS1 = cH1.disciplina_id;
                   const profS2 = cH2.professor_id;
@@ -3653,8 +5678,8 @@ function solverWorkerBootstrap(workerScope) {
                   const profDCanD1 =
                     !gradePorProfessor[profD]?.[d1]?.[pHigh] &&
                     !gradePorProfessor[profD]?.[d1]?.[pHigh + 1] &&
-                    professorPode(dispoIdx, profD, d1, pHigh) &&
-                    professorPode(dispoIdx, profD, d1, pHigh + 1);
+                    profPodePol(profD, d1, pHigh) &&
+                    profPodePol(profD, d1, pHigh + 1);
                   if (!profDCanD1) continue;
 
                   const arrangements = [
@@ -3665,10 +5690,10 @@ function solverWorkerBootstrap(workerScope) {
                   for (const { pForS1, pForS2 } of arrangements) {
                     const s1CanD2 =
                       !gradePorProfessor[profS1]?.[d2]?.[pForS1] &&
-                      professorPode(dispoIdx, profS1, d2, pForS1);
+                      profPodePol(profS1, d2, pForS1);
                     const s2CanD2 =
                       !gradePorProfessor[profS2]?.[d2]?.[pForS2] &&
-                      professorPode(dispoIdx, profS2, d2, pForS2);
+                      profPodePol(profS2, d2, pForS2);
 
                     if (s1CanD2 && s2CanD2) {
                       clearSlot(gradePorTurma, gradePorProfessor, tId, profS1, d1, pHigh);
@@ -3676,8 +5701,8 @@ function solverWorkerBootstrap(workerScope) {
                       clearSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow);
                       clearSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow + 1);
 
-                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d1, pHigh, discD);
-                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d1, pHigh + 1, discD);
+                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d1, pHigh, discD, false, [], pairMetaD);
+                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d1, pHigh + 1, discD, false, [], pairMetaD);
                       setSlot(gradePorTurma, gradePorProfessor, tId, profS1, d2, pForS1, discS1);
                       setSlot(gradePorTurma, gradePorProfessor, tId, profS2, d2, pForS2, discS2);
 
@@ -3713,8 +5738,8 @@ function solverWorkerBootstrap(workerScope) {
 
                       setSlot(gradePorTurma, gradePorProfessor, tId, profS1, d1, pHigh, discS1);
                       setSlot(gradePorTurma, gradePorProfessor, tId, profS2, d1, pHigh + 1, discS2);
-                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow, discD);
-                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow + 1, discD);
+                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow, discD, false, [], pairMetaD);
+                      setSlot(gradePorTurma, gradePorProfessor, tId, profD, d2, pLow + 1, discD, false, [], pairMetaD);
                     }
                   }
                   if (swappedInterDay) break;
@@ -3756,6 +5781,8 @@ function solverWorkerBootstrap(workerScope) {
         for (let p = 1; p <= periodosPorDia; p++) {
           const cell = row[p];
           if (!cell || !cell.disciplina_id) continue;
+          // HIERARQUIA SOBERANA & POLOS SIMULTÂNEOS: Aulas fixadas manualmente (cell.locked) ou em Polo (cell.locked_simultaneo)
+          // JAMAIS são removidas individualmente; apenas aulas móveis avulsas sofrem realocação
           if (!isCellProtected(cell) && !professorPode(dispoIdx, cell.professor_id, d, p)) {
             clearSlot(gradePorTurma, gradePorProfessor, tId, cell.professor_id, d, p);
             evicted.push({
@@ -3771,6 +5798,7 @@ function solverWorkerBootstrap(workerScope) {
           byDisc.get(dId).push({ p, cell });
         }
 
+        // 0) Se houver par de disciplinas excludentes no mesmo dia (e pelo menos uma não estiver travada/simultânea), realoca a avulsa
         const exclMap = buildExcludentesMap(regrasGerais);
         if (exclMap && exclMap.size > 0) {
           const presentDiscs = Array.from(byDisc.keys());
@@ -3809,8 +5837,10 @@ function solverWorkerBootstrap(workerScope) {
 
         for (const [dId, list] of byDisc.entries()) {
           if (list.length <= 1) continue;
-          const maxDia = Math.min(getRc02MaxForDisc(rc02Cfg, dId), rc01MaxConsecutivas);
+          const profIdList = list[0]?.cell?.professor_id || 0;
+          const maxDia = Math.min(getMaxAulasDiaEfetivo(tId, dId, profIdList, rc02Cfg, regrasGerais), rc01MaxConsecutivas);
 
+          // 1) Se exceder o máximo diário (ex: 3 aulas no mesmo dia ou >1 para Aula Simples), remove apenas as excedentes não-protegidas
           while (list.length > maxDia) {
             const idx = list.findLastIndex(x => !isCellProtected(x.cell));
             if (idx === -1) break;
@@ -3824,13 +5854,15 @@ function solverWorkerBootstrap(workerScope) {
             });
           }
 
+          // 2) Se restarem 2+ aulas separadas no mesmo dia OU em um par bloqueado (ex.: #3-#4 cortando o recreio sem autorização p/ o professor),
+          // remove a última não-protegida para realocar (nunca quebrando Polo `locked_simultaneo` ou dupla obrigatória autorizada)
           if (list.length >= 2) {
             const minP = list[0].p;
             const maxP = list[list.length - 1].p;
             const isSeparated = proibirSeparadas && maxP - minP + 1 !== list.length;
             let crossesBlockedPair = false;
             for (let p = minP; p < maxP; p++) {
-              if (pairGov.isPairBlocked(p)) {
+              if (isPairBlockedForProf(pairGov, p, preferencias, profIdList, regrasGerais)) {
                 crossesBlockedPair = true;
                 break;
               }
@@ -3854,6 +5886,7 @@ function solverWorkerBootstrap(workerScope) {
       }
     }
 
+    // 3) Capacidade física estrita de Salas/Quadras/Laboratórios (preservando soberania de cell.locked e integridade de Polos)
     const recIdx = buildRecursosFisicosIndex(regrasGerais);
     if (recIdx?.hardList?.length > 0) {
       for (const rec of recIdx.hardList) {
@@ -3867,7 +5900,7 @@ function solverWorkerBootstrap(workerScope) {
                 candidateToEvict = { tId: toInt(tIdStr, 0), cell };
                 break;
               }
-              if (!candidateToEvict) break;
+              if (!candidateToEvict) break; // Todas as ocupações são travas manuais ou Polos já validados
               const { tId: evTId, cell: evCell } = candidateToEvict;
               clearSlot(gradePorTurma, gradePorProfessor, evTId, evCell.professor_id, d, p);
               evicted.push({
@@ -3935,6 +5968,7 @@ function solverWorkerBootstrap(workerScope) {
     let violacoesSeparadasMesmoDia = 0;
     let violacoesMaxDia = 0;
     let violacoesParesBloqueados = 0;
+    let duplasRecreioAutorizadas = 0;
     let violacoesIndisponibilidade = 0;
     let violacoesInterturno = 0;
     let violacoesCapacidadeSalas = 0;
@@ -3946,6 +5980,9 @@ function solverWorkerBootstrap(workerScope) {
     let paresObrigatoriosMeta = 0;
     let paresObrigatoriosAtendidos = 0;
     let paresObrigatoriosIsentosManual = 0;
+    let duplasObrigatoriasProfMeta = 0;
+    let duplasObrigatoriasProfAtendidas = 0;
+    let duplasObrigatoriasProfFaltantes = 0;
 
     const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
     const exclMap = buildExcludentesMap(regrasGerais);
@@ -4015,9 +6052,17 @@ function solverWorkerBootstrap(workerScope) {
               paresGeminados++;
               const pInfo = pairGov.getPairInfo(p);
               if (pInfo) {
-                scorePrioridadePares += pInfo.qualityWeight || 0;
-                if (pInfo.modo === "bloqueado" && (!cell.locked || !nextCell.locked)) {
-                  violacoesParesBloqueados++;
+                const blockedForProf = isPairBlockedForProf(pairGov, p, null, cell.professor_id, regrasGerais);
+                if (pInfo.modo === "bloqueado") {
+                  if (blockedForProf && (!cell.locked || !nextCell.locked)) {
+                    violacoesParesBloqueados++;
+                    scorePrioridadePares += pInfo.qualityWeight || -8000;
+                  } else if (!blockedForProf) {
+                    duplasRecreioAutorizadas++;
+                    scorePrioridadePares -= 650;
+                  }
+                } else {
+                  scorePrioridadePares += pInfo.qualityWeight || 0;
                 }
               }
             }
@@ -4025,21 +6070,23 @@ function solverWorkerBootstrap(workerScope) {
 
           let st = byDisc.get(dId);
           if (!st) {
-            st = { count: 0, minP: p, maxP: p, allLocked: true };
+            st = { count: 0, minP: p, maxP: p, allLocked: true, profId: toInt(cell.professor_id, 0) };
             byDisc.set(dId, st);
           }
           st.count++;
+          if (!st.profId && cell.professor_id) st.profId = toInt(cell.professor_id, 0);
           if (p < st.minP) st.minP = p;
           if (p > st.maxP) st.maxP = p;
           if (!cell.locked) st.allLocked = false;
         }
 
+        const proibirSeparadasQual = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
         for (const [dId, st] of byDisc.entries()) {
           if (st.count <= 1 || st.allLocked) continue;
-          if (st.maxP - st.minP + 1 !== st.count) {
+          if (proibirSeparadasQual && st.maxP - st.minP + 1 !== st.count) {
             violacoesSeparadasMesmoDia++;
           }
-          const maxDia = getRc02MaxForDisc(rc02Cfg, dId);
+          const maxDia = getMaxAulasDiaEfetivo(tId, dId, st.profId, rc02Cfg, regrasGerais);
           if (st.count > maxDia || st.count > rc01MaxConsecutivas) {
             violacoesMaxDia++;
           }
@@ -4145,16 +6192,127 @@ function solverWorkerBootstrap(workerScope) {
     }
 
     const paresObrigatoriosFaltantes = Math.max(0, paresObrigatoriosMeta - paresObrigatoriosAtendidos);
+    const divergenciasDuplasObrigatoriasProf = [];
+
+    if (Array.isArray(regrasGerais?._demandasNormRef)) {
+      for (const dem of regrasGerais._demandasNormRef) {
+        if (Array.isArray(dem.co_professores) && dem.co_professores.length > 0) continue;
+        if (getModoAulasDuplasProfessor(null, dem.professor_id, regrasGerais) !== "obrigatorio") continue;
+        const metaPares = Math.floor((dem.aulas_semanais || 0) / 2);
+        if (metaPares <= 0) continue;
+
+        const tGrade = gradePorTurma?.[dem.turma_id];
+        let paresAlocados = 0;
+        let totalAulasAloc = 0;
+        let pinosIsolados = 0;
+
+        if (tGrade) {
+          for (const d of diasList) {
+            const row = tGrade[d] || {};
+            const ps = [];
+            for (let p = 1; p <= periodosPorDia; p++) {
+              const c = row[p];
+              if (c && Number(c.disciplina_id) === Number(dem.disciplina_id)) {
+                ps.push({ p, locked: Boolean(c.locked) });
+                totalAulasAloc++;
+              }
+            }
+            if (ps.length === 1 && ps[0].locked) {
+              pinosIsolados++;
+            } else if (ps.length >= 2) {
+              let idx = 0;
+              while (idx < ps.length - 1) {
+                if (
+                  ps[idx + 1].p === ps[idx].p + 1 &&
+                  (!isPairBlockedForProf(pairGov, ps[idx].p, null, dem.professor_id, regrasGerais) ||
+                    (ps[idx].locked && ps[idx + 1].locked))
+                ) {
+                  paresAlocados++;
+                  idx += 2;
+                } else {
+                  idx += 1;
+                }
+              }
+            }
+          }
+        }
+
+        const isentosPorPinoManual =
+          totalAulasAloc >= (dem.aulas_semanais || 0) && pinosIsolados >= 2
+            ? Math.floor(pinosIsolados / 2)
+            : 0;
+        const metaEfetiva = Math.max(0, metaPares - isentosPorPinoManual);
+        const atendidos = Math.min(metaEfetiva, paresAlocados);
+        const faltam = Math.max(0, metaEfetiva - atendidos);
+
+        duplasObrigatoriasProfMeta += metaEfetiva;
+        duplasObrigatoriasProfAtendidas += atendidos;
+        duplasObrigatoriasProfFaltantes += faltam;
+
+        if (faltam > 0) {
+          divergenciasDuplasObrigatoriasProf.push({
+            turma_id: dem.turma_id,
+            disciplina_id: dem.disciplina_id,
+            professor_id: dem.professor_id,
+            meta_pares: metaEfetiva,
+            atendidos_pares: atendidos,
+            faltantes_pares: faltam,
+          });
+        }
+      }
+    }
+
+    // Contabilização Global de Janelas Docentes e Excesso de Folga Móvel na Função Objetivo
+    let janelasDocentesTotal = 0;
+    let excessoDiasFolgaMovel = 0;
+    if (gradePorProfessor && typeof gradePorProfessor === "object") {
+      const prefsObj = regrasGerais?._preferenciasRef || null;
+      for (const [pIdStr, diasProfObj] of Object.entries(gradePorProfessor)) {
+        const pIdNum = toInt(pIdStr, 0);
+        let diasComAulaProf = 0;
+        for (const d of diasList) {
+          const rowProf = diasProfObj?.[d];
+          if (!rowProf) continue;
+          let minP = 999;
+          let maxP = 0;
+          let countP = 0;
+          for (let p = 1; p <= periodosPorDia; p++) {
+            if (rowProf[p]) {
+              countP++;
+              if (p < minP) minP = p;
+              if (p > maxP) maxP = p;
+            }
+          }
+          if (countP > 0) {
+            diasComAulaProf++;
+            if (countP >= 2 && maxP > minP) {
+              janelasDocentesTotal += maxP - minP + 1 - countP;
+            }
+          }
+        }
+        const prefP =
+          prefsObj instanceof Map
+            ? prefsObj.get(pIdNum)
+            : prefsObj?.[pIdNum] || prefsObj?.[String(pIdNum)] || null;
+        const maxDiasP = toInt(prefP?.max_dias_trabalho_semana, 0);
+        if (maxDiasP > 0 && diasComAulaProf > maxDiasP) {
+          excessoDiasFolgaMovel += diasComAulaProf - maxDiasP;
+        }
+      }
+    }
 
     return {
       violacoesSeparadasMesmoDia,
       violacoesMaxDia,
       violacoesParesBloqueados,
+      duplasRecreioAutorizadas,
       violacoesIndisponibilidade,
       violacoesInterturno,
       violacoesCapacidadeSalas,
       violacoesBlocosSimultaneos,
       violacoesDisciplinasExcludentes,
+      janelasDocentesTotal,
+      excessoDiasFolgaMovel,
       superAulasAlocadas,
       paresGeminados,
       scorePrioridadePares,
@@ -4162,7 +6320,11 @@ function solverWorkerBootstrap(workerScope) {
       paresObrigatoriosAtendidos,
       paresObrigatoriosIsentosManual,
       paresObrigatoriosFaltantes,
+      duplasObrigatoriasProfMeta,
+      duplasObrigatoriasProfAtendidas,
+      duplasObrigatoriasProfFaltantes,
       divergenciasParesObrigatorios,
+      divergenciasDuplasObrigatoriasProf,
       divergenciasBlocosSimultaneos,
     };
   }
@@ -4186,6 +6348,23 @@ function solverWorkerBootstrap(workerScope) {
     const regrasGerais = rawRegrasGerais
       ? { ...rawRegrasGerais, _turno: turno, _pairGov: pairGov, _excludentesMap: exclMapRoot, _recursosIdx: recIdxRoot, _recursosFisicosIdx: recIdxRoot }
       : { _turno: turno, _pairGov: pairGov, _excludentesMap: exclMapRoot, _recursosIdx: recIdxRoot, _recursosFisicosIdx: recIdxRoot };
+
+    if (randomize) {
+      const diasShuffled = [...diasList];
+      for (let i = diasShuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = diasShuffled[i];
+        diasShuffled[i] = diasShuffled[j];
+        diasShuffled[j] = tmp;
+      }
+      regrasGerais._dayRankMap = new Map(diasShuffled.map((d, idx) => [d, idx + 1]));
+      regrasGerais._randomizeActive = true;
+    }
+    if (payload?._prevGradeIdx instanceof Map && payload._prevGradeIdx.size > 0) {
+      regrasGerais._prevGradeIndex = payload._prevGradeIdx;
+    } else if (payload?._grade_anterior) {
+      regrasGerais._prevGradeIndex = buildPrevGradeIndex(payload._grade_anterior);
+    }
 
     const turmaIds = normalizeTurmaIds(payload);
     const demandasNorm = normalizeDemandas(payload);
@@ -4286,6 +6465,8 @@ function solverWorkerBootstrap(workerScope) {
     regrasGerais._gradePorTurmaRef = gradePorTurma;
     regrasGerais._gradePorProfessorRef = gradePorProfessor;
     regrasGerais._dispoIdxRef = dispoIdx;
+    regrasGerais._preferenciasRef = payload?.preferencias || null;
+    regrasGerais._demandasNormRef = demandasNorm;
 
     for (const ef of externalProfFixos) {
       if (!gradePorProfessor[ef.professor_id]) {
@@ -4302,7 +6483,9 @@ function solverWorkerBootstrap(workerScope) {
     let alocadasFixas = 0;
     for (const sf of validFixos) {
       if (!gradePorTurma[sf.turma_id]) {
-        gradePorTurma[sf.turma_id] = initEmptyGridForEntity(diasList, periodosPorDia);
+        const gNew = initEmptyGridForEntity(diasList, periodosPorDia);
+        Object.defineProperty(gNew, "_turmaId", { value: Number(sf.turma_id), enumerable: false });
+        gradePorTurma[sf.turma_id] = gNew;
       }
       if (!gradePorProfessor[sf.professor_id]) {
         gradePorProfessor[sf.professor_id] = initEmptyGridForEntity(diasList, periodosPorDia);
@@ -4322,8 +6505,45 @@ function solverWorkerBootstrap(workerScope) {
       turmaIds,
       turno
     );
+
+    const poloNonSimplesPairsSet = new Set();
+    for (const b of blocosSimultaneos) {
+      const bItems = b.demandas || [];
+      if (bItems.some(it => getModoAulasDuplasProfessor(payload?.preferencias, it.professor_id, regrasGerais) !== "simples")) {
+        for (const it of bItems) {
+          poloNonSimplesPairsSet.add(`${it.turma_id}|${it.disciplina_id}`);
+        }
+      }
+    }
+    regrasGerais._tetoAulaSimplesMap = buildTetoAulaSimplesMap(
+      demandasNorm,
+      validFixos,
+      dispoIdx,
+      diasList,
+      periodosPorDia,
+      payload?.preferencias,
+      regrasGerais,
+      poloNonSimplesPairsSet
+    );
+
     const simRes = allocateSimultaneousBlocksPhase({
       blocosSimultaneos,
+      demandasAjustadas,
+      gradePorTurma,
+      gradePorProfessor,
+      dispoIdx,
+      diasList,
+      periodosPorDia,
+      rc01MaxConsecutivas,
+      rc02Cfg,
+      regrasGerais,
+      turno,
+      preferencias: payload?.preferencias,
+      randomize,
+    });
+
+    // FASE -0.5: Alocação Atômica de Blocos 2h para Professores 🔒 Obrigatório Aulas Duplas (c/ exceção de recreio individual)
+    const profMandatoryRes = allocateTeacherMandatoryPairsPhase({
       demandasAjustadas,
       gradePorTurma,
       gradePorProfessor,
@@ -4370,7 +6590,9 @@ function solverWorkerBootstrap(workerScope) {
       const { turma_id: turmaId, disciplina_id: disciplinaId, professor_id: professorId, co_professores: coProfessores } = lesson;
 
       if (!gradePorTurma[turmaId]) {
-        gradePorTurma[turmaId] = initEmptyGridForEntity(diasList, periodosPorDia);
+        const gNew = initEmptyGridForEntity(diasList, periodosPorDia);
+        Object.defineProperty(gNew, "_turmaId", { value: Number(turmaId), enumerable: false });
+        gradePorTurma[turmaId] = gNew;
       }
       if (!gradePorProfessor[professorId]) {
         gradePorProfessor[professorId] = initEmptyGridForEntity(diasList, periodosPorDia);
@@ -4397,7 +6619,7 @@ function solverWorkerBootstrap(workerScope) {
       if (!ok) unplaced.push(lesson);
     }
 
-    if (unplaced.length > 0 && unplaced.length <= 45) {
+    if (unplaced.length > 0 && unplaced.length <= 80) {
       unplaced = runTabuEjectionRepair({
         gradePorTurma,
         gradePorProfessor,
@@ -4410,9 +6632,48 @@ function solverWorkerBootstrap(workerScope) {
         regrasGerais,
         turno,
         preferencias: payload?.preferencias,
-        maxSteps: unplaced.length <= 8 ? 170 : 95,
+        maxSteps: unplaced.length <= 12 ? 320 : 165,
         strictPedagogical: true,
       });
+    }
+
+    if (unplaced.length > 0 && unplaced.length <= 80) {
+      const prevLen = unplaced.length;
+      unplaced = tryRelocateMandatoryPairsForUnplaced({
+        gradePorTurma,
+        gradePorProfessor,
+        unplacedLessons: unplaced,
+        dispoIdx,
+        diasList,
+        periodosPorDia,
+        rc01MaxConsecutivas,
+        rc02Cfg,
+        regrasGerais,
+        turno,
+        preferencias: payload?.preferencias,
+        strictPedagogical: true,
+      });
+      if (unplaced.length > 0 && unplaced.length < prevLen) {
+        unplaced = runTabuEjectionRepair({
+          gradePorTurma,
+          gradePorProfessor,
+          unplacedLessons: unplaced,
+          dispoIdx,
+          diasList,
+          periodosPorDia,
+          rc01MaxConsecutivas,
+          rc02Cfg,
+          regrasGerais,
+          turno,
+          preferencias: payload?.preferencias,
+          maxSteps: 140,
+          strictPedagogical: true,
+        });
+      }
+    }
+
+    if (Array.isArray(profMandatoryRes?.forcedMandatoryUnplaced) && profMandatoryRes.forcedMandatoryUnplaced.length > 0) {
+      unplaced = [...profMandatoryRes.forcedMandatoryUnplaced, ...unplaced];
     }
 
     if (Array.isArray(simRes?.forcedUnplaced) && simRes.forcedUnplaced.length > 0) {
@@ -4455,6 +6716,12 @@ function solverWorkerBootstrap(workerScope) {
       RESTRICAO_INTERTURNO_CPF: 0,
       SEM_SALA_DISPONIVEL: 0,
       CONFLITO_BLOCO_SIMULTANEO: 0,
+      BLOQUEIO_AULAS_SEPARADAS_DIA: 0,
+      LIMITE_MAX_AULAS_DIA: 0,
+      BLOQUEIO_DUPLA_RECREIO: 0,
+      IMPOSSIVEL_DUPLA_OBRIGATORIA_PROFESSOR: 0,
+      IMPOSSIVEL_DUPLA_OBRIGATORIA_SEM_RECREIO: 0,
+      DISCIPLINA_EXCLUDENTE_DIA: 0,
       OUTRO: 0,
     };
 
@@ -4520,8 +6787,12 @@ function solverWorkerBootstrap(workerScope) {
       qual.violacoesSeparadasMesmoDia * 5000000 -
       qual.violacoesMaxDia * 5000000 -
       qual.violacoesParesBloqueados * 4000000 -
-      (qual.violacoesDisciplinasExcludentes || 0) * 3500000 +
+      (qual.violacoesDisciplinasExcludentes || 0) * 3500000 -
+      (qual.duplasObrigatoriasProfFaltantes || 0) * 4500000 -
+      (qual.excessoDiasFolgaMovel || 0) * 65000 -
+      (qual.janelasDocentesTotal || 0) * 1800 +
       qual.paresObrigatoriosAtendidos * 8500 +
+      (qual.duplasObrigatoriasProfAtendidas || 0) * 400 +
       qual.paresGeminados * 60 +
       qual.scorePrioridadePares;
 
@@ -4549,12 +6820,18 @@ function solverWorkerBootstrap(workerScope) {
         violacoes_separadas_mesmo_dia: qual.violacoesSeparadasMesmoDia,
         violacoes_max_dia: qual.violacoesMaxDia,
         violacoes_pares_bloqueados: qual.violacoesParesBloqueados,
+        duplas_recreio_autorizadas: qual.duplasRecreioAutorizadas || 0,
         violacoes_disciplinas_excludentes: qual.violacoesDisciplinasExcludentes || 0,
+        janelas_docentes: qual.janelasDocentesTotal || 0,
+        excesso_dias_folga_movel: qual.excessoDiasFolgaMovel || 0,
         pares_geminados: qual.paresGeminados,
         pares_obrigatorios_meta: qual.paresObrigatoriosMeta,
         pares_obrigatorios_atendidos: qual.paresObrigatoriosAtendidos,
         pares_obrigatorios_isentos_manual: qual.paresObrigatoriosIsentosManual || 0,
         pares_obrigatorios_faltantes: qual.paresObrigatoriosFaltantes,
+        duplas_obrigatorias_prof_meta: qual.duplasObrigatoriasProfMeta || 0,
+        duplas_obrigatorias_prof_atendidas: qual.duplasObrigatoriasProfAtendidas || 0,
+        duplas_obrigatorias_prof_faltantes: qual.duplasObrigatoriasProfFaltantes || 0,
         score_prioridade_pares: qual.scorePrioridadePares,
         qualidade_score: qualidadeScore,
       },
@@ -4569,10 +6846,1002 @@ function solverWorkerBootstrap(workerScope) {
         resumo_motivos: diagnosticoContadores,
         nao_alocadas_detalhado: diagnosticoNaoAlocadas,
         divergencias_pares_obrigatorios: qual.divergenciasParesObrigatorios,
+        divergencias_duplas_obrigatorias_prof: qual.divergenciasDuplasObrigatoriasProf || [],
         divergencias_blocos_simultaneos: qual.divergenciasBlocosSimultaneos || [],
         excessos_fixados: excessosFixados,
         turmas_acima_capacidade: turmasAcimaCapacidade,
       },
+    };
+  }
+
+  /**
+   * AUDITOR MATEMÁTICO EXATO DE BLOQUEIOS RÍGIDOS (Teorema de Hall / Kuhn Bipartite Matching):
+   * Identifica com 100% de certeza matemática quando é impossível fechar 100% mantendo as cargas,
+   * modulações, fixações manuais e indisponibilidades ('Excluir') atuais — apontando exatamente
+   * o dia, horário, grupo de turmas e quais professores bloqueados causam o déficit.
+   */
+  function auditarImpossibilidadeMatematica(payload) {
+    const diasList =
+      Array.isArray(payload?.dias_semana) && payload.dias_semana.length > 0
+        ? payload.dias_semana.map(Number).filter(n => n >= 1 && n <= 6)
+        : [1, 2, 3, 4, 5];
+    const periodosPorDia = clamp(toInt(payload?.periodos_por_dia, 6), 1, 12);
+    const totalSlotsTurno = diasList.length * periodosPorDia;
+    const configPedagogica = payload?.config_pedagogica || payload?.configPedagogica || null;
+    const rc02Cfg = readRc02Config(configPedagogica);
+    const turno = payload?.turno || "matutino";
+    const rawRegrasGerais = configPedagogica?.regras_gerais || null;
+    const turmaIds = normalizeTurmaIds(payload);
+    const demandasNorm = normalizeDemandas(payload);
+    const dispoIdx = buildDisponibilidadeIndex(
+      payload?.disponibilidades,
+      diasList,
+      periodosPorDia,
+      payload?.restricoes_interturno,
+      rawRegrasGerais
+    );
+    const blocosSimultaneos = resolveBlocosSimultaneosEngine(
+      payload,
+      rawRegrasGerais,
+      demandasNorm.map(d => ({ ...d, aulas_restantes: d.aulas_semanais })),
+      turmaIds,
+      turno
+    );
+
+    const impossibilidadesHard = [];
+    const bloqueiosPedagogicos = [];
+
+    // Capacidade simultânea máxima de um professor quando possui Turmas Unidas genuínas
+    const profUnitedCapacity = new Map();
+    const descontoUnidasPorProf = new Map();
+    for (const b of blocosSimultaneos) {
+      if (!b?.permitir_mesmo_prof_simultaneo) continue;
+      const counts = new Map();
+      for (const it of b.demandas || []) {
+        counts.set(it.professor_id, (counts.get(it.professor_id) || 0) + 1);
+      }
+      for (const [pId, c] of counts.entries()) {
+        if (c > 1) {
+          profUnitedCapacity.set(pId, Math.max(profUnitedCapacity.get(pId) || 1, c));
+          descontoUnidasPorProf.set(
+            pId,
+            (descontoUnidasPorProf.get(pId) || 0) + (c - 1) * toInt(b.aulas_sincronizadas, 0)
+          );
+        }
+      }
+    }
+
+    // 1) Déficit individual de slots disponíveis do professor na semana
+    const cargaBrutaProf = new Map();
+    for (const d of demandasNorm) {
+      cargaBrutaProf.set(d.professor_id, (cargaBrutaProf.get(d.professor_id) || 0) + d.aulas_semanais);
+      for (const cp of d.co_professores || []) {
+        cargaBrutaProf.set(cp, (cargaBrutaProf.get(cp) || 0) + d.aulas_semanais);
+      }
+    }
+
+    const exigidaPorProf = new Map();
+    const slotsDispPorProf = new Map();
+
+    for (const [pId, bruta] of cargaBrutaProf.entries()) {
+      const exigida = Math.max(0, bruta - (descontoUnidasPorProf.get(pId) || 0));
+      let slotsDisp = 0;
+      const diasTotalmenteBloqueados = [];
+      for (const d of diasList) {
+        let livDia = 0;
+        for (let p = 1; p <= periodosPorDia; p++) {
+          if (professorPode(dispoIdx, pId, d, p)) livDia++;
+        }
+        const tetoCpf = dispoIdx?._interturno?.ativo && dispoIdx?._interturno?.maxAulasDiaModo === "hard" && dispoIdx?._interturno?.maxAulasDiaCpf > 0
+          ? Math.max(0, dispoIdx._interturno.maxAulasDiaCpf - (dispoIdx._interturno.cargaOutrosPorDia.get(`${pId}|${d}`) || 0))
+          : periodosPorDia;
+        const efetivoDia = Math.min(livDia, tetoCpf);
+        if (efetivoDia === 0) diasTotalmenteBloqueados.push(d);
+        slotsDisp += efetivoDia;
+      }
+      exigidaPorProf.set(pId, exigida);
+      slotsDispPorProf.set(pId, slotsDisp);
+      if (exigida > slotsDisp) {
+        impossibilidadesHard.push({
+          tipo: "DEFICIT_PROFESSOR_SLOTS",
+          professor_id: pId,
+          aulas_exigidas: exigida,
+          slots_disponiveis: slotsDisp,
+          deficit: exigida - slotsDisp,
+          dias_bloqueados: diasTotalmenteBloqueados,
+        });
+      }
+    }
+
+    // 2) Saturação por (Turma, Disciplina) e Saturação Diária da Turma
+    const demandasPorTurma = new Map();
+    const cargaTotalTurma = new Map();
+    const turmaProfsMap = new Map();
+    for (const tId of turmaIds) {
+      demandasPorTurma.set(Number(tId), []);
+      cargaTotalTurma.set(Number(tId), 0);
+      turmaProfsMap.set(Number(tId), new Set());
+    }
+    for (const d of demandasNorm) {
+      const tId = Number(d.turma_id);
+      if (!demandasPorTurma.has(tId)) {
+        demandasPorTurma.set(tId, []);
+        cargaTotalTurma.set(tId, 0);
+        turmaProfsMap.set(tId, new Set());
+      }
+      demandasPorTurma.get(tId).push(d);
+      cargaTotalTurma.set(tId, (cargaTotalTurma.get(tId) || 0) + d.aulas_semanais);
+      turmaProfsMap.get(tId).add(Number(d.professor_id));
+    }
+
+    const slotsLivresProfNoDia = (pId, d) => {
+      let c = 0;
+      for (let p = 1; p <= periodosPorDia; p++) {
+        if (professorPode(dispoIdx, pId, d, p)) c++;
+      }
+      return c;
+    };
+
+    for (const d of demandasNorm) {
+      const maxDiaD = getRc02MaxForDisc(rc02Cfg, d.disciplina_id);
+      let capComMax = 0;
+      let capSemMax = 0;
+      for (const dia of diasList) {
+        const liv = slotsLivresProfNoDia(d.professor_id, dia);
+        capSemMax += liv;
+        capComMax += Math.min(maxDiaD, liv);
+      }
+      if (capSemMax >= d.aulas_semanais && capComMax < d.aulas_semanais) {
+        bloqueiosPedagogicos.push({
+          tipo: "MAX_DIA_DISCIPLINA_COM_DIAS_BLOQUEADOS",
+          turma_id: d.turma_id,
+          disciplina_id: d.disciplina_id,
+          professor_id: d.professor_id,
+          aulas_semanais: d.aulas_semanais,
+          max_possivel: capComMax,
+          max_dia_atual: maxDiaD,
+        });
+      }
+    }
+
+    for (const [tId, demsT] of demandasPorTurma.entries()) {
+      const totT = cargaTotalTurma.get(tId) || 0;
+      if (totT > totalSlotsTurno) {
+        impossibilidadesHard.push({
+          tipo: "TURMA_ACIMA_CAPACIDADE",
+          turma_id: tId,
+          carga_total: totT,
+          capacidade_turno: totalSlotsTurno,
+          deficit: totT - totalSlotsTurno,
+        });
+        continue;
+      }
+      const minNoDia = Math.max(0, totT - (diasList.length - 1) * periodosPorDia);
+      if (minNoDia <= 0) continue;
+
+      const porProf = new Map();
+      for (const item of demsT) {
+        if (!porProf.has(item.professor_id)) porProf.set(item.professor_id, []);
+        porProf.get(item.professor_id).push(item);
+      }
+
+      for (const dia of diasList) {
+        let capFisicaDia = 0;
+        let capComMaxDiscDia = 0;
+        const profsBloqueadosDia = [];
+
+        for (const [pId, listaP] of porProf.entries()) {
+          const livDia = slotsLivresProfNoDia(pId, dia);
+          if (livDia === 0) profsBloqueadosDia.push(pId);
+          const somaAulasP = listaP.reduce((acc, x) => acc + x.aulas_semanais, 0);
+          const somaMaxDiscP = listaP.reduce(
+            (acc, x) => acc + Math.min(x.aulas_semanais, getRc02MaxForDisc(rc02Cfg, x.disciplina_id)),
+            0
+          );
+          capFisicaDia += Math.min(somaAulasP, livDia, periodosPorDia);
+          capComMaxDiscDia += Math.min(somaMaxDiscP, livDia, periodosPorDia);
+        }
+
+        if (capFisicaDia < minNoDia) {
+          impossibilidadesHard.push({
+            tipo: "SATURACAO_TURMA_DIA",
+            turma_id: tId,
+            dia,
+            exigido_no_dia: minNoDia,
+            maximo_disponivel: capFisicaDia,
+            deficit: minNoDia - capFisicaDia,
+            professores_bloqueados: profsBloqueadosDia,
+          });
+        } else if (capComMaxDiscDia < minNoDia) {
+          bloqueiosPedagogicos.push({
+            tipo: "SATURACAO_TURMA_DIA_MAX_DISCIPLINA",
+            turma_id: tId,
+            dia,
+            exigido_no_dia: minNoDia,
+            maximo_com_limite_atual: capComMaxDiscDia,
+          });
+        }
+      }
+    }
+
+    // 3) Teorema do Casamento de Hall por (Dia, Período) via Kuhn Maximum Bipartite Matching
+    const activeTurmas = Array.from(cargaTotalTurma.entries())
+      .filter(([, tot]) => tot > 0)
+      .map(([tId]) => tId);
+
+    const hallByDayMap = new Map();
+
+    for (const dia of diasList) {
+      for (let per = 1; per <= periodosPorDia; per++) {
+        const adj = new Map(); // turmaId -> virtualProfKeys[]
+        const virtualToProf = new Map();
+
+        for (const tId of activeTurmas) {
+          const vList = [];
+          for (const pId of turmaProfsMap.get(tId) || []) {
+            if (professorPode(dispoIdx, pId, dia, per)) {
+              const cap = profUnitedCapacity.get(pId) || 1;
+              for (let c = 0; c < cap; c++) {
+                const vKey = `${pId}#${c}`;
+                virtualToProf.set(vKey, pId);
+                vList.push(vKey);
+              }
+            }
+          }
+          adj.set(tId, vList);
+        }
+
+        const matchVProfToTurma = new Map();
+        const matchedTurmas = new Set();
+
+        function dfsKuhn(tId, visitedV) {
+          for (const vKey of adj.get(tId) || []) {
+            if (visitedV.has(vKey)) continue;
+            visitedV.add(vKey);
+            const holderT = matchVProfToTurma.get(vKey);
+            if (holderT === undefined || dfsKuhn(holderT, visitedV)) {
+              matchVProfToTurma.set(vKey, tId);
+              return true;
+            }
+          }
+          return false;
+        }
+
+        for (const tId of activeTurmas) {
+          if (dfsKuhn(tId, new Set())) {
+            matchedTurmas.add(tId);
+          }
+        }
+
+        const unmatched = activeTurmas.filter(tId => !matchedTurmas.has(tId));
+        if (unmatched.length > 0) {
+          // Extrai o subconjunto violado exato de Hall (Z_T de turmas vs Z_P de professores disponíveis)
+          const zTurmas = new Set(unmatched);
+          const zVProfs = new Set();
+          const queue = [...unmatched];
+          while (queue.length > 0) {
+            const curT = queue.shift();
+            for (const vKey of adj.get(curT) || []) {
+              if (!zVProfs.has(vKey)) {
+                zVProfs.add(vKey);
+                const nextT = matchVProfToTurma.get(vKey);
+                if (nextT !== undefined && !zTurmas.has(nextT)) {
+                  zTurmas.add(nextT);
+                  queue.push(nextT);
+                }
+              }
+            }
+          }
+
+          const zTurmasArr = Array.from(zTurmas).sort((a, b) => a - b);
+          const folgaMaxZT = zTurmasArr.reduce(
+            (acc, tId) => acc + Math.max(0, totalSlotsTurno - (cargaTotalTurma.get(tId) || 0)),
+            0
+          );
+          const exigidoMin = zTurmasArr.length - folgaMaxZT;
+          const disponivelCap = zVProfs.size;
+
+          if (exigidoMin > disponivelCap) {
+            const profsExcluir = new Set();
+            const profsInterturno = new Set();
+            for (const tId of zTurmasArr) {
+              for (const pId of turmaProfsMap.get(tId) || []) {
+                if (!professorPodeDispoPura(dispoIdx, pId, dia, per)) {
+                  profsExcluir.add(pId);
+                } else if (professorBloqueadoPorInterturno(dispoIdx, pId, dia, per)) {
+                  profsInterturno.add(pId);
+                }
+              }
+            }
+
+            const sigKey = `${dia}|${zTurmasArr.join(",")}`;
+            if (!hallByDayMap.has(sigKey)) {
+              hallByDayMap.set(sigKey, {
+                tipo: "GARGALO_COLETIVO_HALL",
+                dia,
+                periodos: [],
+                turmas_afetadas: zTurmasArr,
+                turmas_exigidas_simultaneas: exigidoMin,
+                professores_disponiveis: disponivelCap,
+                deficit_por_horario: exigidoMin - disponivelCap,
+                professores_bloqueados_excluir: new Set(),
+                professores_bloqueados_interturno: new Set(),
+              });
+            }
+            const entry = hallByDayMap.get(sigKey);
+            entry.periodos.push(per);
+            if (exigidoMin - disponivelCap > entry.deficit_por_horario) {
+              entry.deficit_por_horario = exigidoMin - disponivelCap;
+            }
+            for (const p of profsExcluir) entry.professores_bloqueados_excluir.add(p);
+            for (const p of profsInterturno) entry.professores_bloqueados_interturno.add(p);
+          }
+        }
+      }
+    }
+
+    for (const h of hallByDayMap.values()) {
+      impossibilidadesHard.push({
+        ...h,
+        professores_bloqueados_excluir: Array.from(h.professores_bloqueados_excluir),
+        professores_bloqueados_interturno: Array.from(h.professores_bloqueados_interturno),
+      });
+    }
+
+    // 4) Janela comum de Polos Simultâneos
+    for (const b of blocosSimultaneos) {
+      const items = b.demandas || [];
+      if (items.length < 2) continue;
+      const allProfsPolo = uniq([
+        ...items.map(it => Number(it.professor_id)),
+        ...items.flatMap(it => (it.co_professores || []).map(Number)),
+      ]).filter(Boolean);
+
+      let slotsComuns = 0;
+      const profsComBloqueio = new Set();
+      for (const dia of diasList) {
+        for (let per = 1; per <= periodosPorDia; per++) {
+          let okAll = true;
+          for (const pId of allProfsPolo) {
+            if (!professorPode(dispoIdx, pId, dia, per)) {
+              okAll = false;
+              profsComBloqueio.add(pId);
+            }
+          }
+          if (okAll) slotsComuns++;
+        }
+      }
+      const exigidoPolo = toInt(b.aulas_sincronizadas, 0);
+      if (exigidoPolo > 0 && slotsComuns < exigidoPolo) {
+        impossibilidadesHard.push({
+          tipo: "POLO_SEM_JANELA_COMUM",
+          bloco_nome: b.nome,
+          aulas_exigidas: exigidoPolo,
+          janelas_comuns_livres: slotsComuns,
+          deficit: exigidoPolo - slotsComuns,
+          professores_bloqueados: Array.from(profsComBloqueio),
+        });
+      }
+    }
+
+    // 5) Conflito Matemático Modulação × Polo Simultâneo (Ociosidade Forçada de Professor 30/30):
+    // Quando 100% (ou quase 100%) das turmas de um professor P (ex.: 30/30h em 9º A..E) pertencem a um Polo Simultâneo B
+    // no qual P NÃO leciona, durante as H aulas do Polo B todas as turmas de P ficam ocupadas ao mesmo tempo,
+    // forçando P a ficar ocioso por max(0, H_ativo - aulas_fora_do_polo) horários na semana!
+    const hardPolosMeta = [];
+    for (const b of blocosSimultaneos) {
+      if (b.modo === "soft") continue;
+      const exigidoPolo = toInt(b.aulas_sincronizadas, 0);
+      const items = b.demandas || [];
+      if (exigidoPolo <= 0 || items.length < 2) continue;
+
+      const turmasArr = uniq(items.map(it => Number(it.turma_id))).filter(Boolean).sort((x, y) => x - y);
+      const profsSet = new Set(
+        uniq([
+          ...items.map(it => Number(it.professor_id)),
+          ...items.flatMap(it => (it.co_professores || []).map(Number)),
+          ...(b.professores_extras_bloqueados || []).map(Number),
+        ]).filter(Boolean)
+      );
+
+      const validSlots = new Set();
+      for (const dia of diasList) {
+        for (let per = 1; per <= periodosPorDia; per++) {
+          let okAll = true;
+          for (const q of profsSet) {
+            if (!professorPode(dispoIdx, q, dia, per)) {
+              okAll = false;
+              break;
+            }
+          }
+          if (okAll) validSlots.add(`${dia}|${per}`);
+        }
+      }
+
+      hardPolosMeta.push({
+        nome: b.nome,
+        aulas: exigidoPolo,
+        turmasArr,
+        turmasKey: turmasArr.join(","),
+        turmasSet: new Set(turmasArr),
+        profsSet,
+        validSlots,
+      });
+    }
+
+    if (hardPolosMeta.length > 0) {
+      for (const [pId, exigida] of exigidaPorProf.entries()) {
+        const slotsDisp = slotsDispPorProf.get(pId) ?? totalSlotsTurno;
+        if (exigida <= 0 || exigida > slotsDisp) continue;
+
+        const gruposPorTurmas = new Map();
+        for (const pm of hardPolosMeta) {
+          if (pm.profsSet.has(pId)) continue;
+          if (!gruposPorTurmas.has(pm.turmasKey)) {
+            gruposPorTurmas.set(pm.turmasKey, {
+              turmasArr: pm.turmasArr,
+              turmasSet: pm.turmasSet,
+              nomes: [],
+              totalAulasPolo: 0,
+              unionValidSlots: new Set(),
+            });
+          }
+          const grp = gruposPorTurmas.get(pm.turmasKey);
+          grp.nomes.push(pm.nome);
+          grp.totalAulasPolo += pm.aulas;
+          for (const sk of pm.validSlots) grp.unionValidSlots.add(sk);
+        }
+
+        for (const grp of gruposPorTurmas.values()) {
+          if (grp.unionValidSlots.size === 0) continue;
+          let absorvidosEmIndisp = 0;
+          for (const sk of grp.unionValidSlots) {
+            const [dStr, pStr] = sk.split("|");
+            if (!professorPode(dispoIdx, pId, Number(dStr), Number(pStr))) {
+              absorvidosEmIndisp++;
+            }
+          }
+          const sobreposicaoAtiva = Math.max(0, grp.totalAulasPolo - absorvidosEmIndisp);
+          if (sobreposicaoAtiva <= 0) continue;
+
+          let aulasForaDoPolo = 0;
+          const turmasProfNoPolo = new Set();
+          for (const d of demandasNorm) {
+            const ehProf = Number(d.professor_id) === pId || (d.co_professores || []).map(Number).includes(pId);
+            if (!ehProf) continue;
+            if (grp.turmasSet.has(Number(d.turma_id))) {
+              turmasProfNoPolo.add(Number(d.turma_id));
+            } else {
+              aulasForaDoPolo += d.aulas_semanais;
+            }
+          }
+
+          if (turmasProfNoPolo.size === 0) continue;
+          const ociosidadeForcada = Math.max(0, sobreposicaoAtiva - aulasForaDoPolo);
+          const maxPossivelComPolo = Math.max(0, slotsDisp - ociosidadeForcada);
+
+          if (exigida > maxPossivelComPolo) {
+            impossibilidadesHard.push({
+              tipo: "CONFLITO_MODULACAO_POLO_SIMULTANEO",
+              professor_id: pId,
+              aulas_exigidas: exigida,
+              slots_disponiveis: slotsDisp,
+              maximo_possivel_com_polo: maxPossivelComPolo,
+              deficit: exigida - maxPossivelComPolo,
+              ociosidade_forcada: ociosidadeForcada,
+              aulas_fora_do_polo: aulasForaDoPolo,
+              aulas_polo: grp.totalAulasPolo,
+              bloco_nomes: grp.nomes,
+              turmas_polo: grp.turmasArr,
+              turmas_professor_no_polo: Array.from(turmasProfNoPolo).sort((a, b) => a - b),
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      possui_bloqueio_hard: impossibilidadesHard.length > 0,
+      impossibilidades_hard: impossibilidadesHard,
+      bloqueios_pedagogicos: bloqueiosPedagogicos,
+    };
+  }
+
+  /**
+   * MOTOR DE DIAGNÓSTICO E SUGESTÕES 100% CERTEIRAS (PADRÃO URÂNIA):
+   * Executado automaticamente pelo Web Worker quando a grade estrita não fecha 100%.
+   * Pré-simula relaxamentos cirúrgicos e devolve APENAS ajustes comprovados (com a grade 100% já pronta!)
+   * ou, quando há bloqueio rígido de disponibilidade/fixação, identifica exatamente quais horários 'Excluir' impedem o 100%.
+   */
+  function buildDiagnosticoCerteiroUrania(payload, baseResult) {
+    const baseNaoAloc = toInt(baseResult?.metrics?.aulas_nao_alocadas, 0);
+    const baseObrigFaltantes =
+      toInt(baseResult?.metrics?.pares_obrigatorios_faltantes, 0) +
+      toInt(baseResult?.metrics?.duplas_obrigatorias_prof_faltantes, 0);
+    const demandaTotal = toInt(baseResult?.metrics?.aulas_demanda, 0);
+
+    const auditoria = auditarImpossibilidadeMatematica(payload);
+    const solucoesComprovadas = [];
+
+    if (baseNaoAloc === 0 && baseObrigFaltantes === 0) {
+      return {
+        ...auditoria,
+        solucoes_comprovadas: [],
+        diagnostico_indisponibilidade: null,
+      };
+    }
+
+    const cpOrig = payload?.config_pedagogica || payload?.configPedagogica || {};
+    const rgOrig = cpOrig?.regras_gerais || {};
+    const turnoKey = String(payload?.turno || "matutino").toLowerCase();
+    const diasList =
+      Array.isArray(payload?.dias_semana) && payload.dias_semana.length > 0
+        ? payload.dias_semana.map(Number).filter(n => n >= 1 && n <= 6)
+        : [1, 2, 3, 4, 5];
+    const periodosPorDia = clamp(toInt(payload?.periodos_por_dia, 6), 1, 12);
+
+    function runProbeMultiStart(probePayload, maxRuns = 8, budgetMs = 450) {
+      const probeStrategies = ["dsatur_slack", "scarce_first", "group_turma", "random", "weight_desc", "dsatur_slack"];
+      const t0 = Date.now();
+      let best = null;
+      let bestQ = -Infinity;
+      for (let r = 0; r < maxRuns; r++) {
+        if (r > 1 && Date.now() - t0 >= budgetMs) break;
+        const st = probeStrategies[r % probeStrategies.length];
+        const res = runGreedySolver(probePayload, r > 0, st);
+        const q = res.metrics?.qualidade_score ?? 0;
+        if (!best || q > bestQ) {
+          best = res;
+          bestQ = q;
+        }
+        if (
+          toInt(res.metrics?.aulas_nao_alocadas, 0) === 0 &&
+          toInt(res.metrics?.pares_obrigatorios_faltantes, 0) === 0 &&
+          toInt(res.metrics?.duplas_obrigatorias_prof_faltantes, 0) === 0 &&
+          toInt(res.metrics?.violacoes_blocos_simultaneos, 0) === 0
+        ) {
+          break;
+        }
+      }
+      return best;
+    }
+
+    function clonePayloadWithRegras(patchRg, extraPayloadPatch = {}) {
+      const nextRg = { ...rgOrig, ...patchRg };
+      const nextRegras = { ...(cpOrig?.regras || {}) };
+      if (patchRg.max_aulas_mesmo_dia) {
+        nextRegras.rc01_distribuicao_disciplina = {
+          modo: "hard",
+          max_consecutivas: patchRg.max_aulas_mesmo_dia,
+        };
+        nextRegras.rc02_max_por_dia_disciplina = {
+          modo: "hard",
+          max_por_dia_padrao: patchRg.max_aulas_mesmo_dia,
+          bloqueio_hard: true,
+        };
+      }
+      return {
+        ...payload,
+        ...extraPayloadPatch,
+        config_pedagogica: {
+          ...cpOrig,
+          regras: nextRegras,
+          regras_gerais: nextRg,
+        },
+      };
+    }
+
+    const paresAtuais = Array.isArray(rgOrig.pares_duplas_governanca) ? rgOrig.pares_duplas_governanca : [];
+    const temParesObrigatorios = paresAtuais.some(p => String(p?.modo || "").toLowerCase() === "obrigatorio");
+    const proibirSeparadasAtivo = rgOrig.proibir_aulas_separadas_mesmo_dia !== false;
+    const maxDiaAtual = clamp(toInt(rgOrig.max_aulas_mesmo_dia ?? 2, 2), 1, 6);
+    const bloquearRecreioAtivo = rgOrig.bloquear_duplas_no_recreio !== false;
+    const temFixosAtivos = Array.isArray(payload?.slots_fixos) && payload.slots_fixos.length > 0;
+    const rm = baseResult?.diagnostico?.resumo_motivos || {};
+    const temInterturnoHard =
+      (rm.RESTRICAO_INTERTURNO_CPF || 0) > 0 ||
+      rgOrig?.interturno_regras?.interjornada_modo === "hard" ||
+      rgOrig?.interturno_regras?.max_aulas_dia_modo === "hard";
+    const temSalasHard =
+      (rm.SEM_SALA_DISPONIVEL || 0) > 0 ||
+      (Array.isArray(rgOrig?.recursos_fisicos) && rgOrig.recursos_fisicos.some(r => r?.ativo !== false && r?.modo !== "soft"));
+
+    const candidatos = [];
+
+    if (temParesObrigatorios) {
+      const paresSemObrig = paresAtuais.map(p =>
+        String(p?.modo || "").toLowerCase() === "obrigatorio" ? { ...p, modo: "prioritario" } : { ...p }
+      );
+      candidatos.push({
+        id: "flexibilizar_obrigatorios",
+        titulo: "Converter pares 🔒 Obrigatórios em ⭐ Prioritários",
+        descricao: "Mantém a preferência máxima por aulas duplas na 1ª posição da fila, mas libera o encaixe de cargas ímpares (5h/3h/1h).",
+        patch_regras_gerais: { pares_duplas_governanca: paresSemObrig },
+        ignorar_fixos: false,
+      });
+    }
+
+    if (proibirSeparadasAtivo && baseNaoAloc > 0) {
+      candidatos.push({
+        id: "permitir_aulas_separadas_dia",
+        titulo: "Permitir aulas da mesma disciplina em horários não-consecutivos no mesmo dia (apenas onde travou)",
+        descricao: "Mantém todas as aulas duplas possíveis e só divide aulas no mesmo dia nos horários em que turma e professor não possuem outra janela comum.",
+        patch_regras_gerais: {
+          proibir_aulas_separadas_mesmo_dia: false,
+          ...(temParesObrigatorios
+            ? {
+                pares_duplas_governanca: paresAtuais.map(p =>
+                  String(p?.modo || "").toLowerCase() === "obrigatorio" ? { ...p, modo: "prioritario" } : { ...p }
+                ),
+              }
+            : {}),
+        },
+        ignorar_fixos: false,
+      });
+    }
+
+    if (maxDiaAtual < 3 && baseNaoAloc > 0) {
+      candidatos.push({
+        id: "aumentar_max_aulas_dia_3",
+        titulo: "Permitir até 3 aulas da mesma disciplina no mesmo dia (para matérias de 5h/6h)",
+        descricao: "Destrava professores de alta carga (como Português e Matemática) quando há dias com restrição na semana.",
+        patch_regras_gerais: {
+          max_aulas_mesmo_dia: 3,
+          ...(temParesObrigatorios
+            ? {
+                pares_duplas_governanca: paresAtuais.map(p =>
+                  String(p?.modo || "").toLowerCase() === "obrigatorio" ? { ...p, modo: "prioritario" } : { ...p }
+                ),
+              }
+            : {}),
+        },
+        ignorar_fixos: false,
+      });
+    }
+
+    if (bloquearRecreioAtivo && baseNaoAloc > 0) {
+      const paresRecreioLiberado = paresAtuais.map(p =>
+        String(p?.modo || "").toLowerCase() === "bloqueado" ? { ...p, modo: "permitido", bloqueado_por_recreio: false } : { ...p }
+      );
+      candidatos.push({
+        id: "permitir_dupla_recreio",
+        titulo: "Permitir aula dupla atravessando o intervalo/recreio apenas em último caso",
+        descricao: "Evita cortar duplas no recreio, mas permite usar a janela pré/pós-intervalo se for a única forma de fechar 100%.",
+        patch_regras_gerais: {
+          bloquear_duplas_no_recreio: false,
+          aulas_duplas_separar_recreio: true,
+          ...(paresRecreioLiberado.length > 0 ? { pares_duplas_governanca: paresRecreioLiberado } : {}),
+        },
+        ignorar_fixos: false,
+      });
+    }
+
+    if ((temInterturnoHard || temSalasHard) && baseNaoAloc > 0) {
+      const patchExtra = {};
+      if (temInterturnoHard) {
+        patchExtra.interturno_regras = {
+          ...(rgOrig.interturno_regras || {}),
+          interjornada_modo: "soft",
+          max_aulas_dia_modo: "soft",
+          transicao_turno_modo: "soft",
+        };
+      }
+      if (temSalasHard && Array.isArray(rgOrig.recursos_fisicos)) {
+        patchExtra.recursos_fisicos = rgOrig.recursos_fisicos.map(rf => ({ ...rf, modo: "soft" }));
+      }
+      candidatos.push({
+        id: "flexibilizar_interturno_salas",
+        titulo: "Converter restrição de Interjornada CPF / Capacidade de Sala em Preferencial",
+        descricao: "Preserva zero choque físico de horário, flexibilizando descanso interturno ou lotação de sala especial.",
+        patch_regras_gerais: patchExtra,
+        ignorar_fixos: false,
+      });
+    }
+
+    if (temFixosAtivos && baseNaoAloc > 0) {
+      candidatos.push({
+        id: "desafixar_manuais",
+        titulo: `Recalcular liberando as ${payload.slots_fixos.length} aula(s) fixada(s) manualmente (📌)`,
+        descricao: "Testa o fechamento do turno sem as travas manuais que podem estar ocupando janelas críticas de professores 30/30.",
+        patch_regras_gerais: {},
+        ignorar_fixos: true,
+      });
+    }
+
+    // Combo pedagógico completo (testado caso as opções individuais não atinjam 100%)
+    if (baseNaoAloc > 0) {
+      const paresCombo = paresAtuais.map(p => {
+        const m = String(p?.modo || "").toLowerCase();
+        if (m === "obrigatorio") return { ...p, modo: "prioritario" };
+        if (m === "bloqueado") return { ...p, modo: "permitido", bloqueado_por_recreio: false };
+        return { ...p };
+      });
+      candidatos.push({
+        id: "combo_pedagogico_completo",
+        titulo: "Flexibilização Pedagógica Combinada (Aulas Separadas + Até 3/dia + Intervalo Flexível)",
+        descricao: "Combina os relaxamentos pedagógicos mantendo 100% das disponibilidades dos professores e zero choque humano.",
+        patch_regras_gerais: {
+          proibir_aulas_separadas_mesmo_dia: false,
+          max_aulas_mesmo_dia: Math.max(3, maxDiaAtual),
+          bloquear_duplas_no_recreio: false,
+          aulas_duplas_separar_recreio: true,
+          ...(paresCombo.length > 0 ? { pares_duplas_governanca: paresCombo } : {}),
+          ...(temInterturnoHard
+            ? {
+                interturno_regras: {
+                  ...(rgOrig.interturno_regras || {}),
+                  interjornada_modo: "soft",
+                  max_aulas_dia_modo: "soft",
+                  transicao_turno_modo: "soft",
+                },
+              }
+            : {}),
+          ...(temSalasHard && Array.isArray(rgOrig.recursos_fisicos)
+            ? { recursos_fisicos: rgOrig.recursos_fisicos.map(rf => ({ ...rf, modo: "soft" })) }
+            : {}),
+        },
+        ignorar_fixos: false,
+      });
+    }
+
+    let fechou100Pedagogico = false;
+    let melhorParcial = null;
+
+    if (!auditoria.possui_bloqueio_hard) {
+      for (const cand of candidatos) {
+        if (cand.id === "combo_pedagogico_completo" && fechou100Pedagogico) continue;
+        const probePl = clonePayloadWithRegras(
+          cand.patch_regras_gerais,
+          cand.ignorar_fixos ? { slots_fixos: [] } : {}
+        );
+        const resCand = runProbeMultiStart(probePl, cand.id === "combo_pedagogico_completo" ? 10 : 7, 460);
+        if (!resCand) continue;
+
+        const naoAlocCand = toInt(resCand.metrics?.aulas_nao_alocadas, 0);
+        const obrigFaltCand = toInt(resCand.metrics?.pares_obrigatorios_faltantes, 0);
+        const alocCand = toInt(resCand.metrics?.aulas_alocadas, 0);
+        const fecha100 = naoAlocCand === 0 && obrigFaltCand === 0;
+        const melhoraReal =
+          naoAlocCand < baseNaoAloc ||
+          (baseNaoAloc === 0 && obrigFaltCand < baseObrigFaltantes);
+
+        if (fecha100) {
+          fechou100Pedagogico = true;
+          solucoesComprovadas.push({
+            id: cand.id,
+            titulo: cand.titulo,
+            descricao: cand.descricao,
+            fecha_100: true,
+            alocadas: alocCand,
+            demanda: demandaTotal,
+            cobertura: resCand.metrics?.cobertura_percentual || 100,
+            pares_geminados: resCand.metrics?.pares_geminados || 0,
+            ignorar_fixos: cand.ignorar_fixos,
+            patch_regras_gerais: cand.patch_regras_gerais,
+            resultado_pronto: resCand,
+          });
+        } else if (melhoraReal) {
+          const objParcial = {
+            id: cand.id,
+            titulo: cand.titulo,
+            descricao: cand.descricao,
+            fecha_100: false,
+            alocadas: alocCand,
+            nao_alocadas: naoAlocCand,
+            ganho_aulas: baseNaoAloc - naoAlocCand,
+            demanda: demandaTotal,
+            cobertura: resCand.metrics?.cobertura_percentual || 0,
+            pares_geminados: resCand.metrics?.pares_geminados || 0,
+            ignorar_fixos: cand.ignorar_fixos,
+            patch_regras_gerais: cand.patch_regras_gerais,
+            resultado_pronto: resCand,
+          };
+          if (!melhorParcial || objParcial.alocadas > melhorParcial.alocadas) {
+            melhorParcial = objParcial;
+          }
+        }
+      }
+    }
+
+    if (!fechou100Pedagogico && melhorParcial) {
+      solucoesComprovadas.push(melhorParcial);
+    }
+
+    // Se NENHUM ajuste pedagógico fechou 100%, roda o Probe Cirúrgico de Indisponibilidade ('Excluir' -> 'evitar_forte')
+    // para revelar EXATAMENTE quais horários marcados como 'Excluir' impedem a grade de fechar 100%!
+    let diagnosticoIndisponibilidade = null;
+    const rawDispos = Array.isArray(payload?.disponibilidades) ? payload.disponibilidades : [];
+    const temAlgumExcluir = rawDispos.some(d =>
+      ["indisponivel", "excluir", "bloqueado"].includes(String(d?.status || "").trim().toLowerCase())
+    );
+
+    const temBloqueioEstruturalNaoDispo = auditoria.impossibilidades_hard.some(
+      x => x.tipo === "CONFLITO_MODULACAO_POLO_SIMULTANEO" || x.tipo === "TURMA_ACIMA_CAPACIDADE"
+    );
+
+    if (!fechou100Pedagogico && baseNaoAloc > 0 && temAlgumExcluir && !temBloqueioEstruturalNaoDispo) {
+      // 1º Alvo Cirúrgico: flexibiliza 'Excluir' APENAS dos professores envolvidos no gargalo ou com aulas não alocadas,
+      // mantendo 100% intocados os horários 'Excluir' de todos os demais professores (ex.: PROF_12)!
+      const profsGargaloSet = new Set();
+      for (const imp of auditoria.impossibilidades_hard || []) {
+        if (imp.professor_id) profsGargaloSet.add(Number(imp.professor_id));
+        for (const p of imp.professores_bloqueados_excluir || []) profsGargaloSet.add(Number(p));
+        for (const p of imp.professores_bloqueados || []) profsGargaloSet.add(Number(p));
+      }
+      for (const na of baseResult?.nao_alocadas || []) {
+        if (na.professor_id) profsGargaloSet.add(Number(na.professor_id));
+      }
+
+      const buildDisposFlex = (restrictSet) =>
+        rawDispos.map(d => {
+          const st = String(d?.status || "").trim().toLowerCase();
+          const pId = toInt(d?.professor_id ?? d?.professorId, 0);
+          if (st === "indisponivel" || st === "excluir" || st === "bloqueado") {
+            if (!restrictSet || restrictSet.has(pId)) {
+              return { ...d, status: "evitar_forte" };
+            }
+          }
+          return d;
+        });
+
+      const scopesToTest = profsGargaloSet.size > 0 ? [profsGargaloSet, null] : [null];
+      let usouFlexPedagogica = false;
+      let resIndisp = null;
+
+      for (const scopeSet of scopesToTest) {
+        const disposFlex = buildDisposFlex(scopeSet);
+        let candRes = runProbeMultiStart({ ...payload, disponibilidades: disposFlex }, 7, 500);
+        let candFlexPed = false;
+
+        if (!candRes || toInt(candRes.metrics?.aulas_nao_alocadas, 0) > 0) {
+          const paresCombo = paresAtuais.map(p => {
+            const m = String(p?.modo || "").toLowerCase();
+            if (m === "obrigatorio") return { ...p, modo: "prioritario" };
+            if (m === "bloqueado") return { ...p, modo: "permitido", bloqueado_por_recreio: false };
+            return { ...p };
+          });
+          const plIndispCombo = clonePayloadWithRegras(
+            {
+              proibir_aulas_separadas_mesmo_dia: false,
+              max_aulas_mesmo_dia: Math.max(3, maxDiaAtual),
+              bloquear_duplas_no_recreio: false,
+              aulas_duplas_separar_recreio: true,
+              ...(paresCombo.length > 0 ? { pares_duplas_governanca: paresCombo } : {}),
+            },
+            { disponibilidades: disposFlex }
+          );
+          const resComboIndisp = runProbeMultiStart(plIndispCombo, 8, 550);
+          if (
+            resComboIndisp &&
+            toInt(resComboIndisp.metrics?.aulas_nao_alocadas, 0) <
+              toInt(candRes?.metrics?.aulas_nao_alocadas, 9999)
+          ) {
+            candRes = resComboIndisp;
+            candFlexPed = true;
+          }
+        }
+
+        if (
+          candRes &&
+          (!resIndisp ||
+            toInt(candRes.metrics?.aulas_nao_alocadas, 9999) <
+              toInt(resIndisp.metrics?.aulas_nao_alocadas, 9999))
+        ) {
+          resIndisp = candRes;
+          usouFlexPedagogica = candFlexPed;
+        }
+        if (resIndisp && toInt(resIndisp.metrics?.aulas_nao_alocadas, 9999) === 0) {
+          break;
+        }
+      }
+
+      if (resIndisp && toInt(resIndisp.metrics?.aulas_nao_alocadas, 0) < baseNaoAloc) {
+        const dispoOrigIdx = buildDisponibilidadeIndex(
+          rawDispos,
+          diasList,
+          periodosPorDia,
+          payload?.restricoes_interturno,
+          rgOrig
+        );
+
+        // Passada de minimização: tenta retirar cada aula que caiu em slot 'Excluir' usando Kempe Chain sob dispoOrigIdx!
+        const gptProbe = resIndisp.grade_por_turma || {};
+        const gppProbe = resIndisp.grade_por_professor || {};
+        const rgProbe = usouFlexPedagogica
+          ? {
+              ...rgOrig,
+              _turno: turnoKey,
+              proibir_aulas_separadas_mesmo_dia: false,
+              max_aulas_mesmo_dia: Math.max(3, maxDiaAtual),
+              bloquear_duplas_no_recreio: false,
+            }
+          : { ...rgOrig, _turno: turnoKey };
+        const rc02Probe = readRc02Config({ regras_gerais: rgProbe });
+        const maxConsecProbe = usouFlexPedagogica ? Math.max(3, maxDiaAtual) : clamp(toInt(rgOrig.max_aulas_mesmo_dia ?? 2, 2), 1, 6);
+
+        for (let pass = 0; pass < 3; pass++) {
+          let movedAny = false;
+          for (const [tIdStr, diasObj] of Object.entries(gptProbe)) {
+            const tId = toInt(tIdStr, 0);
+            for (const d of diasList) {
+              for (let p = 1; p <= periodosPorDia; p++) {
+                const cell = diasObj?.[d]?.[p];
+                if (!cell || isCellProtected(cell) || cell.co_professores?.length) continue;
+                if (!professorPode(dispoOrigIdx, cell.professor_id, d, p)) {
+                  const savedDisc = cell.disciplina_id;
+                  const savedProf = cell.professor_id;
+                  clearSlot(gptProbe, gppProbe, tId, savedProf, d, p);
+                  const relocated = tryPlaceWithAllOperators({
+                    gradePorTurma: gptProbe,
+                    gradePorProfessor: gppProbe,
+                    dispoIdx: dispoOrigIdx,
+                    diasList,
+                    periodosPorDia,
+                    turmaId: tId,
+                    professorId: savedProf,
+                    disciplinaId: savedDisc,
+                    rc01MaxConsecutivas: maxConsecProbe,
+                    rc02Cfg: rc02Probe,
+                    regrasGerais: rgProbe,
+                    turno: turnoKey,
+                    preferencias: payload?.preferencias,
+                    coProfessores: null,
+                    strictPedagogical: !usouFlexPedagogica,
+                  });
+                  if (!relocated) {
+                    setSlot(gptProbe, gppProbe, tId, savedProf, d, p, savedDisc);
+                  } else {
+                    movedAny = true;
+                  }
+                }
+              }
+            }
+          }
+          if (!movedAny) break;
+        }
+
+        const slotsExcluirUsados = [];
+        for (const [tIdStr, diasObj] of Object.entries(gptProbe)) {
+          const tId = toInt(tIdStr, 0);
+          for (const d of diasList) {
+            for (let p = 1; p <= periodosPorDia; p++) {
+              const cell = diasObj?.[d]?.[p];
+              if (!cell || cell.locked) continue;
+              if (!professorPodeDispoPura(dispoOrigIdx, cell.professor_id, d, p)) {
+                slotsExcluirUsados.push({
+                  professor_id: Number(cell.professor_id),
+                  turma_id: tId,
+                  disciplina_id: Number(cell.disciplina_id),
+                  dia: d,
+                  periodo: p,
+                });
+              }
+            }
+          }
+        }
+
+        if (resIndisp.metrics) {
+          resIndisp.metrics.violacoes_indisponibilidade = slotsExcluirUsados.length;
+        }
+
+        if (slotsExcluirUsados.length > 0) {
+          diagnosticoIndisponibilidade = {
+            fecha_100: toInt(resIndisp.metrics?.aulas_nao_alocadas, 0) === 0,
+            alocadas: toInt(resIndisp.metrics?.aulas_alocadas, 0),
+            demanda: demandaTotal,
+            cobertura: resIndisp.metrics?.cobertura_percentual || 0,
+            precisa_flex_pedagogica: usouFlexPedagogica,
+            slots_excluir_necessarios: slotsExcluirUsados,
+            resultado_preview: resIndisp,
+          };
+        }
+      }
+    }
+
+    return {
+      ...auditoria,
+      solucoes_comprovadas: solucoesComprovadas,
+      diagnostico_indisponibilidade: diagnosticoIndisponibilidade,
     };
   }
 
@@ -4589,7 +7858,13 @@ function solverWorkerBootstrap(workerScope) {
 
       if (msg.type === "start") {
         stopRequested = false;
-        const payload = msg.payload;
+        const rawPayload = msg.payload || {};
+        const forcarNovaVariacao = Boolean(msg.forcarNovaVariacao || rawPayload._forcar_nova_variacao);
+        const prevGradeIdx = buildPrevGradeIndex(msg.gradeAnterior || rawPayload._grade_anterior);
+        const payload =
+          prevGradeIdx.size > 0 && forcarNovaVariacao
+            ? { ...rawPayload, _prevGradeIdx: prevGradeIdx }
+            : rawPayload;
         const maxTimeMs = Number(msg.maxTimeMs) || 15000;
         const startTime = Date.now();
 
@@ -4602,6 +7877,7 @@ function solverWorkerBootstrap(workerScope) {
           "reverse_weight",
           "random",
         ];
+        const strategyOffset = forcarNovaVariacao ? Math.floor(Math.random() * strategies.length) : 0;
 
         let iter = 0;
         let maxQualidade = -Infinity;
@@ -4609,13 +7885,46 @@ function solverWorkerBootstrap(workerScope) {
         let lastProgressAt = 0;
         let cleanPerfectFoundCount = 0;
 
+        function finalizeResultWithDiff(resObj) {
+          if (resObj && prevGradeIdx.size > 0) {
+            const diffRatio = computeGradeDiffRatio(resObj.grade_por_turma, prevGradeIdx);
+            resObj.metrics = {
+              ...(resObj.metrics || {}),
+              variacao_percentual_anterior: Math.round(diffRatio * 1000) / 10,
+            };
+          }
+          return resObj;
+        }
+
         function stepBatch() {
           const batchStart = Date.now();
 
           // Roda em pequenos slices de 45ms para permitir que mensagens 'stop' sejam processadas imediatamente
           while (Date.now() - batchStart < 45) {
             if (stopRequested || Date.now() - startTime >= maxTimeMs) {
-              const finalResult = bestResult || runGreedySolver(payload, false, "dsatur_slack");
+              const finalResult = finalizeResultWithDiff(
+                bestResult || runGreedySolver(payload, forcarNovaVariacao, "dsatur_slack")
+              );
+              const temPendenciaFinal =
+                toInt(finalResult?.metrics?.aulas_nao_alocadas, 0) > 0 ||
+                toInt(finalResult?.metrics?.pares_obrigatorios_faltantes, 0) > 0 ||
+                toInt(finalResult?.metrics?.duplas_obrigatorias_prof_faltantes, 0) > 0;
+
+              if (temPendenciaFinal) {
+                workerScope.postMessage({
+                  type: "progress",
+                  iter,
+                  elapsedMs: Date.now() - startTime,
+                  maxTimeMs,
+                  strategy: "diagnostico_certeiro",
+                  alocadas: finalResult?.metrics?.aulas_alocadas || 0,
+                  demanda: finalResult?.metrics?.aulas_demanda || 0,
+                  fixas: finalResult?.metrics?.aulas_fixas_manuais || 0,
+                  cobertura: finalResult?.metrics?.cobertura_percentual || 0,
+                });
+                finalResult.diagnostico_certeiro = buildDiagnosticoCerteiroUrania(rawPayload, finalResult);
+              }
+
               workerScope.postMessage({
                 type: "done",
                 iter,
@@ -4626,13 +7935,20 @@ function solverWorkerBootstrap(workerScope) {
               return;
             }
 
-            const strategy = strategies[iter % strategies.length];
-            const isRandomized = iter > 0;
+            const strategy = strategies[(iter + strategyOffset) % strategies.length];
+            const isRandomized = forcarNovaVariacao ? true : iter > 0;
             const res = runGreedySolver(payload, isRandomized, strategy);
 
             const alocadas = res.metrics.aulas_alocadas || 0;
             const demanda = res.metrics.aulas_demanda || 1;
-            const qScore = res.metrics.qualidade_score ?? alocadas * 1000000;
+            const baseQScore = res.metrics.qualidade_score ?? alocadas * 1000000;
+            const diffRatio =
+              forcarNovaVariacao && prevGradeIdx.size > 0
+                ? computeGradeDiffRatio(res.grade_por_turma, prevGradeIdx)
+                : 0;
+            const diversityBonus =
+              forcarNovaVariacao && prevGradeIdx.size > 0 ? Math.round(diffRatio * 650) : 0;
+            const qScore = baseQScore + diversityBonus;
 
             if (qScore > maxQualidade) {
               maxQualidade = qScore;
@@ -4652,10 +7968,16 @@ function solverWorkerBootstrap(workerScope) {
               (res.metrics.violacoes_max_dia || 0) === 0 &&
               (res.metrics.violacoes_pares_bloqueados || 0) === 0 &&
               (res.metrics.violacoes_disciplinas_excludentes || 0) === 0 &&
-              (res.metrics.pares_obrigatorios_faltantes || 0) === 0
+              (res.metrics.pares_obrigatorios_faltantes || 0) === 0 &&
+              (res.metrics.duplas_obrigatorias_prof_faltantes || 0) === 0
             ) {
               cleanPerfectFoundCount++;
-              if (cleanPerfectFoundCount >= 15) {
+              // Para imediatamente se atingir 0 janelas após 8 amostras, ou até 25 amostras p/ minimizar janelas docentes
+              if (
+                (cleanPerfectFoundCount >= 8 && (bestResult?.metrics?.janelas_docentes || 0) === 0) ||
+                cleanPerfectFoundCount >= 25
+              ) {
+                finalizeResultWithDiff(bestResult);
                 workerScope.postMessage({
                   type: "done",
                   iter,
@@ -4694,11 +8016,17 @@ function solverWorkerBootstrap(workerScope) {
     };
   }
 
-  return { runGreedySolver };
+  return { runGreedySolver, auditarImpossibilidadeMatematica, buildDiagnosticoCerteiroUrania, computeGradeDiffRatio, buildPrevGradeIndex };
 }
 
 const localInstance = solverWorkerBootstrap(null);
 export const runGreedySolverLocal = localInstance.runGreedySolver;
+export const auditarImpossibilidadeMatematicaLocal = localInstance.auditarImpossibilidadeMatematica;
+export const buildDiagnosticoCerteiroUraniaLocal = localInstance.buildDiagnosticoCerteiroUrania;
 
 export const runGreedySolver = runGreedySolverLocal;
-export default { runGreedySolver };
+export default {
+  runGreedySolver,
+  auditarImpossibilidadeMatematica: auditarImpossibilidadeMatematicaLocal,
+  buildDiagnosticoCerteiroUrania: buildDiagnosticoCerteiroUraniaLocal,
+};
