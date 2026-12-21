@@ -246,12 +246,16 @@ async function fetchDisponibilidades(escolaId, turno, profIdsOpt = [], anoLetivo
 }
 
 // ---------------------- preferencias -----------------
-async function fetchPreferencias(escolaId, turno, profIdsOpt = [], anoLetivo = null) {
+async function fetchPreferencias(escolaId, turno, profIdsOpt = [], anoLetivo = null, escolaPrefereDuplas = true) {
   const anoVal = normalizarAnoLetivoParam(anoLetivo, getAnoLetivoAtual());
   let sql = `
     SELECT professor_id,
+           prefere_aula_dupla,
            prefere_aula_unica,
            evitar_janela_interna,
+           janela_no_inicio_ok,
+           janela_no_fim_ok,
+           max_slots_mesma_turma_dia,
            COALESCE(JSON_EXTRACT(regras_json,'$'), JSON_OBJECT()) AS regras_json
       FROM grade_preferencias_professor
      WHERE ano_letivo=? AND LOWER(turno)=LOWER(?)`;
@@ -272,16 +276,39 @@ async function fetchPreferencias(escolaId, turno, profIdsOpt = [], anoLetivo = n
   for (const r of rows) {
     let obj = {};
     try {
-      obj =
-        typeof r.regras_json === "string"
-          ? JSON.parse(r.regras_json || "{}")
-          : r.regras_json || {};
+      if (typeof r.regras_json === "string") {
+        obj = JSON.parse(r.regras_json || "{}") || {};
+      } else if (Buffer.isBuffer(r.regras_json)) {
+        obj = JSON.parse(r.regras_json.toString("utf8") || "{}") || {};
+      } else if (r.regras_json && typeof r.regras_json === "object") {
+        obj = { ...r.regras_json };
+      }
     } catch {
       obj = {};
     }
-    // Mixin the top-level flags so the solver can read them easily
-    obj.prefere_aula_unica = !!r.prefere_aula_unica;
+
+    const modoJson = String(obj.modo_aulas_duplas || "").trim().toLowerCase();
+    let modoAulasDuplas = escolaPrefereDuplas ? "prioritario" : "simples";
+    if (["simples", "prioritario", "obrigatorio"].includes(modoJson)) {
+      modoAulasDuplas = modoJson;
+    } else if (r.prefere_aula_unica) {
+      modoAulasDuplas = "simples";
+    } else if (r.prefere_aula_dupla) {
+      modoAulasDuplas = "prioritario";
+    }
+
+    const autorizarDuplaRecreio =
+      modoAulasDuplas === "obrigatorio" ? Boolean(obj.autorizar_dupla_recreio) : false;
+
+    obj.modo_aulas_duplas = modoAulasDuplas;
+    obj.obrigatorio_aula_dupla = modoAulasDuplas === "obrigatorio";
+    obj.autorizar_dupla_recreio = autorizarDuplaRecreio;
+    obj.prefere_aula_unica = modoAulasDuplas === "simples";
+    obj.prefere_aula_dupla = modoAulasDuplas !== "simples";
     obj.evitar_janela_interna = !!r.evitar_janela_interna;
+    obj.janela_no_inicio_ok = r.janela_no_inicio_ok !== undefined ? !!r.janela_no_inicio_ok : true;
+    obj.janela_no_fim_ok = r.janela_no_fim_ok !== undefined ? !!r.janela_no_fim_ok : true;
+    obj.max_slots_mesma_turma_dia = toInt(r.max_slots_mesma_turma_dia, 2) || 2;
     map.set(toInt(r.professor_id), obj);
   }
   return map; // Map<prof_id, regras_json>
@@ -622,9 +649,10 @@ export async function buildSolverPayload({
     ])
   ).filter(Boolean);
 
+  const escolaPrefereDuplas = escolaCfg.regras_gerais?.preferencia_aulas_duplas !== false;
   const [disponibilidades, preferenciasMap, restricoes_interturno] = await Promise.all([
     fetchDisponibilidades(escolaId, turnoNorm, profIds, anoVal),
-    fetchPreferencias(escolaId, turnoNorm, profIds, anoVal),
+    fetchPreferencias(escolaId, turnoNorm, profIds, anoVal, escolaPrefereDuplas),
     fetchRestricoesInterTurnosPorCpf(pool, {
       escolaId,
       turnoNorm,
