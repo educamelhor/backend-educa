@@ -345,7 +345,14 @@ async function fetchEscolaConfigGrade(escolaId, turnoNorm, anoLetivo = null) {
 
     const diasSemana = parseSafe(row.dias_semana, [1, 2, 3, 4, 5]);
     const periodosObj = parseSafe(row.periodos, {});
-    let regrasGerais = periodosObj?._regras_gerais || null;
+    let regrasGerais = null;
+    if (periodosObj?._regras_gerais && typeof periodosObj._regras_gerais === "object") {
+      regrasGerais = {};
+      for (const [k, v] of Object.entries(periodosObj._regras_gerais)) {
+        if (k.startsWith("_") && k !== "_intervalos_governanca") continue;
+        regrasGerais[k] = v;
+      }
+    }
     if (regrasGerais && Number(row.ano_letivo) !== anoVal) {
       regrasGerais = { ...regrasGerais, blocos_simultaneos: [] };
     }

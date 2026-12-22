@@ -52,7 +52,7 @@ router.get('/', async (req, res) => {
     );
 
     const parsedPeriodos = parseJson(row.periodos, {});
-    const regras_gerais = { ...(parsedPeriodos._regras_gerais || {}) };
+    const regras_gerais = limparCachesRuntimeRegras(parsedPeriodos._regras_gerais || {});
     delete parsedPeriodos._regras_gerais;
     if (!rowExata && Array.isArray(regras_gerais.blocos_simultaneos)) {
       // Nao herda turma_ids de outro ano letivo em blocos simultaneos
@@ -106,7 +106,7 @@ router.post('/', async (req, res) => {
     const turnosJson   = JSON.stringify(turnos.map(t => String(t).toLowerCase()));
     const diasJson     = JSON.stringify(dias_semana.map(Number));
     
-    const periodosPayload = { ...periodos, _regras_gerais: regras_gerais || {} };
+    const periodosPayload = { ...periodos, _regras_gerais: limparCachesRuntimeRegras(regras_gerais || {}) };
     const periodosJson = JSON.stringify(periodosPayload);
 
     const [[exists]] = await pool.query(
@@ -136,6 +136,16 @@ router.post('/', async (req, res) => {
     return res.status(500).json({ message: 'Erro ao salvar configuracao.' });
   }
 });
+
+function limparCachesRuntimeRegras(rg) {
+  if (!rg || typeof rg !== 'object') return {};
+  const clean = {};
+  for (const [k, v] of Object.entries(rg)) {
+    if (k.startsWith('_') && k !== '_intervalos_governanca') continue;
+    clean[k] = v;
+  }
+  return clean;
+}
 
 // Utilitario: parse seguro de campo JSON do banco
 function parseJson(raw, fallback) {

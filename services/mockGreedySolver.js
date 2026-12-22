@@ -26,6 +26,25 @@ function solverWorkerBootstrap(workerScope) {
     return obj[k1][k2];
   }
 
+  // Higieniza `regras_gerais` na entrada do motor: remove qualquer cache runtime `_*` que tenha sido
+  // serializado em JSON (onde `Map`/`Set`/funções viram `{}` sem `.get`/`.has`), preservando apenas chaves legítimas!
+  const ALLOWED_UNDERSCORE_RG_KEYS = new Set([
+    "_intervalos_governanca",
+    "_probeMicroRecreio",
+    "_probeMicroBreakPairs",
+    "_probeMicroSeparadasDia",
+  ]);
+
+  function sanitizeRegrasGeraisInput(rawRg) {
+    if (!rawRg || typeof rawRg !== "object") return null;
+    const clean = {};
+    for (const [k, v] of Object.entries(rawRg)) {
+      if (k.startsWith("_") && !ALLOWED_UNDERSCORE_RG_KEYS.has(k)) continue;
+      clean[k] = v;
+    }
+    return clean;
+  }
+
   function cloneGradeMap(gradeMap) {
     const out = {};
     for (const [id, diasObj] of Object.entries(gradeMap || {})) {
@@ -467,7 +486,7 @@ function solverWorkerBootstrap(workerScope) {
   function getMaxAulasDiaEfetivo(turmaId, disciplinaId, professorId, rc02Cfg, regrasGerais) {
     const baseMax = getRc02MaxForDisc(rc02Cfg, disciplinaId);
     const tetoSimplesMap = regrasGerais?._tetoAulaSimplesMap;
-    if (tetoSimplesMap && turmaId && disciplinaId) {
+    if (tetoSimplesMap instanceof Map && turmaId && disciplinaId) {
       const tetoSimples = tetoSimplesMap.get(`${Number(turmaId)}|${Number(disciplinaId)}`);
       if (tetoSimples !== undefined) {
         return Math.min(baseMax, tetoSimples);
@@ -519,11 +538,23 @@ function solverWorkerBootstrap(workerScope) {
       map.get(d1).add(d2);
       map.get(d2).add(d1);
     }
+    if (regrasGerais && typeof regrasGerais === "object") {
+      Object.defineProperty(regrasGerais, "_excludentesMap", {
+        value: map,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
     return map;
   }
 
   function buildRecursosFisicosIndex(regrasGerais, payloadRecursos = null) {
-    if (regrasGerais && regrasGerais._recursosFisicosIdx) {
+    if (
+      regrasGerais &&
+      regrasGerais._recursosFisicosIdx &&
+      regrasGerais._recursosFisicosIdx.byDisc instanceof Map
+    ) {
       return regrasGerais._recursosFisicosIdx;
     }
     const rawList = Array.isArray(regrasGerais?.recursos_fisicos)
@@ -560,7 +591,12 @@ function solverWorkerBootstrap(workerScope) {
 
     const idx = { list, hardList, byDisc };
     if (regrasGerais && typeof regrasGerais === "object") {
-      regrasGerais._recursosFisicosIdx = idx;
+      Object.defineProperty(regrasGerais, "_recursosFisicosIdx", {
+        value: idx,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
     }
     return idx;
   }
@@ -762,6 +798,7 @@ function solverWorkerBootstrap(workerScope) {
     if (
       regrasGerais &&
       regrasGerais._pairGov &&
+      typeof regrasGerais._pairGov.getPairInfo === "function" &&
       regrasGerais._pairGov.periodosPorDia === periodosPorDia &&
       regrasGerais._pairGov.turnoKey === turnoKey
     ) {
@@ -986,7 +1023,10 @@ function solverWorkerBootstrap(workerScope) {
       if (totalAfter > rc01MaxConsecutivas) return false;
 
       if (minP < maxP) {
-        const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+        const pairGov =
+          typeof regrasGerais?._pairGov?.getPairInfo === "function"
+            ? regrasGerais._pairGov
+            : buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
         const ctxTurmaId = toInt(turmaGrade?._turmaId, 0);
         const hasAt = (q) => q === periodo || Number(row[q]?.disciplina_id) === Number(disciplinaId);
         for (let p = minP; p < maxP; p++) {
@@ -1032,7 +1072,10 @@ function solverWorkerBootstrap(workerScope) {
       if (!cell.locked) st.allLocked = false;
     }
 
-    const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+    const pairGov =
+      typeof regrasGerais?._pairGov?.getPairInfo === "function"
+        ? regrasGerais._pairGov
+        : buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
     const ctxTurmaIdDay = toInt(turmaGrade?._turmaId, 0);
 
     for (const [dId, st] of byDisc.entries()) {
@@ -1326,12 +1369,13 @@ function solverWorkerBootstrap(workerScope) {
       }
     }
 
-    const dayRank = regrasGerais?._dayRankMap ? (regrasGerais._dayRankMap.get(dia) ?? dia) : dia;
+    const dayRank =
+      regrasGerais?._dayRankMap instanceof Map ? (regrasGerais._dayRankMap.get(dia) ?? dia) : dia;
     score += dayRank * (regrasGerais?._randomizeActive ? 2.2 : 0.04);
     if (regrasGerais?._randomizeActive) {
       score += (Math.random() - 0.5) * 32;
     }
-    if (regrasGerais?._prevGradeIndex && turmaGrade?._turmaId) {
+    if (regrasGerais?._prevGradeIndex instanceof Map && turmaGrade?._turmaId) {
       const prevEntry = regrasGerais._prevGradeIndex.get(`${turmaGrade._turmaId}|${dia}|${periodo}`);
       if (prevEntry && prevEntry.disciplina_id === Number(disciplinaId)) {
         score += 145;
@@ -6550,7 +6594,10 @@ function solverWorkerBootstrap(workerScope) {
     const rc02Fallback = readRc02Config({ regras_gerais: regrasGerais });
     const maxDiaDisc = getMaxAulasDiaEfetivo(turmaId, disciplinaId, professorId, rc02Fallback, regrasGerais);
     const proibirSeparadas = isProibirSeparadasEfetivo(regrasGerais, turmaId, disciplinaId);
-    const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+    const pairGov =
+      typeof regrasGerais?._pairGov?.getPairInfo === "function"
+        ? regrasGerais._pairGov
+        : buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
     const exclMap = buildExcludentesMap(regrasGerais);
     const exclSet = exclMap ? exclMap.get(Number(disciplinaId)) : null;
 
@@ -7803,7 +7850,7 @@ function solverWorkerBootstrap(workerScope) {
     const rc01MaxConsecutivas = readRc01MaxConsecutivas(configPedagogica);
     const rc02Cfg = readRc02Config(configPedagogica);
     const turno = payload?.turno || "matutino";
-    const rawRegrasGerais = configPedagogica?.regras_gerais || null;
+    const rawRegrasGerais = sanitizeRegrasGeraisInput(configPedagogica?.regras_gerais);
     const pairGov = buildPairGovernanceIndex(rawRegrasGerais, turno, periodosPorDia);
     const exclMapRoot = buildExcludentesMap(rawRegrasGerais);
     const recIdxRoot = buildRecursosFisicosIndex(rawRegrasGerais, payload?.recursos_fisicos);
@@ -8609,7 +8656,7 @@ function solverWorkerBootstrap(workerScope) {
     const configPedagogica = payload?.config_pedagogica || payload?.configPedagogica || null;
     const rc02Cfg = readRc02Config(configPedagogica);
     const turno = payload?.turno || "matutino";
-    const rawRegrasGerais = configPedagogica?.regras_gerais || null;
+    const rawRegrasGerais = sanitizeRegrasGeraisInput(configPedagogica?.regras_gerais);
     const turmaIds = normalizeTurmaIds(payload);
     const demandasNorm = normalizeDemandas(payload);
     const dispoIdx = buildDisponibilidadeIndex(
@@ -9365,7 +9412,7 @@ function solverWorkerBootstrap(workerScope) {
     }
 
     const cpOrig = payload?.config_pedagogica || payload?.configPedagogica || {};
-    const rgOrig = cpOrig?.regras_gerais || {};
+    const rgOrig = sanitizeRegrasGeraisInput(cpOrig?.regras_gerais) || {};
     const turnoKey = String(payload?.turno || "matutino").toLowerCase();
     const diasList =
       Array.isArray(payload?.dias_semana) && payload.dias_semana.length > 0
@@ -10794,7 +10841,7 @@ function solverWorkerBootstrap(workerScope) {
     const rc01MaxConsecutivas = readRc01MaxConsecutivas(configPedagogica);
     const rc02Cfg = readRc02Config(configPedagogica);
     const turnoKey = String(payload?.turno || "matutino").toLowerCase();
-    const rawRegrasGerais = configPedagogica?.regras_gerais || null;
+    const rawRegrasGerais = sanitizeRegrasGeraisInput(configPedagogica?.regras_gerais);
     const pairGov = buildPairGovernanceIndex(rawRegrasGerais, turnoKey, periodosPorDia);
     const exclMapRoot = buildExcludentesMap(rawRegrasGerais);
     const recIdxRoot = buildRecursosFisicosIndex(rawRegrasGerais, payload?.recursos_fisicos);
