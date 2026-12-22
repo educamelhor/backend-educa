@@ -905,6 +905,17 @@ function solverWorkerBootstrap(workerScope) {
     };
   }
 
+  function isProibirSeparadasEfetivo(regrasGerais, turmaId = 0, disciplinaId = 0) {
+    const globalProibir = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+    if (!globalProibir) return false;
+    if (regrasGerais?._probeMicroSeparadasDia) return false;
+    const excList = regrasGerais?.excecoes_separadas_mesmo_dia;
+    if (Array.isArray(excList) && excList.length > 0 && turmaId && disciplinaId) {
+      if (excList.includes(`${Number(turmaId)}|${Number(disciplinaId)}`)) return false;
+    }
+    return true;
+  }
+
   /**
    * Valida se alocar `disciplinaId` em `(dia, periodo)` da `turmaGrade` respeita:
    * 1. Proibição de aulas separadas da mesma disciplina no mesmo dia (ex.: 1º e 6º horário)
@@ -958,7 +969,11 @@ function solverWorkerBootstrap(workerScope) {
       rc02Cfg,
       regrasGerais
     );
-    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+    const proibirSeparadas = isProibirSeparadasEfetivo(
+      regrasGerais,
+      turmaGrade?._turmaId || 0,
+      disciplinaId
+    );
 
     // Regra 1: Jamais permitir aulas separadas da mesma disciplina no mesmo dia (ex: 1º e 6º horário)
     if (proibirSeparadas && maxP - minP + 1 !== totalAfter) {
@@ -973,8 +988,9 @@ function solverWorkerBootstrap(workerScope) {
       if (minP < maxP) {
         const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
         const ctxTurmaId = toInt(turmaGrade?._turmaId, 0);
+        const hasAt = (q) => q === periodo || Number(row[q]?.disciplina_id) === Number(disciplinaId);
         for (let p = minP; p < maxP; p++) {
-          if (isPairBlockedForProf(pairGov, p, null, resolvedProfId, regrasGerais, ctxTurmaId, dia)) {
+          if (hasAt(p) && hasAt(p + 1) && isPairBlockedForProf(pairGov, p, null, resolvedProfId, regrasGerais, ctxTurmaId, dia)) {
             return false;
           }
         }
@@ -1016,12 +1032,13 @@ function solverWorkerBootstrap(workerScope) {
       if (!cell.locked) st.allLocked = false;
     }
 
-    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
     const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
+    const ctxTurmaIdDay = toInt(turmaGrade?._turmaId, 0);
 
     for (const [dId, st] of byDisc.entries()) {
       if (st.count <= 1 || st.allLocked) continue;
 
+      const proibirSeparadas = isProibirSeparadasEfetivo(regrasGerais, ctxTurmaIdDay, dId);
       if (proibirSeparadas && st.maxP - st.minP + 1 !== st.count) {
         return false;
       }
@@ -1039,7 +1056,11 @@ function solverWorkerBootstrap(workerScope) {
 
         const ctxTurmaId = toInt(turmaGrade?._turmaId, 0);
         for (let p = st.minP; p < st.maxP; p++) {
-          if (isPairBlockedForProf(pairGov, p, null, st.profId, regrasGerais, ctxTurmaId, dia)) {
+          if (
+            Number(row[p]?.disciplina_id) === dId &&
+            Number(row[p + 1]?.disciplina_id) === dId &&
+            isPairBlockedForProf(pairGov, p, null, st.profId, regrasGerais, ctxTurmaId, dia)
+          ) {
             return false;
           }
         }
@@ -1171,7 +1192,7 @@ function solverWorkerBootstrap(workerScope) {
     const profPrefereUnica = modoDuplasProf === "simples" || Boolean(preferenciasProfessor?.prefere_aula_unica);
     const prefDuplasEscola = regrasGerais ? Boolean(regrasGerais.preferencia_aulas_duplas) : true;
     const prefDuplas = modoDuplasProf === "obrigatorio" || modoDuplasProf === "prioritario" || (prefDuplasEscola && !profPrefereUnica);
-    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+    const proibirSeparadas = isProibirSeparadasEfetivo(regrasGerais, turmaGrade?._turmaId || 0, disciplinaId);
     const maxDia = getMaxAulasDiaEfetivo(turmaGrade?._turmaId || 0, disciplinaId, professorId, rc02Cfg, regrasGerais);
     const inDay = countDiscInDay(turmaGrade, dia, disciplinaId);
     const strictCap = !!rc02Cfg?.strictCapMock;
@@ -2356,7 +2377,7 @@ function solverWorkerBootstrap(workerScope) {
       if (totalAfter > maxDia) return false;
 
       if (existingCount > 0) {
-        const proibirSep = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+        const proibirSep = isProibirSeparadasEfetivo(regrasGerais, tId, dId);
         if (proibirSep && maxP - minP + 1 !== totalAfter) return false;
         if (!allowRecreioProbe) {
           for (let q = minP; q < maxP; q++) {
@@ -6528,7 +6549,7 @@ function solverWorkerBootstrap(workerScope) {
     const rc01Max = clamp(toInt(regrasGerais?.max_aulas_mesmo_dia ?? 2, 2), 1, 6);
     const rc02Fallback = readRc02Config({ regras_gerais: regrasGerais });
     const maxDiaDisc = getMaxAulasDiaEfetivo(turmaId, disciplinaId, professorId, rc02Fallback, regrasGerais);
-    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
+    const proibirSeparadas = isProibirSeparadasEfetivo(regrasGerais, turmaId, disciplinaId);
     const pairGov = regrasGerais?._pairGov || buildPairGovernanceIndex(regrasGerais, regrasGerais?._turno, periodosPorDia);
     const exclMap = buildExcludentesMap(regrasGerais);
     const exclSet = exclMap ? exclMap.get(Number(disciplinaId)) : null;
@@ -6577,8 +6598,9 @@ function solverWorkerBootstrap(workerScope) {
           viuSeparadas = true;
           continue;
         }
+        const hasAt = (q) => q === periodo || Number(row[q]?.disciplina_id) === Number(disciplinaId);
         for (let p = minP; p < maxP; p++) {
-          if (isPairBlockedForProf(pairGov, p, null, professorId, regrasGerais)) {
+          if (hasAt(p) && hasAt(p + 1) && isPairBlockedForProf(pairGov, p, null, professorId, regrasGerais)) {
             viuRecreio = true;
           }
         }
@@ -7159,7 +7181,6 @@ function solverWorkerBootstrap(workerScope) {
     preferencias,
     unplaced,
   }) {
-    const proibirSeparadas = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
     const pairGov = buildPairGovernanceIndex(regrasGerais, turno, periodosPorDia);
     const evicted = [];
 
@@ -7252,10 +7273,14 @@ function solverWorkerBootstrap(workerScope) {
           if (list.length >= 2) {
             const minP = list[0].p;
             const maxP = list[list.length - 1].p;
-            const isSeparated = proibirSeparadas && maxP - minP + 1 !== list.length;
+            const proibirSeparadasDisc = isProibirSeparadasEfetivo(regrasGerais, tId, dId);
+            const isSeparated = proibirSeparadasDisc && maxP - minP + 1 !== list.length;
             let crossesBlockedPair = false;
-            for (let p = minP; p < maxP; p++) {
-              if (isPairBlockedForProf(pairGov, p, preferencias, profIdList, regrasGerais, tId, d)) {
+            for (let idxAdj = 0; idxAdj < list.length - 1; idxAdj++) {
+              if (
+                list[idxAdj + 1].p === list[idxAdj].p + 1 &&
+                isPairBlockedForProf(pairGov, list[idxAdj].p, preferencias, profIdList, regrasGerais, tId, d)
+              ) {
                 crossesBlockedPair = true;
                 break;
               }
@@ -7359,9 +7384,11 @@ function solverWorkerBootstrap(workerScope) {
     gradePorProfessor = null
   ) {
     let violacoesSeparadasMesmoDia = 0;
+    let aulasSeparadasMesmoDiaFisicas = 0;
     let violacoesMaxDia = 0;
     let violacoesParesBloqueados = 0;
     let duplasRecreioAutorizadas = 0;
+    let duplasFisicasNoRecreio = 0;
     let violacoesIndisponibilidade = 0;
     let violacoesInterturno = 0;
     let violacoesCapacidadeSalas = 0;
@@ -7443,6 +7470,9 @@ function solverWorkerBootstrap(workerScope) {
             const nextCell = row[p + 1];
             if (nextCell && Number(nextCell.disciplina_id) === dId) {
               paresGeminados++;
+              if (pairGov.intAfter > 0 && p === pairGov.intAfter) {
+                duplasFisicasNoRecreio++;
+              }
               const pInfo = pairGov.getPairInfo(p);
               if (pInfo) {
                 const blockedForProf = isPairBlockedForProf(pairGov, p, null, cell.professor_id, regrasGerais, tId, d);
@@ -7473,10 +7503,13 @@ function solverWorkerBootstrap(workerScope) {
           if (!cell.locked) st.allLocked = false;
         }
 
-        const proibirSeparadasQual = regrasGerais ? regrasGerais.proibir_aulas_separadas_mesmo_dia !== false : true;
         for (const [dId, st] of byDisc.entries()) {
           if (st.count <= 1 || st.allLocked) continue;
-          if (proibirSeparadasQual && st.maxP - st.minP + 1 !== st.count) {
+          const isSepFisica = st.maxP - st.minP + 1 !== st.count;
+          if (isSepFisica) {
+            aulasSeparadasMesmoDiaFisicas++;
+          }
+          if (isProibirSeparadasEfetivo(regrasGerais, tId, dId) && isSepFisica) {
             violacoesSeparadasMesmoDia++;
           }
           const maxDia = getMaxAulasDiaEfetivo(tId, dId, st.profId, rc02Cfg, regrasGerais);
@@ -7730,9 +7763,11 @@ function solverWorkerBootstrap(workerScope) {
 
     return {
       violacoesSeparadasMesmoDia,
+      aulasSeparadasMesmoDiaFisicas,
       violacoesMaxDia,
       violacoesParesBloqueados,
       duplasRecreioAutorizadas,
+      duplasFisicasNoRecreio,
       violacoesIndisponibilidade,
       violacoesInterturno,
       violacoesCapacidadeSalas,
@@ -8337,6 +8372,64 @@ function solverWorkerBootstrap(workerScope) {
     }
     regrasGerais._probeMicroRecreioActive = savedProbeRecreioFlag || Boolean(regrasGerais?._probeMicroRecreio);
 
+    // MINIMIZAÇÃO CIRÚRGICA DE AULAS SEPARADAS NO MESMO DIA (quando em sonda `_probeMicroSeparadasDia`):
+    // Realoca toda 2ª aula separada no mesmo dia que puder ir para outro dia limpo, mantendo apenas o mínimo irreduzível!
+    if (regrasGerais?._probeMicroSeparadasDia && unplaced.length === 0) {
+      const savedProbeSep = regrasGerais._probeMicroSeparadasDia;
+      regrasGerais._probeMicroSeparadasDia = false;
+      for (const [tIdStr, tGrade] of Object.entries(gradePorTurma)) {
+        const tId = toInt(tIdStr, 0);
+        if (!tId || !tGrade) continue;
+        for (const dia of diasList) {
+          const row = tGrade[dia] || {};
+          const byD = new Map();
+          for (let p = 1; p <= periodosPorDia; p++) {
+            const c = row[p];
+            if (!c || !c.disciplina_id) continue;
+            const dId = Number(c.disciplina_id);
+            if (!byD.has(dId)) byD.set(dId, []);
+            byD.get(dId).push({ p, cell: c });
+          }
+          for (const [dId, arr] of byD.entries()) {
+            if (arr.length < 2) continue;
+            const minP = arr[0].p;
+            const maxP = arr[arr.length - 1].p;
+            if (maxP - minP + 1 === arr.length) continue;
+            const candRem = [...arr].reverse().find(x => !isCellProtected(x.cell) && !x.cell.co_professores?.length);
+            if (!candRem) continue;
+            const snapT = cloneGradeMap(gradePorTurma);
+            const snapP = cloneGradeMap(gradePorProfessor);
+            const profRem = Number(candRem.cell.professor_id);
+            clearSlot(gradePorTurma, gradePorProfessor, tId, profRem, dia, candRem.p);
+            const okReloc = tryPlaceWithAllOperators({
+              gradePorTurma,
+              gradePorProfessor,
+              dispoIdx,
+              diasList,
+              periodosPorDia,
+              turmaId: tId,
+              professorId: profRem,
+              disciplinaId: dId,
+              rc01MaxConsecutivas,
+              rc02Cfg,
+              regrasGerais,
+              turno,
+              preferencias: payload?.preferencias,
+              coProfessores: null,
+              strictPedagogical: true,
+            });
+            if (!okReloc) {
+              for (const k of Object.keys(gradePorTurma)) delete gradePorTurma[k];
+              for (const [k, v] of Object.entries(snapT)) gradePorTurma[k] = v;
+              for (const k of Object.keys(gradePorProfessor)) delete gradePorProfessor[k];
+              for (const [k, v] of Object.entries(snapP)) gradePorProfessor[k] = v;
+            }
+          }
+        }
+      }
+      regrasGerais._probeMicroSeparadasDia = savedProbeSep;
+    }
+
     // Blindagem final inviolável: garante zero aulas separadas no mesmo dia, zero dias acima do limite e zero pares bloqueados (recreio)
     sanitizePedagogicalViolations({
       gradePorTurma,
@@ -8462,9 +8555,11 @@ function solverWorkerBootstrap(workerScope) {
         violacoes_capacidade_salas: qual.violacoesCapacidadeSalas || 0,
         violacoes_blocos_simultaneos: qual.violacoesBlocosSimultaneos || 0,
         violacoes_separadas_mesmo_dia: qual.violacoesSeparadasMesmoDia,
+        aulas_separadas_mesmo_dia_fisicas: qual.aulasSeparadasMesmoDiaFisicas || 0,
         violacoes_max_dia: qual.violacoesMaxDia,
         violacoes_pares_bloqueados: qual.violacoesParesBloqueados,
         duplas_recreio_autorizadas: qual.duplasRecreioAutorizadas || 0,
+        duplas_fisicas_no_recreio: qual.duplasFisicasNoRecreio || 0,
         violacoes_disciplinas_excludentes: qual.violacoesDisciplinasExcludentes || 0,
         janelas_docentes: qual.janelasDocentesTotal || 0,
         excesso_dias_folga_movel: qual.excessoDiasFolgaMovel || 0,
@@ -9898,17 +9993,61 @@ function solverWorkerBootstrap(workerScope) {
         }
       }
 
-      // 3B) Regras pedagógicas internas adicionais (Pares de Governança, Até 3/dia, Aulas Separadas, Interturno/Salas Soft, Fixos Manuais)
+      // 3B) Regras pedagógicas internas adicionais — BLINDADAS CONTRA DESLIGAMENTO GLOBAL DE REGRAS!
+      // (Jamais desativa `proibir_aulas_separadas_mesmo_dia` ou `bloquear_duplas_no_recreio` globalmente!)
       if (solucoesComprovadas.length === 0) {
+        const extractSeparadasMicroDiff = (resGrid) => {
+          const gpt = resGrid?.grade_por_turma || {};
+          const prevExcSet = new Set(
+            Array.isArray(rgOrig.excecoes_separadas_mesmo_dia) ? rgOrig.excecoes_separadas_mesmo_dia.map(String) : []
+          );
+          const keys = [];
+          const itens = [];
+          for (const [tIdStr, tGrade] of Object.entries(gpt)) {
+            const tId = toInt(tIdStr, 0);
+            if (!tId || !tGrade) continue;
+            for (const dia of diasList) {
+              const row = tGrade[dia] || {};
+              const byD = new Map();
+              for (let p = 1; p <= periodosPorDia; p++) {
+                const c = row[p];
+                if (!c || !c.disciplina_id) continue;
+                const dId = Number(c.disciplina_id);
+                if (!byD.has(dId)) byD.set(dId, []);
+                byD.get(dId).push({ p, locked: Boolean(c.locked), profId: toInt(c.professor_id, 0) });
+              }
+              for (const [dId, arr] of byD.entries()) {
+                if (arr.length <= 1 || arr.every(x => x.locked)) continue;
+                const minP = arr[0].p;
+                const maxP = arr[arr.length - 1].p;
+                if (maxP - minP + 1 !== arr.length) {
+                  const k = `${tId}|${dId}`;
+                  if (!prevExcSet.has(k)) {
+                    if (!keys.includes(k)) keys.push(k);
+                    itens.push({
+                      turma_id: tId,
+                      disciplina_id: dId,
+                      professor_id: arr[0].profId,
+                      dia: Number(dia),
+                      periodos: arr.map(x => x.p),
+                    });
+                  }
+                }
+              }
+            }
+          }
+          const fmt = (it) =>
+            `${getDiscName(it.disciplina_id)} em ${getTurmaName(it.turma_id)} (${DIAS_PT[it.dia] || `Dia ${it.dia}`} #${it.periodos.join("/#")})`;
+          const resumoTxt =
+            itens.length <= 3
+              ? itens.map(fmt).join(" • ")
+              : `${itens.slice(0, 3).map(fmt).join(" • ")} (+${itens.length - 3})`;
+          return { keys, itens, resumoTxt };
+        };
+
         const paresSemObrig = paresAtuais.map(p =>
           String(p?.modo || "").toLowerCase() === "obrigatorio" ? { ...p, modo: "prioritario" } : { ...p }
         );
-        const paresCombo = paresAtuais.map(p => {
-          const m = String(p?.modo || "").toLowerCase();
-          if (m === "obrigatorio") return { ...p, modo: "prioritario" };
-          if (m === "bloqueado") return { ...p, modo: "permitido", bloqueado_por_recreio: false };
-          return { ...p };
-        });
 
         const candidatosInternos = [];
 
@@ -9916,7 +10055,7 @@ function solverWorkerBootstrap(workerScope) {
           candidatosInternos.push({
             id: "flexibilizar_obrigatorios",
             titulo: "Converter janelas globais 🔒 Obrigatórias (#1–#2) em ⭐ Prioritárias",
-            descricao: "Mantém #1–#2 na 1ª posição da fila, mas libera o encaixe de cargas ímpares (5h/3h/1h) sem alterar disponibilidades.",
+            descricao: "Mantém #1–#2 na 1ª posição da fila, intervalo blindado e zero aulas separadas no mesmo dia, liberando cargas ímpares (5h/3h/1h).",
             patch_regras_gerais: { pares_duplas_governanca: paresSemObrig },
             probe_extras: {},
             ignorar_fixos: false,
@@ -9926,24 +10065,10 @@ function solverWorkerBootstrap(workerScope) {
         if (maxDiaAtual < 3 && baseNaoAloc > 0) {
           candidatosInternos.push({
             id: "aumentar_max_aulas_dia_3",
-            titulo: "Permitir até 3 aulas da mesma disciplina no mesmo dia (apenas onde travou)",
-            descricao: "Destrava disciplinas de 5h/6h concentradas em menos dias livres, mantendo 100% dos horários Excluir intactos.",
+            titulo: "Permitir bloco contínuo de até 3 aulas seguidas da mesma disciplina no dia (apenas onde travou)",
+            descricao: "Destrava disciplinas de 5h/6h mantendo aulas 100% seguidas (sem aula separada 1º/5º horário), intervalo blindado e 100% dos horários Excluir.",
             patch_regras_gerais: {
               max_aulas_mesmo_dia: 3,
-              ...(temParesObrigatorios ? { pares_duplas_governanca: paresSemObrig } : {}),
-            },
-            probe_extras: { _probeMicroBreakPairs: true },
-            ignorar_fixos: false,
-          });
-        }
-
-        if (proibirSeparadasAtivo && baseNaoAloc > 0) {
-          candidatosInternos.push({
-            id: "permitir_aulas_separadas_dia",
-            titulo: "Permitir aulas não-consecutivas da mesma disciplina no mesmo dia (apenas onde travou)",
-            descricao: "Mantém todas as duplas possíveis e só separa no mesmo dia onde turma e professor não possuem outra janela comum.",
-            patch_regras_gerais: {
-              proibir_aulas_separadas_mesmo_dia: false,
               ...(temParesObrigatorios ? { pares_duplas_governanca: paresSemObrig } : {}),
             },
             probe_extras: { _probeMicroBreakPairs: true },
@@ -9967,7 +10092,7 @@ function solverWorkerBootstrap(workerScope) {
           candidatosInternos.push({
             id: "flexibilizar_interturno_salas",
             titulo: "Converter restrição de Interjornada CPF / Capacidade de Sala em Preferencial",
-            descricao: "Preserva zero choque humano e 100% dos horários Excluir, flexibilizando apenas descanso interturno ou lotação de sala.",
+            descricao: "Preserva zero choque humano, zero aulas separadas no mesmo dia e 100% dos horários Excluir.",
             patch_regras_gerais: patchExtra,
             probe_extras: { _probeMicroBreakPairs: true, _probeMicroRecreio: true },
             ignorar_fixos: false,
@@ -9978,7 +10103,7 @@ function solverWorkerBootstrap(workerScope) {
           candidatosInternos.push({
             id: "desafixar_manuais",
             titulo: `Recalcular liberando as ${payload.slots_fixos.length} aula(s) fixada(s) manualmente (📌)`,
-            descricao: "Remove travas manuais que ocupavam janelas críticas de professores 30/30, mantendo 100% das disponibilidades.",
+            descricao: "Remove travas manuais que ocupavam janelas críticas de professores 30/30, mantendo 100% das disponibilidades e regras de duplas.",
             patch_regras_gerais: {},
             probe_extras: {},
             ignorar_fixos: true,
@@ -9987,15 +10112,12 @@ function solverWorkerBootstrap(workerScope) {
 
         if (baseNaoAloc > 0) {
           candidatosInternos.push({
-            id: "combo_pedagogico_completo",
-            titulo: "Flexibilização Pedagógica Interna Completa (Sem tocar nas Disponibilidades dos Professores)",
-            descricao: "Combina micro-exceções de duplas com até 3 aulas/dia e intervalo flexível para fechar 100% preservando todos os horários Excluir.",
+            id: "combo_pedagogico_sem_separar_dia",
+            titulo: "Combinação Cirúrgica (Micro-Exceção de Duplas/Intervalo + Bloco Contínuo de até 3 aulas/dia)",
+            descricao: "Mantém proibição estrita contra aulas separadas no mesmo dia (0 casos de 1º e 5º horário) e 100% dos horários Excluir intactos.",
             patch_regras_gerais: {
-              proibir_aulas_separadas_mesmo_dia: false,
-              max_aulas_mesmo_dia: Math.max(3, maxDiaAtual),
-              bloquear_duplas_no_recreio: false,
-              aulas_duplas_separar_recreio: true,
-              ...(paresCombo.length > 0 ? { pares_duplas_governanca: paresCombo } : {}),
+              ...(maxDiaAtual < 3 ? { max_aulas_mesmo_dia: 3 } : {}),
+              ...(temParesObrigatorios ? { pares_duplas_governanca: paresSemObrig } : {}),
               ...(temInterturnoHard
                 ? {
                     interturno_regras: {
@@ -10015,19 +10137,41 @@ function solverWorkerBootstrap(workerScope) {
           });
         }
 
+        // Última opção interna (somente se NENHUMA acima fechou 100%): micro-exceção NOMINAL e explícita de aula separada no mesmo dia
+        // apenas no(s) par(es) (turma, disciplina) matematicamente irreduzível(is) — JAMAIS desligando a regra global da escola!
+        if (proibirSeparadasAtivo && baseNaoAloc > 0) {
+          candidatosInternos.push({
+            id: "micro_excecao_separadas_mesmo_dia",
+            isMicroSeparadasNominal: true,
+            titulo: "",
+            descricao: "",
+            patch_regras_gerais: {
+              ...(temParesObrigatorios ? { pares_duplas_governanca: paresSemObrig } : {}),
+            },
+            probe_extras: { _probeMicroSeparadasDia: true, _probeMicroBreakPairs: true, _probeMicroRecreio: true },
+            ignorar_fixos: false,
+          });
+        }
+
         for (const cand of candidatosInternos) {
           const probePl = clonePayloadWithRegras(
             { ...cand.patch_regras_gerais, ...(cand.probe_extras || {}) },
             cand.ignorar_fixos ? { slots_fixos: [] } : {}
           );
+          const isPrimaryCand =
+            cand.id === "combo_pedagogico_sem_separar_dia" || cand.id === "micro_excecao_separadas_mesmo_dia";
           const resCand = runProbeMultiStart(
             probePl,
-            cand.id === "combo_pedagogico_completo" ? primaryProbeRuns : secondaryProbeRuns,
-            cand.id === "combo_pedagogico_completo" ? primaryProbeBudgetMs : secondaryProbeBudgetMs,
+            isPrimaryCand ? primaryProbeRuns : secondaryProbeRuns,
+            isPrimaryCand ? primaryProbeBudgetMs : secondaryProbeBudgetMs,
             {
               acceptFn: isClean100Result,
-              rank100Fn: (r) => extractExactMicroDiffFrom100Grid(r).quebrasDuplasTotal,
-              optimalPenaltyStop: 1,
+              rank100Fn: (r) => {
+                const df = extractExactMicroDiffFrom100Grid(r);
+                const sp = cand.isMicroSeparadasNominal ? extractSeparadasMicroDiff(r).itens.length * 25 : 0;
+                return sp + df.quebrasDuplasTotal * 3 + df.novasDuplasRecreioTotal * 2;
+              },
+              optimalPenaltyStop: cand.isMicroSeparadasNominal ? 25 : 1,
               max100Samples: 2,
               phaseLabel: `degrau3_${cand.id}`,
             }
@@ -10036,20 +10180,50 @@ function solverWorkerBootstrap(workerScope) {
           // REGRA INEGOCIÁVEL v3.0: Jamais emitir sugestão parcial (< 100%)!
           if (isClean100Result(resCand)) {
             const diffC = extractExactMicroDiffFrom100Grid(resCand);
-            const extraDesc =
-              diffC.quebrasDuplasTotal > 0
-                ? ` Micro-exceção em ${diffC.quebrasDuplasTotal} dupla(s): ${diffC.resumoQuebrasTxt}.`
-                : "";
+            let finalTitulo = cand.titulo;
+            let finalDesc = cand.descricao;
+            let finalPatchRg = { ...cand.patch_regras_gerais };
+
+            if (cand.isMicroSeparadasNominal) {
+              const sepDiff = extractSeparadasMicroDiff(resCand);
+              if (sepDiff.keys.length > 0) {
+                const prevExc = Array.isArray(rgOrig.excecoes_separadas_mesmo_dia)
+                  ? rgOrig.excecoes_separadas_mesmo_dia.map(String)
+                  : [];
+                finalPatchRg = {
+                  ...finalPatchRg,
+                  excecoes_separadas_mesmo_dia: uniq([...prevExc, ...sepDiff.keys]),
+                };
+                finalTitulo =
+                  sepDiff.itens.length === 1
+                    ? `⚠️ Autorizar 2 aulas separadas no mesmo dia APENAS em ${sepDiff.resumoTxt}`
+                    : `⚠️ Autorizar aulas separadas no mesmo dia APENAS em ${sepDiff.itens.length} caso(s) específico(s): ${sepDiff.resumoTxt}`;
+                finalDesc = `Mantém a proibição de aulas separadas no mesmo dia ativa para todas as demais turmas e disciplinas da escola, abrindo micro-exceção nominal somente onde não há outro dia livre compatível.`;
+              } else {
+                finalTitulo = `🎯 Ajuste Cirúrgico Combinado para Fechar 100% (Zero aulas separadas no mesmo dia)`;
+                finalDesc = `Fecha 100% (${demandaTotal}/${demandaTotal} aulas) mantendo proibição integral contra aulas separadas no mesmo dia e 100% dos horários Excluir.`;
+              }
+            }
+
+            const partesMicro = [];
+            if (diffC.novasDuplasRecreioTotal > 0) {
+              partesMicro.push(`${diffC.novasDuplasRecreioTotal} dupla(s) no intervalo (${diffC.resumoRecreioTxt})`);
+            }
+            if (diffC.quebrasDuplasTotal > 0) {
+              partesMicro.push(`${diffC.quebrasDuplasTotal} dupla(s) em dias separados (${diffC.resumoQuebrasTxt})`);
+            }
+            const extraDesc = partesMicro.length > 0 ? ` Micro-exceção individual: ${partesMicro.join(" + ")}.` : "";
+
             solucoesComprovadas.push({
               id: cand.id,
               degrau: 3,
               acao_professor_tipo: diffC.patchPrefs.length > 0 ? "micro_combo_interno" : null,
               professores_ids: diffC.affectedProfs,
               patch_preferencias_professores: diffC.patchPrefs,
-              patch_regras_gerais: cand.patch_regras_gerais,
+              patch_regras_gerais: finalPatchRg,
               ignorar_fixos: cand.ignorar_fixos,
-              titulo: cand.titulo,
-              descricao: `${cand.descricao}${extraDesc}`,
+              titulo: finalTitulo,
+              descricao: `${finalDesc}${extraDesc}`,
               fecha_100: true,
               alocadas: demandaTotal,
               nao_alocadas: 0,
@@ -10198,17 +10372,13 @@ function solverWorkerBootstrap(workerScope) {
           break;
         }
 
-        // 4C) Combina Excluir mínimo + Micro-Duplas + Até 3/dia / Aulas Separadas
-        const paresCombo4 = paresAtuais.map(p => {
-          const m = String(p?.modo || "").toLowerCase();
-          if (m === "obrigatorio") return { ...p, modo: "prioritario" };
-          if (m === "bloqueado") return { ...p, modo: "permitido", bloqueado_por_recreio: false };
-          return { ...p };
-        });
+        // 4C) Combina Excluir mínimo + Micro-Duplas + Bloco Contínuo de até 3/dia (SEM desligar proibição de aulas separadas no mesmo dia nem bloqueio global do recreio!)
+        const paresSemObrig4 = paresAtuais.map(p =>
+          String(p?.modo || "").toLowerCase() === "obrigatorio" ? { ...p, modo: "prioritario" } : { ...p }
+        );
         const patchBroad = {
-          proibir_aulas_separadas_mesmo_dia: false,
-          max_aulas_mesmo_dia: Math.max(3, maxDiaAtual),
-          ...(paresCombo4.length > 0 ? { pares_duplas_governanca: paresCombo4 } : {}),
+          ...(maxDiaAtual < 3 ? { max_aulas_mesmo_dia: 3 } : {}),
+          ...(temParesObrigatorios && paresSemObrig4.length > 0 ? { pares_duplas_governanca: paresSemObrig4 } : {}),
         };
         const pl4C = clonePayloadWithRegras(
           { ...patchBroad, _probeMicroRecreio: true, _probeMicroBreakPairs: true },
