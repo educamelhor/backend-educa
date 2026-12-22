@@ -1,6 +1,9 @@
 import pool from "../db.js";
 import { validarAcessoContabilUnidade } from "../services/contabilidadeSchemaService.js";
-import { obterContextoGovernancaEscola } from "../services/escolaHorariosSchemaService.js";
+import {
+  obterContextoGovernancaEscola,
+  validarSessaoUnicaHorarios,
+} from "../services/escolaHorariosSchemaService.js";
 
 const PREFIXOS_AUTORIZADOS_HORARIOS_STANDALONE = [
   "/api/etapas",
@@ -208,30 +211,55 @@ export async function verificarEscola(req, res, next) {
             ok: false,
             code: "ESCOPO_HORARIOS_STANDALONE",
             message:
-              "Esta unidade possui assinatura exclusiva do módulo Educa Horários. Para contratar o ERP Acadêmico completo, acesse Assinatura & Planos.",
+              "Esta unidade possui assinatura exclusiva do módulo Educa Horários. Para contratar o sistema acadêmico completo, acesse Assinatura & Faturas.",
           });
+        }
+
+        // Anti-compartilhamento de login entre múltiplas escolas/computadores simultâneos
+        const uidSessao = Number(req.user?.usuario_id || req.user?.usuarioId || req.user?.id || 0);
+        if (uidSessao > 0) {
+          const sessaoValida = await validarSessaoUnicaHorarios(
+            pool,
+            uidSessao,
+            req.user?.horarios_jti || null
+          );
+          if (!sessaoValida) {
+            return res.status(401).json({
+              ok: false,
+              code: "SESSAO_SIMULTANEA_ENCERRADA",
+              message:
+                "Sua sessão foi encerrada porque este login foi conectado em outro computador ou navegador.",
+            });
+          }
         }
 
         const isRotaBilling = fullPath.startsWith("/api/horarios-assinatura");
         if (!isRotaBilling) {
-          // 1) Assinatura vencida além da tolerância -> modo somente leitura
+          // 1) Assinatura vencida além da tolerância OU período de avaliação gratuita (7 dias) expirado -> somente leitura
           if (ctx.somenteLeitura && req.method !== "GET" && req.method !== "HEAD") {
             return res.status(402).json({
               ok: false,
-              code: "ASSINATURA_HORARIOS_VENCIDA",
-              message:
-                "Sua licença anual do Educa Horários venceu. Renove em Assinatura & Faturas para editar ou publicar grades.",
+              code: ctx.trialExpirado ? "TRIAL_HORARIOS_EXPIRADO" : "ASSINATURA_HORARIOS_VENCIDA",
+              message: ctx.trialExpirado
+                ? "Seu período gratuito de avaliação (7 dias) encerrou. Ative sua Licença Anual em Assinatura & Faturas para continuar editando, publicando e imprimindo seus horários."
+                : "Sua licença anual do Educa Horários venceu. Renove em Assinatura & Faturas para editar ou publicar grades.",
             });
           }
 
           // 2) Modo Avaliação/Trial -> permite montar toda a estrutura e gerar rascunhos na tela,
-          //    mas exige assinatura ativa para Publicar Oficialmente
-          if (!ctx.liberadoPublicarExportar && /^\/api\/grade\/(publish|publicar)\b/i.test(fullPath)) {
+          //    mas exige assinatura ativa para Publicar Oficialmente (direto ou via cenários)
+          const tentaPublicarDiretoCenario =
+            /^\/api\/grade\/cenarios\/\d+\/aplicar\b/i.test(fullPath) &&
+            Boolean(req.body?.publicar_direto);
+          if (
+            !ctx.liberadoPublicarExportar &&
+            (/^\/api\/grade\/(publish|publicar)\b/i.test(fullPath) || tentaPublicarDiretoCenario)
+          ) {
             return res.status(402).json({
               ok: false,
               code: "PAYWALL_ASSINATURA_HORARIOS",
               message:
-                "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para publicar oficialmente e liberar os PDFs sem marca d'água.",
+                "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para publicar oficialmente e liberar a impressão e exportação completa.",
             });
           }
         }

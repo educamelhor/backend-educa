@@ -4,6 +4,7 @@
 // & Motor de Licenciamento / Assinatura Anual por Faixa de Turmas (Asaas B2B)
 // ============================================================================
 
+import crypto from "crypto";
 import pool from "../db.js";
 
 let _escolaHorariosSchemaReady = false;
@@ -242,6 +243,7 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
         cortesia_ate               DATE DEFAULT NULL,
         cortesia_motivo            VARCHAR(255) DEFAULT NULL,
         desconto_percentual_custom DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+        trial_expira_em            DATETIME DEFAULT NULL,
         cobertura_inicio           DATE DEFAULT NULL,
         cobertura_fim              DATE DEFAULT NULL,
         ultima_fatura_id           INT UNSIGNED DEFAULT NULL,
@@ -252,7 +254,14 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    // 8) Faturas SaaS emitidas diretamente para a Escola / Diretor (Mantenedora ou UEx/PDAF)
+    await safeAddColumn(
+      dbConn,
+      "assinaturas_escola_saas",
+      "trial_expira_em",
+      "DATETIME DEFAULT NULL AFTER desconto_percentual_custom"
+    );
+
+    // 8) Faturas SaaS emitidas diretamente para a Instituição / Contratante
     await dbConn.query(`
       CREATE TABLE IF NOT EXISTS faturas_escola_saas (
         id                     INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -303,6 +312,45 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
         expira_em       DATETIME NOT NULL,
         created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_horarios_signup_email (email, expira_em)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 10) Cofre Anti-Abuso de Degustação / Trial (Fingerprint Dispositivo + IP/Sub-rede + Doc + E-mail Canônico + Escola)
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_trial_fingerprints (
+        id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id         INT NOT NULL,
+        usuario_id        INT NOT NULL,
+        email_canonico    VARCHAR(180) NOT NULL,
+        cpf_cnpj_hash     VARCHAR(128) NOT NULL,
+        telefone_hash     VARCHAR(128) DEFAULT NULL,
+        nome_escola_norm  VARCHAR(180) NOT NULL,
+        cidade_uf_norm    VARCHAR(120) NOT NULL,
+        device_fp_hash    VARCHAR(128) DEFAULT NULL,
+        ip_origem         VARCHAR(64) DEFAULT NULL,
+        ip_subnet         VARCHAR(64) DEFAULT NULL,
+        user_agent_hash   VARCHAR(128) DEFAULT NULL,
+        created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_htf_cpf_cnpj (cpf_cnpj_hash),
+        INDEX idx_htf_email_canon (email_canonico),
+        INDEX idx_htf_telefone (telefone_hash),
+        INDEX idx_htf_device_fp (device_fp_hash),
+        INDEX idx_htf_ip_created (ip_origem, created_at),
+        INDEX idx_htf_subnet_created (ip_subnet, created_at),
+        INDEX idx_htf_escola_cidade (nome_escola_norm, cidade_uf_norm)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 11) Controle de Sessão Única Concorrente (Anti-Compartilhamento de Login entre Escolas)
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_sessoes_ativas (
+        usuario_id      INT NOT NULL PRIMARY KEY,
+        escola_id       INT NOT NULL,
+        session_jti     VARCHAR(80) NOT NULL,
+        device_fp_hash  VARCHAR(128) DEFAULT NULL,
+        ip_origem       VARCHAR(64) DEFAULT NULL,
+        updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_hsa_escola (escola_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
@@ -438,6 +486,8 @@ export async function obterContextoGovernancaEscola(dbConn = pool, escolaId) {
             a.status_assinatura,
             a.cortesia_ceo,
             DATE_FORMAT(a.cortesia_ate, '%Y-%m-%d') AS cortesia_ate,
+            DATE_FORMAT(a.trial_expira_em, '%Y-%m-%d %H:%i:%s') AS trial_expira_em,
+            CASE WHEN a.trial_expira_em IS NOT NULL AND a.trial_expira_em < NOW() THEN 1 ELSE 0 END AS trial_expirado_db,
             DATE_FORMAT(a.cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
             DATE_FORMAT(a.cobertura_fim, '%Y-%m-%d') AS cobertura_fim,
             DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS hoje_iso
@@ -506,12 +556,18 @@ export async function obterContextoGovernancaEscola(dbConn = pool, escolaId) {
       assinaturaAtiva = false;
       somenteLeitura = true;
     } else {
-      // TRIAL ou AGUARDANDO_PAGAMENTO -> pode cadastrar insumos e rodar solver na tela,
-      // mas NÃO pode publicar oficialmente nem exportar PDF limpo sem pagar
+      // TRIAL ou AGUARDANDO_PAGAMENTO -> pode cadastrar insumos e rodar solver na tela durante a janela de degustação (7 dias),
+      // mas NÃO pode publicar oficialmente nem imprimir/exportar PDFs limpos sem pagar
       assinaturaAtiva = false;
-      somenteLeitura = false;
+      somenteLeitura = Number(row.trial_expirado_db) === 1;
     }
   }
+
+  const trialExpirado =
+    row.modo_contratacao === "HORARIOS_STANDALONE" &&
+    !assinaturaAtiva &&
+    !temCortesia &&
+    Number(row.trial_expirado_db) === 1;
 
   const contexto = {
     id: Number(row.id),
@@ -528,6 +584,8 @@ export async function obterContextoGovernancaEscola(dbConn = pool, escolaId) {
     plano_codigo: row.plano_codigo || "FAIXA_P",
     limite_turmas: Number(row.limite_turmas || 12),
     status_assinatura: statusAssinaturaEfetivo,
+    trial_expira_em: row.trial_expira_em || null,
+    trialExpirado,
     cobertura_fim: row.cobertura_fim,
     liberadoPublicarExportar: assinaturaAtiva,
     somenteLeitura,
@@ -694,4 +752,443 @@ export async function estornarFaturaHorariosAtomica(
   } finally {
     conn.release();
   }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// BLINDAGEM ANTI-ABUSO DE DEGUSTAÇÃO (TRIAL), SESSÃO ÚNICA & LIMITE DE PORTE
+// ══════════════════════════════════════════════════════════════════════════════
+
+const DOMINIOS_EMAIL_DESCARTAVEIS = new Set([
+  "10minutemail.com", "10minutemail.net", "20minutemail.com", "anonbox.net",
+  "binkmail.com", "burnermail.io", "crazymailing.com", "discard.email",
+  "discardmail.com", "dispostable.com", "dropmail.me", "emailondeck.com",
+  "fakeinbox.com", "fakemail.net", "getairmail.com", "getnada.com",
+  "guerrillamail.biz", "guerrillamail.com", "guerrillamail.de", "guerrillamail.info",
+  "guerrillamail.net", "guerrillamail.org", "guerrillamailblock.com", "harakirimail.com",
+  "inboxkitten.com", "incognitomail.org", "jetable.org", "koszmail.pl",
+  "linshi-email.com", "mailcatch.com", "maildrop.cc", "mailexpire.com",
+  "mailforspam.com", "mailinator.com", "mailinator.net", "mailnesia.com",
+  "mailnull.com", "mailsac.com", "mailtemp.info", "mintemail.com",
+  "mohmal.com", "moakt.com", "mt2015.com", "mytemp.email",
+  "nada.email", "nowmymail.com", "pokemail.net", "sharklasers.com",
+  "spam4.me", "spambog.com", "spamgourmet.com", "temp-mail.io",
+  "temp-mail.org", "tempail.com", "tempinbox.com", "tempmail.com",
+  "tempmail.dev", "tempmail.net", "tempmail.plus", "tempmailaddress.com",
+  "tempmailo.com", "tempomail.fr", "throwawaymail.com", "tmail.ws",
+  "tmpmail.net", "tmpmail.org", "trashmail.com", "trashmail.net",
+  "tuamaeaquelaursa.com", "wegwerfmail.de", "yopmail.com", "yopmail.fr", "yopmail.net",
+]);
+
+function hashAntiAbuso(val) {
+  const s = String(val || "").trim();
+  if (!s) return null;
+  return crypto.createHash("sha256").update(`EDUCA_HORARIOS_GUARD_v1:${s}`, "utf8").digest("hex");
+}
+
+export function validarCpfReal(rawCpf) {
+  const cpf = String(rawCpf || "").replace(/\D/g, "");
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
+  let soma = 0;
+  for (let i = 0; i < 9; i++) soma += Number(cpf[i]) * (10 - i);
+  let resto = (soma * 10) % 11;
+  if (resto === 10 || resto === 11) resto = 0;
+  if (resto !== Number(cpf[9])) return false;
+
+  soma = 0;
+  for (let i = 0; i < 10; i++) soma += Number(cpf[i]) * (11 - i);
+  resto = (soma * 10) % 11;
+  if (resto === 10 || resto === 11) resto = 0;
+  return resto === Number(cpf[10]);
+}
+
+export function validarCnpjReal(rawCnpj) {
+  const cnpj = String(rawCnpj || "").replace(/\D/g, "");
+  if (cnpj.length !== 14 || /^(\d)\1{13}$/.test(cnpj)) return false;
+  const calc = (base, pesos) => {
+    let soma = 0;
+    for (let i = 0; i < pesos.length; i++) soma += Number(base[i]) * pesos[i];
+    const r = soma % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  const d1 = calc(cnpj, [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  if (d1 !== Number(cnpj[12])) return false;
+  const d2 = calc(cnpj, [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  return d2 === Number(cnpj[13]);
+}
+
+export function validarCpfOuCnpjReal(rawDoc) {
+  const doc = String(rawDoc || "").replace(/\D/g, "");
+  if (doc.length === 11) return validarCpfReal(doc);
+  if (doc.length === 14) return validarCnpjReal(doc);
+  return false;
+}
+
+export function normalizarEmailCanonico(rawEmail) {
+  const clean = String(rawEmail || "").trim().toLowerCase();
+  const atIdx = clean.lastIndexOf("@");
+  if (atIdx <= 0) return { email: clean, dominio: "", canonico: clean };
+
+  let local = clean.slice(0, atIdx);
+  let dominio = clean.slice(atIdx + 1);
+  if (dominio === "googlemail.com") dominio = "gmail.com";
+
+  // Remove sufixo +alias (ex.: diretor+teste2@gmail.com -> diretor@gmail.com)
+  const plusIdx = local.indexOf("+");
+  if (plusIdx > 0) local = local.slice(0, plusIdx);
+
+  // No Gmail, pontos na parte local são ignorados (d.i.r.e.t.o.r@gmail.com === diretor@gmail.com)
+  if (dominio === "gmail.com") {
+    local = local.replace(/\./g, "");
+  }
+
+  return {
+    email: clean,
+    dominio,
+    canonico: `${local}@${dominio}`,
+  };
+}
+
+export function isDominioEmailDescartavel(rawEmail) {
+  const { dominio } = normalizarEmailCanonico(rawEmail);
+  if (!dominio) return true;
+  if (DOMINIOS_EMAIL_DESCARTAVEIS.has(dominio)) return true;
+  for (const d of DOMINIOS_EMAIL_DESCARTAVEIS) {
+    if (dominio.endsWith(`.${d}`)) return true;
+  }
+  return false;
+}
+
+export function normalizarTextoAntiAbuso(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/\b(COLEGIO|ESCOLA|CENTRO|EDUCACIONAL|INSTITUTO|UNIDADE|DE|ENSINO|DO|DA|DOS|DAS)\b/g, " ")
+    .replace(/[^A-Z0-9]/g, "")
+    .slice(0, 120);
+}
+
+export function extrairIpClienteESubnet(req) {
+  const rawFwd =
+    req?.headers?.["cf-connecting-ip"] ||
+    req?.headers?.["x-real-ip"] ||
+    String(req?.headers?.["x-forwarded-for"] || "").split(",")[0] ||
+    req?.ip ||
+    req?.socket?.remoteAddress ||
+    "";
+  let ip = String(rawFwd || "").trim();
+  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+
+  let subnet = ip;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    const parts = ip.split(".");
+    subnet = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+  } else if (ip.includes(":")) {
+    subnet = ip.split(":").slice(0, 4).join(":") + "::/64";
+  }
+  return { ip: ip.slice(0, 64), subnet: subnet.slice(0, 64) };
+}
+
+/**
+ * Audita múltiplos vetores de fraude/abuso de degustação (Trial):
+ * 1) CPF ou CNPJ já usado em outro Trial ou conta existente
+ * 2) E-mail canônico (anti-alias +1/+2 e pontos Gmail) ou domínio temporário
+ * 3) WhatsApp/Telefone já usado em outro Trial
+ * 4) Assinatura de hardware/navegador (Device Fingerprint) já usada em outro Trial
+ * 5) Mesma escola + cidade/UF já registrada em Trial
+ * 6) Velocidade de criação por IP e Sub-rede (/24) para barrar fazenda de contas
+ */
+export async function auditarAntiAbusoTrialHorarios(
+  dbConn = pool,
+  { email, cpfCnpj, telefone, nomeEscola, cidade, estado, deviceFp, ipOrigem, ipSubnet }
+) {
+  await ensureEscolaHorariosSchema(dbConn);
+
+  if (isDominioEmailDescartavel(email)) {
+    return {
+      permitido: false,
+      codigo: "EMAIL_DESCARTAVEL_BLOQUEADO",
+      motivo:
+        "Provedores de e-mail temporário ou descartável não são permitidos. Utilize o e-mail institucional da escola ou corporativo da direção.",
+    };
+  }
+
+  const { canonico: emailCanonico } = normalizarEmailCanonico(email);
+  const docLimpo = String(cpfCnpj || "").replace(/\D/g, "");
+  const telLimpo = String(telefone || "").replace(/\D/g, "");
+  const docHash = hashAntiAbuso(docLimpo);
+  const telHash = telLimpo.length >= 10 ? hashAntiAbuso(telLimpo) : null;
+  const fpClean = String(deviceFp || "").trim();
+  const fpHash = fpClean.length >= 12 ? hashAntiAbuso(fpClean) : null;
+  const nomeNorm = normalizarTextoAntiAbuso(nomeEscola);
+  const cidadeUfNorm = `${normalizarTextoAntiAbuso(cidade)}_${String(estado || "").trim().toUpperCase()}`;
+
+  // 1) Checa CPF em `usuarios` (além do CNPJ já checado em `escolas`)
+  if (docLimpo.length === 11) {
+    const [[jaCpfUser]] = await dbConn.query(
+      "SELECT id, email FROM usuarios WHERE REPLACE(REPLACE(REPLACE(cpf, '.', ''), '-', ''), '/', '') = ? AND ativo = 1 LIMIT 1",
+      [docLimpo]
+    );
+    if (jaCpfUser) {
+      return {
+        permitido: false,
+        codigo: "CPF_JA_CADASTRADO",
+        motivo:
+          "Este CPF já possui ambiente cadastrado no sistema. Acesse a tela de Login para entrar na sua conta.",
+      };
+    }
+  }
+
+  // 2) Checa Documento, E-mail Canônico, Telefone ou Device Fingerprint no cofre de Trials
+  const [[matchIdentidade]] = await dbConn.query(
+    `SELECT id, email_canonico, cpf_cnpj_hash, telefone_hash, device_fp_hash
+       FROM horarios_trial_fingerprints
+      WHERE cpf_cnpj_hash = ?
+         OR email_canonico = ?
+         OR (? IS NOT NULL AND telefone_hash = ?)
+         OR (? IS NOT NULL AND device_fp_hash = ?)
+      LIMIT 1`,
+    [docHash, emailCanonico, telHash, telHash, fpHash, fpHash]
+  );
+
+  if (matchIdentidade) {
+    if (matchIdentidade.cpf_cnpj_hash === docHash || matchIdentidade.email_canonico === emailCanonico) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_IDENTIDADE_DUPLICADA",
+        motivo:
+          "Já existe uma conta de avaliação vinculada a este documento ou endereço de e-mail. Faça login na conta existente.",
+      };
+    }
+    if (telHash && matchIdentidade.telefone_hash === telHash) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_TELEFONE_DUPLICADO",
+        motivo:
+          "Este telefone/WhatsApp já foi utilizado para ativar uma avaliação gratuita. Acesse sua conta existente na tela de Login.",
+      };
+    }
+    if (fpHash && matchIdentidade.device_fp_hash === fpHash) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_DISPOSITIVO_DUPLICADO",
+        motivo:
+          "Este computador/navegador já possui um ambiente de avaliação gratuita registrado. Acesse sua conta em Entrar no Portal.",
+      };
+    }
+  }
+
+  // 3) Checa duplicidade da mesma Escola + Cidade/UF (evita recriar a mesma escola com outro e-mail)
+  if (nomeNorm.length >= 4) {
+    const [[matchEscola]] = await dbConn.query(
+      `SELECT id
+         FROM horarios_trial_fingerprints
+        WHERE nome_escola_norm = ?
+          AND cidade_uf_norm = ?
+        LIMIT 1`,
+      [nomeNorm, cidadeUfNorm]
+    );
+    if (matchEscola) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_ESCOLA_JA_REGISTRADA",
+        motivo:
+          "Esta instituição de ensino já possui um ambiente de avaliação criado. Solicite o acesso à direção da escola ou faça login.",
+      };
+    }
+  }
+
+  // 4) Controle Inteligente de IP e Sub-rede (/24): tolera até 2 contas na mesma rede em 14 dias
+  //    (para não bloquear falsamente redes compartilhadas), barrando a partir da 3ª tentativa.
+  if (ipOrigem && ipOrigem !== "unknown" && ipOrigem !== "127.0.0.1" && ipOrigem !== "::1") {
+    const [[ipCnt]] = await dbConn.query(
+      `SELECT COUNT(*) AS total
+         FROM horarios_trial_fingerprints
+        WHERE ip_origem = ?
+          AND created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY)`,
+      [ipOrigem]
+    );
+    if (Number(ipCnt?.total || 0) >= 2) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_LIMITE_REDE_IP",
+        motivo:
+          "Limite de contas gratuitas de avaliação atingido para esta conexão de rede. Acesse a conta já criada na sua instituição.",
+      };
+    }
+  }
+
+  if (ipSubnet && !ipSubnet.startsWith("127.") && !ipSubnet.startsWith("::1")) {
+    const [[subCnt]] = await dbConn.query(
+      `SELECT COUNT(*) AS total
+         FROM horarios_trial_fingerprints
+        WHERE ip_subnet = ?
+          AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)`,
+      [ipSubnet]
+    );
+    if (Number(subCnt?.total || 0) >= 4) {
+      return {
+        permitido: false,
+        codigo: "TRIAL_LIMITE_SUBREDE",
+        motivo:
+          "Limite de ambientes gratuitos de demonstração atingido nesta faixa de rede. Entre na conta existente ou fale com nossa equipe.",
+      };
+    }
+  }
+
+  return {
+    permitido: true,
+    emailCanonico,
+    docHash,
+    telHash,
+    fpHash,
+    nomeNorm,
+    cidadeUfNorm,
+  };
+}
+
+export async function registrarFingerprintTrialHorarios(
+  dbConn = pool,
+  { escolaId, usuarioId, email, cpfCnpj, telefone, nomeEscola, cidade, estado, deviceFp, ipOrigem, ipSubnet, userAgent }
+) {
+  const { canonico: emailCanonico } = normalizarEmailCanonico(email);
+  const docHash = hashAntiAbuso(String(cpfCnpj || "").replace(/\D/g, "")) || "SEM_DOC";
+  const telLimpo = String(telefone || "").replace(/\D/g, "");
+  const telHash = telLimpo.length >= 10 ? hashAntiAbuso(telLimpo) : null;
+  const fpClean = String(deviceFp || "").trim();
+  const fpHash = fpClean.length >= 12 ? hashAntiAbuso(fpClean) : null;
+  const uaHash = userAgent ? hashAntiAbuso(String(userAgent).slice(0, 250)) : null;
+  const nomeNorm = normalizarTextoAntiAbuso(nomeEscola) || `ESCOLA_${escolaId}`;
+  const cidadeUfNorm = `${normalizarTextoAntiAbuso(cidade)}_${String(estado || "").trim().toUpperCase()}`;
+
+  await dbConn.query(
+    `INSERT INTO horarios_trial_fingerprints
+      (escola_id, usuario_id, email_canonico, cpf_cnpj_hash, telefone_hash, nome_escola_norm, cidade_uf_norm, device_fp_hash, ip_origem, ip_subnet, user_agent_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      Number(escolaId),
+      Number(usuarioId),
+      emailCanonico,
+      docHash,
+      telHash,
+      nomeNorm,
+      cidadeUfNorm,
+      fpHash,
+      ipOrigem || null,
+      ipSubnet || null,
+      uaHash,
+    ]
+  );
+}
+
+// Cache curto de sessão ativa (8s) para não onerar requests paralelos da grade
+const _sessaoHorariosCache = new Map();
+const SESSAO_CACHE_TTL_MS = 8_000;
+
+export async function registrarSessaoUnicaHorarios(
+  dbConn = pool,
+  { usuarioId, escolaId, sessionJti, deviceFp = null, ipOrigem = null }
+) {
+  const uId = Number(usuarioId);
+  if (!uId || !sessionJti) return;
+  await ensureEscolaHorariosSchema(dbConn);
+  const fpClean = String(deviceFp || "").trim();
+  const fpHash = fpClean.length >= 12 ? hashAntiAbuso(fpClean) : null;
+
+  await dbConn.query(
+    `INSERT INTO horarios_sessoes_ativas (usuario_id, escola_id, session_jti, device_fp_hash, ip_origem)
+     VALUES (?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       escola_id = VALUES(escola_id),
+       session_jti = VALUES(session_jti),
+       device_fp_hash = VALUES(device_fp_hash),
+       ip_origem = VALUES(ip_origem),
+       updated_at = CURRENT_TIMESTAMP`,
+    [uId, Number(escolaId || 0), String(sessionJti), fpHash, ipOrigem || null]
+  );
+
+  _sessaoHorariosCache.set(uId, {
+    jti: String(sessionJti),
+    expiresAt: Date.now() + SESSAO_CACHE_TTL_MS,
+  });
+}
+
+export async function validarSessaoUnicaHorarios(dbConn = pool, usuarioId, tokenJti) {
+  const uId = Number(usuarioId);
+  if (!uId) return true;
+  // Se o token foi emitido antes da ativação do controle JTI e não há sessão registrada ainda, permite até o próximo login
+  const now = Date.now();
+  const cached = _sessaoHorariosCache.get(uId);
+  if (cached && now < cached.expiresAt) {
+    return tokenJti ? cached.jti === String(tokenJti) : false;
+  }
+
+  await ensureEscolaHorariosSchema(dbConn);
+  const [[row]] = await dbConn.query(
+    "SELECT session_jti FROM horarios_sessoes_ativas WHERE usuario_id = ? LIMIT 1",
+    [uId]
+  );
+  if (!row || !row.session_jti) {
+    return true;
+  }
+  _sessaoHorariosCache.set(uId, {
+    jti: String(row.session_jti),
+    expiresAt: now + SESSAO_CACHE_TTL_MS,
+  });
+  if (!tokenJti) return false;
+  return String(row.session_jti) === String(tokenJti);
+}
+
+/**
+ * Impede arbitragem de faixa de turmas (ex.: comprar FAIXA_P até 12 turmas e cadastrar 45 turmas depois).
+ */
+export async function validarLimiteTurmasStandalone(
+  dbConn = pool,
+  escolaId,
+  qtdAdicional = 1,
+  anoLetivo = null
+) {
+  const ctx = await obterContextoGovernancaEscola(dbConn, escolaId);
+  if (!ctx || !ctx.isHorariosStandalone || ctx.temCortesia) {
+    return { ok: true };
+  }
+
+  const anoFiltro = Number(anoLetivo) >= 2024 ? String(Number(anoLetivo)) : null;
+  const [[cntRow]] = anoFiltro
+    ? await dbConn.query(
+        "SELECT COUNT(*) AS total FROM turmas WHERE escola_id = ? AND CAST(ano AS CHAR) = ?",
+        [Number(escolaId), anoFiltro]
+      )
+    : await dbConn.query(
+        "SELECT COUNT(*) AS total FROM turmas WHERE escola_id = ? AND CAST(ano AS UNSIGNED) >= YEAR(CURDATE())",
+        [Number(escolaId)]
+      );
+
+  const qtdAtual = Number(cntRow?.total || 0);
+  const qtdProjetada = qtdAtual + Math.max(0, Number(qtdAdicional) || 0);
+
+  if (ctx.liberadoPublicarExportar) {
+    const tetoContratado = Math.max(1, Number(ctx.limite_turmas || 12));
+    if (qtdProjetada > tetoContratado) {
+      return {
+        ok: false,
+        status: 402,
+        code: "LIMITE_TURMAS_PLANO_ATINGIDO",
+        message: `Sua licença atual comporta até ${tetoContratado} turmas ativas (sua escola já possui ${qtdAtual} e tentou atingir ${qtdProjetada}). Acesse Assinatura & Faturas para fazer o upgrade de faixa.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // Em modo TRIAL gratuito, impõe teto anti-abuso de 60 turmas para degustação
+  const TETO_TRIAL_TURMAS = 60;
+  if (qtdProjetada > TETO_TRIAL_TURMAS) {
+    return {
+      ok: false,
+      status: 402,
+      code: "LIMITE_TURMAS_TRIAL_ATINGIDO",
+      message: `O modo gratuito de avaliação permite testar até ${TETO_TRIAL_TURMAS} turmas. Ative o Plano Rede/Complexo em Assinatura & Faturas para operar até 200 turmas.`,
+    };
+  }
+  return { ok: true };
 }

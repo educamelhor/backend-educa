@@ -2,6 +2,7 @@
 import express from "express";
 import pool from "../db.js";
 import { resolverEtapaIdESerieOrdem } from "../services/onda1Fundacao2027Service.js";
+import { validarLimiteTurmasStandalone } from "../services/escolaHorariosSchemaService.js";
 
 const router = express.Router();
 
@@ -192,6 +193,17 @@ router.post("/", verificarEscola, async (req, res) => {
   try {
     const { nome, etapa, etapa_id = null, ano, serie, turno, regime = 'anual' } = req.body;
     const { escola_id } = req.user;
+
+    const checkPorte = await validarLimiteTurmasStandalone(pool, escola_id, 1, ano);
+    if (!checkPorte.ok) {
+      return res.status(checkPorte.status || 402).json({
+        ok: false,
+        code: checkPorte.code,
+        error: checkPorte.message,
+        message: checkPorte.message,
+      });
+    }
+
     const regimeValido = ['anual', 'semestral'].includes(regime) ? regime : 'anual';
     const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
       pool,
@@ -269,6 +281,28 @@ router.post("/lote", verificarEscola, async (req, res) => {
     const mapaExistentes = new Map();
     for (const row of existentesRows || []) {
       mapaExistentes.set(normalizarChaveTurmaComparacao(row.nome), row);
+    }
+
+    const novasNomesCount = planoLote.nomes.filter(
+      (n) => !mapaExistentes.has(normalizarChaveTurmaComparacao(n))
+    ).length;
+
+    if (novasNomesCount > 0) {
+      const checkPorteLote = await validarLimiteTurmasStandalone(
+        conn,
+        escola_id,
+        novasNomesCount,
+        anoLimpo
+      );
+      if (!checkPorteLote.ok) {
+        await conn.rollback();
+        return res.status(checkPorteLote.status || 402).json({
+          ok: false,
+          code: checkPorteLote.code,
+          error: checkPorteLote.message,
+          message: checkPorteLote.message,
+        });
+      }
     }
 
     const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(

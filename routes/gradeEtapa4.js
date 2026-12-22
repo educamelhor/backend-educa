@@ -136,6 +136,18 @@ router.post("/cenarios/:id/aplicar", requireEscola, async (req, res) => {
     const cenarioId = Number(req.params.id);
     if (!cenarioId) return res.status(400).json({ ok: false, error: "ID do cenário inválido." });
     const publicarDireto = Boolean(req.body?.publicar_direto);
+    if (
+      publicarDireto &&
+      req.escola_contexto?.isHorariosStandalone &&
+      !req.escola_contexto?.liberadoPublicarExportar
+    ) {
+      return res.status(402).json({
+        ok: false,
+        code: "PAYWALL_ASSINATURA_HORARIOS",
+        error:
+          "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para publicar oficialmente cenários na grade.",
+      });
+    }
     const out = await aplicarCenarioNaGrade(pool, {
       escolaId: req.escolaId,
       cenarioId,

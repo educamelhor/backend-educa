@@ -7,7 +7,7 @@
 //    - POST /confirmar-cadastro (timingSafeEqual, máx. 5 tentativas, cria Escola + Diretor + Trial)
 // 2. horariosAssinaturaRouter (/api/horarios-assinatura — autenticarToken + verificarEscola):
 //    - GET  /status
-//    - POST /checkout (Anuidade por Faixa de Turmas via Asaas PIX + Boleto FEBRABAN + Link Cartão/PDAF)
+//    - POST /checkout (Anuidade por Faixa de Turmas via Asaas PIX + Boleto FEBRABAN + Cartão)
 //    - POST /faturas/:id/verificar-pagamento (Verificação Zero-Trust ao vivo na API Asaas)
 //    - POST /setup-rapido-bncc (Criação expressa de Etapas, Disciplinas BNCC, Turmas, Cargas e Professores)
 // ============================================================================
@@ -28,6 +28,12 @@ import {
   obterContextoGovernancaEscola,
   liquidarFaturaHorariosAtomica,
   invalidarCacheEscolaHorarios,
+  validarCpfOuCnpjReal,
+  auditarAntiAbusoTrialHorarios,
+  registrarFingerprintTrialHorarios,
+  registrarSessaoUnicaHorarios,
+  validarLimiteTurmasStandalone,
+  extrairIpClienteESubnet,
   MODULOS_SUITE_HORARIOS_STANDALONE,
 } from "../services/escolaHorariosSchemaService.js";
 import { inferirCodigoCanonicoDisciplina, inferirSerieOrdem } from "../services/onda1Fundacao2027Service.js";
@@ -100,14 +106,17 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
     const email = String(body.email || "").trim().toLowerCase();
     const telefone = String(body.telefone || "").replace(/\D/g, "").slice(0, 20);
     const senha = String(body.senha || "");
+    const deviceFp = String(body.device_fp || "").trim().slice(0, 160);
+    const { ip: ipOrigem, subnet: ipSubnet } = extrairIpClienteESubnet(req);
+    const userAgent = String(req.headers?.["user-agent"] || "").slice(0, 250);
 
     if (!nomeEscola || nomeEscola.length < 3) {
       return res.status(400).json({ ok: false, message: "Informe o nome completo da escola." });
     }
-    if (!cpfCnpj || (cpfCnpj.length !== 11 && cpfCnpj.length !== 14)) {
+    if (!cpfCnpj || !validarCpfOuCnpjReal(cpfCnpj)) {
       return res.status(400).json({
         ok: false,
-        message: "Informe um CNPJ válido da escola/Caixa Escolar (14 dígitos) ou CPF do responsável (11 dígitos).",
+        message: "Informe um CNPJ válido da instituição (14 dígitos) ou CPF válido do responsável (11 dígitos).",
       });
     }
     if (!cidade || estado.length !== 2) {
@@ -115,6 +124,12 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
     }
     if (!nomeDiretor || nomeDiretor.length < 3) {
       return res.status(400).json({ ok: false, message: "Informe o nome do Diretor(a) ou Coordenador(a) responsável." });
+    }
+    if (telefone.length < 10) {
+      return res.status(400).json({
+        ok: false,
+        message: "Informe um telefone ou WhatsApp válido com DDD (mínimo 10 dígitos).",
+      });
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ ok: false, message: "Informe um e-mail institucional ou corporativo válido." });
@@ -133,7 +148,7 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
     if (jaExisteEmail) {
       return res.status(409).json({
         ok: false,
-        message: "Este e-mail já possui conta ativa no Educa.Melhor. Acesse a tela de Login para entrar.",
+        message: "Este e-mail já possui conta ativa no sistema. Acesse a tela de Login para entrar.",
       });
     }
 
@@ -148,6 +163,26 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
           message: `Já existe uma instituição cadastrada com este CNPJ (${jaExisteCnpj.nome}). Faça login ou contate o suporte.`,
         });
       }
+    }
+
+    // Blindagem Anti-Abuso Multi-Camada (CPF/CNPJ, E-mail Canônico/Descartável, WhatsApp, Device Fingerprint, Escola e Rede/IP)
+    const antiAbuso = await auditarAntiAbusoTrialHorarios(pool, {
+      email,
+      cpfCnpj,
+      telefone,
+      nomeEscola,
+      cidade,
+      estado,
+      deviceFp,
+      ipOrigem,
+      ipSubnet,
+    });
+    if (!antiAbuso.permitido) {
+      return res.status(403).json({
+        ok: false,
+        code: antiAbuso.codigo,
+        message: antiAbuso.motivo,
+      });
     }
 
     const codigo = String(crypto.randomInt(100000, 999999));
@@ -165,6 +200,10 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
       email,
       telefone,
       senha_hash: senhaHash,
+      device_fp: deviceFp,
+      ip_origem: ipOrigem,
+      ip_subnet: ipSubnet,
+      user_agent: userAgent,
     });
 
     await pool.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
@@ -265,6 +304,32 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
     }
 
     const dados = JSON.parse(otpRow.payload_json);
+    const { ip: ipConfirm, subnet: subnetConfirm } = extrairIpClienteESubnet(req);
+    const deviceFpFinal = String(req.body?.device_fp || dados.device_fp || "").trim().slice(0, 160);
+    const ipFinal = dados.ip_origem || ipConfirm;
+    const subnetFinal = dados.ip_subnet || subnetConfirm;
+
+    // Revalidação atômica anti-corrida antes de abrir a transação
+    const checkConfirm = await auditarAntiAbusoTrialHorarios(pool, {
+      email: dados.email,
+      cpfCnpj: dados.cpf_cnpj,
+      telefone: dados.telefone,
+      nomeEscola: dados.nome_escola,
+      cidade: dados.cidade,
+      estado: dados.estado,
+      deviceFp: deviceFpFinal,
+      ipOrigem: ipFinal,
+      ipSubnet: subnetFinal,
+    });
+    if (!checkConfirm.permitido) {
+      await pool.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
+      return res.status(403).json({
+        ok: false,
+        code: checkConfirm.codigo,
+        message: checkConfirm.motivo,
+      });
+    }
+
     const conn = await pool.getConnection();
     let escolaId = 0;
     let usuarioId = 0;
@@ -325,10 +390,25 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
 
       await conn.query(
         `INSERT INTO assinaturas_escola_saas
-          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao)
-         VALUES (?, 'FAIXA_P', 12, 690.00, 'TRIAL', 'TRIAL_AUTO')`,
+          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, trial_expira_em)
+         VALUES (?, 'FAIXA_P', 12, 690.00, 'TRIAL', 'TRIAL_AUTO', DATE_ADD(NOW(), INTERVAL 7 DAY))`,
         [escolaId]
       );
+
+      await registrarFingerprintTrialHorarios(conn, {
+        escolaId,
+        usuarioId,
+        email: dados.email,
+        cpfCnpj: dados.cpf_cnpj,
+        telefone: dados.telefone,
+        nomeEscola: dados.nome_escola,
+        cidade: dados.cidade,
+        estado: dados.estado,
+        deviceFp: deviceFpFinal,
+        ipOrigem: ipFinal,
+        ipSubnet: subnetFinal,
+        userAgent: dados.user_agent || req.headers?.["user-agent"] || "",
+      });
 
       await aplicarTemplateModulosHorariosStandalone(conn, escolaId);
       await conn.query("DELETE FROM horarios_signup_otps WHERE email = ?", [email]);
@@ -342,6 +422,15 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
     } finally {
       conn.release();
     }
+
+    const horariosJti = crypto.randomBytes(16).toString("hex");
+    await registrarSessaoUnicaHorarios(pool, {
+      usuarioId,
+      escolaId,
+      sessionJti: horariosJti,
+      deviceFp: deviceFpFinal,
+      ipOrigem: ipFinal,
+    });
 
     const permissoes = getPermissoesPorPerfil("diretor") || [];
     const modulosAtivos = ["secretaria.horarios_suite", ...MODULOS_SUITE_HORARIOS_STANDALONE];
@@ -357,6 +446,7 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
         perfil: "diretor",
         perfis: ["diretor"],
         permissoes,
+        horarios_jti: horariosJti,
       },
       getJwtSecret(),
       { expiresIn: "8h" }
@@ -467,6 +557,8 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
       status_assinatura: ctx?.status_assinatura || "TRIAL",
       liberado_publicar_exportar: Boolean(ctx?.liberadoPublicarExportar),
       somente_leitura: Boolean(ctx?.somenteLeitura),
+      trial_expirado: Boolean(ctx?.trialExpirado),
+      trial_expira_em: ctx?.trial_expira_em || null,
       tem_cortesia: Boolean(ctx?.temCortesia),
       assinatura: assRow || null,
       plano_recomendado: planoRecomendado,
@@ -517,10 +609,10 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
     const sacadoEmail = String(body.sacado_email || req.user?.email || "").trim().toLowerCase();
     const sacadoTelefone = String(body.sacado_telefone || "").replace(/\D/g, "");
 
-    if (!sacadoDoc || (sacadoDoc.length !== 11 && sacadoDoc.length !== 14)) {
+    if (!sacadoDoc || !validarCpfOuCnpjReal(sacadoDoc)) {
       return res.status(400).json({
         ok: false,
-        message: "Informe um CNPJ (Mantenedora / Caixa Escolar / UEx) ou CPF válido para emissão da cobrança e Nota Fiscal.",
+        message: "Informe um CNPJ (14 dígitos) ou CPF (11 dígitos) válido do contratante para emissão da cobrança e Nota Fiscal.",
       });
     }
 
@@ -593,7 +685,7 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
           headers: asaasEducaService.getHeaders(),
           body: JSON.stringify({
             customer: customerId,
-            billingType: "UNDEFINED", // Habilita PIX QR Code + Boleto FEBRABAN + Link Cartão/Cartão PDAF na Fatura Oficial
+            billingType: "UNDEFINED", // Habilita PIX QR Code + Boleto FEBRABAN + Cartão na Fatura Oficial
             value: valorTotal,
             dueDate: vencIso,
             description: `Licença Anual Educa Horários (${planoSolicitado.nome_plano}) — ${escolaRow.nome} [Fatura #${faturaId}]`.slice(0, 450),
@@ -788,6 +880,27 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
   const seriesConfig = Array.isArray(body.series_turmas) ? body.series_turmas : [];
   const disciplinasMatriz = Array.isArray(body.disciplinas) ? body.disciplinas : [];
   const professoresRapidos = Array.isArray(body.professores) ? body.professores : [];
+  const autoModular = body.auto_modular !== false;
+
+  const totalTurmasSolicitadas = seriesConfig.reduce(
+    (acc, st) => acc + Math.min(Math.max(Number(st?.qtd_turmas) || 0, 0), 20),
+    0
+  );
+  if (totalTurmasSolicitadas > 0) {
+    const checkLimiteSetup = await validarLimiteTurmasStandalone(
+      pool,
+      escolaId,
+      totalTurmasSolicitadas,
+      anoLetivo
+    );
+    if (!checkLimiteSetup.ok) {
+      return res.status(checkLimiteSetup.status || 402).json({
+        ok: false,
+        code: checkLimiteSetup.code,
+        message: checkLimiteSetup.message,
+      });
+    }
+  }
 
   const conn = await pool.getConnection();
   try {
@@ -857,6 +970,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
     const LETRAS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let turmasCriadas = 0;
     let cargasAplicadas = 0;
+    const demandasTurmaDisc = []; // [{ turmaId, turnoLabel, discId, abrev, carga }]
 
     for (const st of seriesConfig) {
       const qtd = Math.min(Math.max(Number(st.qtd_turmas) || 0, 0), 20);
@@ -916,6 +1030,13 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
             );
           }
           cargasAplicadas++;
+          demandasTurmaDisc.push({
+            turmaId,
+            turnoLabel,
+            discId,
+            abrev: String(d.abreviatura || d.nome || "DISC").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 6) || "DISC",
+            carga,
+          });
         }
       }
     }
@@ -972,27 +1093,17 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
     };
 
     let professoresCriados = 0;
-    for (let idxPr = 0; idxPr < professoresRapidos.length; idxPr++) {
-      const pr = professoresRapidos[idxPr];
-      const nomeP = String(pr.nome || "").trim();
-      if (!nomeP) continue;
-      const apelidoP = String(pr.apelido || nomeP.split(" ")[0]).trim().slice(0, 30);
-      const turnoP = String(pr.turno || "Matutino").trim();
-      const aulasP = Math.min(Math.max(Number(pr.aulas) || 16, 1), 40);
-      const discIdP =
-        Number(pr.disciplina_id) ||
-        discIdPorCodigo[pr.codigo_canonico] ||
-        discIdPorNome[String(pr.disciplina_nome || "").trim().toUpperCase()] ||
-        null;
+    const poolProfsPorTurnoDisc = new Map(); // `${turnoLow}|${discId}` -> [{ profId, capacidade, usado }]
 
+    const ensureProfRecord = async ({ nomeP, apelidoP, turnoP, aulasP, discIdP, seedIdx }) => {
       const [[exProf]] = await conn.query(
         "SELECT id FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(?) LIMIT 1",
         [escolaId, nomeP]
       );
       let profId = exProf?.id || 0;
       if (!profId) {
-        const ehVaga = /^PROF[_\s-]?\d+$/i.test(nomeP) ? 1 : 0;
-        const cpfInsert = cpfNullableCol ? null : gerarTokenCpfVaga(idxPr + 1);
+        const ehVaga = /^PROF[_\s-]/i.test(nomeP) ? 1 : 0;
+        const cpfInsert = cpfNullableCol ? null : gerarTokenCpfVaga(seedIdx);
         const colsIns = ["cpf", "nome", "escola_id", "status", "disciplina_id", "turno", "aulas"];
         const valsIns = [cpfInsert, nomeP.toUpperCase(), escolaId, "ativo", discIdP, turnoP, aulasP];
         if (hasApelidoCol) {
@@ -1013,12 +1124,99 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
       }
 
       if (discIdP && turnoP) {
-        await conn.query(
-          `INSERT INTO professor_vinculos (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
-           VALUES (?, ?, ?, ?, ?, ?, 0, 'ativo')
-           ON DUPLICATE KEY UPDATE aulas = VALUES(aulas), status = 'ativo'`,
-          [profId, escolaId, anoLetivo, turnoP, discIdP, aulasP]
-        ).catch(() => {});
+        await conn
+          .query(
+            `INSERT INTO professor_vinculos (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
+             VALUES (?, ?, ?, ?, ?, ?, 0, 'ativo')
+             ON DUPLICATE KEY UPDATE aulas = GREATEST(aulas, VALUES(aulas)), status = 'ativo'`,
+            [profId, escolaId, anoLetivo, turnoP, discIdP, aulasP]
+          )
+          .catch(() => {});
+        const kPool = `${String(turnoP).trim().toLowerCase()}|${discIdP}`;
+        if (!poolProfsPorTurnoDisc.has(kPool)) poolProfsPorTurnoDisc.set(kPool, []);
+        const arr = poolProfsPorTurnoDisc.get(kPool);
+        if (!arr.some((x) => x.profId === profId)) {
+          arr.push({ profId, turnoP, capacidade: Math.max(aulasP, 20), usado: 0 });
+        }
+      }
+      return profId;
+    };
+
+    for (let idxPr = 0; idxPr < professoresRapidos.length; idxPr++) {
+      const pr = professoresRapidos[idxPr];
+      const nomeP = String(pr.nome || "").trim();
+      if (!nomeP) continue;
+      const apelidoP = String(pr.apelido || nomeP.split(" ")[0]).trim().slice(0, 30);
+      const turnoP = String(pr.turno || "Matutino").trim();
+      const aulasP = Math.min(Math.max(Number(pr.aulas) || 20, 1), 40);
+      const discIdP =
+        Number(pr.disciplina_id) ||
+        discIdPorCodigo[pr.codigo_canonico] ||
+        discIdPorNome[String(pr.disciplina_nome || "").trim().toUpperCase()] ||
+        null;
+
+      await ensureProfRecord({
+        nomeP,
+        apelidoP,
+        turnoP,
+        aulasP,
+        discIdP,
+        seedIdx: idxPr + 1,
+      });
+    }
+
+    // 6) Auto-dimensionamento de vagas restantes + Pré-Modulação Automática 100% pronta para Gerar Horário em 90s!
+    let modulacoesAplicadas = 0;
+    if (autoModular && demandasTurmaDisc.length > 0) {
+      let autoSeed = 500;
+      for (const dem of demandasTurmaDisc) {
+        const turnoLow = String(dem.turnoLabel || "matutino").trim().toLowerCase();
+        const maxSlotsTurno = (Number(periodosObj[turnoLow]) || 5) * 5;
+        const capDocenteIdeal = Math.max(12, Math.min(20, maxSlotsTurno - 5));
+        const kPool = `${turnoLow}|${dem.discId}`;
+        if (!poolProfsPorTurnoDisc.has(kPool)) poolProfsPorTurnoDisc.set(kPool, []);
+        const candidatos = poolProfsPorTurnoDisc.get(kPool);
+
+        let escolhido = candidatos.find((c) => c.usado + dem.carga <= Math.max(c.capacidade, capDocenteIdeal));
+        if (!escolhido) {
+          autoSeed++;
+          const numVaga = candidatos.length + 1;
+          const nomeVaga = `PROF_${dem.abrev}_${numVaga}`;
+          const apelidoVaga = `P.${dem.abrev}${numVaga}`;
+          const novoProfId = await ensureProfRecord({
+            nomeP: nomeVaga,
+            apelidoP: apelidoVaga,
+            turnoP: dem.turnoLabel,
+            aulasP: Math.max(capDocenteIdeal, dem.carga),
+            discIdP: dem.discId,
+            seedIdx: autoSeed,
+          });
+          escolhido = candidatos.find((c) => c.profId === novoProfId) || candidatos[candidatos.length - 1];
+        }
+
+        if (escolhido) {
+          escolhido.usado += dem.carga;
+          await conn
+            .query(
+              `INSERT INTO modulacao (escola_id, professor_id, turma_id, disciplina_id, aulas, semestre)
+               VALUES (?, ?, ?, ?, ?, 0)
+               ON DUPLICATE KEY UPDATE aulas = VALUES(aulas)`,
+              [escolaId, escolhido.profId, dem.turmaId, dem.discId, dem.carga]
+            )
+            .then(() => {
+              modulacoesAplicadas++;
+            })
+            .catch(() => {});
+
+          await conn
+            .query(
+              `UPDATE professor_vinculos
+                  SET aulas = GREATEST(aulas, ?)
+                WHERE escola_id = ? AND professor_id = ? AND disciplina_id = ? AND ano_letivo = ?`,
+              [escolhido.usado, escolaId, escolhido.profId, dem.discId, anoLetivo]
+            )
+            .catch(() => {});
+        }
       }
     }
 
@@ -1033,8 +1231,9 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         turmas_criadas: turmasCriadas,
         cargas_aplicadas: cargasAplicadas,
         professores_criados: professoresCriados,
+        modulacoes_aplicadas: modulacoesAplicadas,
       },
-      message: "Estrutura escolar BNCC gerada com sucesso! Agora basta concluir a Modulação e clicar em Gerar Horário.",
+      message: "Estrutura escolar gerada e pré-modulada com sucesso! Você já pode gerar o horário imediatamente.",
     });
   } catch (err) {
     try {

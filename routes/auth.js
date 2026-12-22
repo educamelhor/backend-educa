@@ -21,6 +21,8 @@ import { ensureContabilidadeSchema } from "../services/contabilidadeSchemaServic
 import {
   ensureEscolaHorariosSchema,
   obterContextoGovernancaEscola,
+  registrarSessaoUnicaHorarios,
+  extrairIpClienteESubnet,
   MODULOS_SUITE_HORARIOS_STANDALONE,
 } from "../services/escolaHorariosSchemaService.js";
 
@@ -1102,6 +1104,25 @@ router.post("/login", async (req, res) => {
 
         const { perfis, permissoes } = await carregarRbac(usuarioIdFinal, escolaIdFinal);
         const escola_origem_device = await resolveEscolaOrigem(pool, escolaIdFinal);
+        const ctxEscolaDevice = Number(escolaIdFinal) > 0
+          ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
+          : null;
+        if (ctxEscolaDevice && !ctxEscolaDevice.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
+          return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+        }
+
+        let horariosJtiDevice = undefined;
+        if (ctxEscolaDevice?.isHorariosStandalone) {
+          horariosJtiDevice = randomBytes(16).toString("hex");
+          const { ip: ipDev } = extrairIpClienteESubnet(req);
+          await registrarSessaoUnicaHorarios(pool, {
+            usuarioId: usuarioIdFinal,
+            escolaId: escolaIdFinal,
+            sessionJti: horariosJtiDevice,
+            deviceFp: req.body?.device_fp || null,
+            ipOrigem: ipDev,
+          });
+        }
 
         const token = jwt.sign(
           {
@@ -1115,6 +1136,7 @@ router.post("/login", async (req, res) => {
             perfil: perfilFinal,
             perfis,
             permissoes,
+            ...(horariosJtiDevice ? { horarios_jti: horariosJtiDevice } : {}),
           },
           getJwtSecret(),
           { expiresIn: "8h" }
@@ -1135,14 +1157,8 @@ router.post("/login", async (req, res) => {
         // Buscar módulos ativos — arquitetura 3 camadas (CEO → Diretor → Perfil)
         const modulos_ativos_device = await resolveModulosAtivos(pool, escolaIdFinal, perfilFinal);
 
-        // Buscar tipo da escola (ex: ['CCMDF']) e contexto Dual-Mode
+        // Buscar tipo da escola (ex: ['CCMDF'])
         const escola_tipo_device = await resolveEscolaTipo(pool, escolaIdFinal);
-        const ctxEscolaDevice = Number(escolaIdFinal) > 0
-          ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
-          : null;
-        if (ctxEscolaDevice && !ctxEscolaDevice.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
-          return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
-        }
 
         console.log(`[AUTH/login] Dispositivo confiado OK → usuário ${usuarioIdFinal}, pulou OTP`);
 
@@ -1432,6 +1448,25 @@ router.post("/confirmar", async (req, res) => {
 
     const { perfis, permissoes } = await carregarRbac(usuarioIdFinal, escolaIdFinal);
     const escola_origem_confirmar = await resolveEscolaOrigem(pool, escolaIdFinal);
+    const ctxEscolaConfirmar = Number(escolaIdFinal) > 0
+      ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
+      : null;
+    if (ctxEscolaConfirmar && !ctxEscolaConfirmar.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
+      return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+    }
+
+    let horariosJtiConfirmar = undefined;
+    if (ctxEscolaConfirmar?.isHorariosStandalone) {
+      horariosJtiConfirmar = randomBytes(16).toString("hex");
+      const { ip: ipOtp } = extrairIpClienteESubnet(req);
+      await registrarSessaoUnicaHorarios(pool, {
+        usuarioId: usuarioIdFinal,
+        escolaId: escolaIdFinal,
+        sessionJti: horariosJtiConfirmar,
+        deviceFp: req.body?.device_fp || null,
+        ipOrigem: ipOtp,
+      });
+    }
 
       const token = jwt.sign(
         {
@@ -1445,6 +1480,7 @@ router.post("/confirmar", async (req, res) => {
           perfil: perfilFinal, // compatibilidade
           perfis,
           permissoes,
+          ...(horariosJtiConfirmar ? { horarios_jti: horariosJtiConfirmar } : {}),
         },
         getJwtSecret(),
         { expiresIn: "8h" }
@@ -1484,14 +1520,8 @@ router.post("/confirmar", async (req, res) => {
       // Buscar módulos ativos — arquitetura 3 camadas (CEO → Diretor → Perfil)
       const modulos_ativos_confirmar = await resolveModulosAtivos(pool, escolaIdFinal, perfilFinal);
 
-      // Buscar tipo da escola (ex: ['CCMDF']) e contexto Dual-Mode
+      // Buscar tipo da escola (ex: ['CCMDF'])
       const escola_tipo_confirmar = await resolveEscolaTipo(pool, escolaIdFinal);
-      const ctxEscolaConfirmar = Number(escolaIdFinal) > 0
-        ? await obterContextoGovernancaEscola(pool, escolaIdFinal)
-        : null;
-      if (ctxEscolaConfirmar && !ctxEscolaConfirmar.escolaAtiva && !PERFIS_SUPER.has(String(perfilFinal || "").toLowerCase())) {
-        return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
-      }
 
       return res.json({
         token,
@@ -2334,6 +2364,23 @@ router.post("/confirmar-escola", async (req, res) => {
 
     const { perfis, permissoes } = await carregarRbac(usuarioEscola.id, usuarioEscola.escola_id);
     const escola_origem_ce = await resolveEscolaOrigem(pool, usuarioEscola.escola_id);
+    const ctxEscolaCe = await obterContextoGovernancaEscola(pool, usuarioEscola.escola_id);
+    if (ctxEscolaCe && !ctxEscolaCe.escolaAtiva && !PERFIS_SUPER.has(String(usuarioEscola.perfil || "").toLowerCase())) {
+      return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
+    }
+
+    let horariosJtiCe = undefined;
+    if (ctxEscolaCe?.isHorariosStandalone) {
+      horariosJtiCe = randomBytes(16).toString("hex");
+      const { ip: ipCe } = extrairIpClienteESubnet(req);
+      await registrarSessaoUnicaHorarios(pool, {
+        usuarioId: usuarioEscola.id,
+        escolaId: usuarioEscola.escola_id,
+        sessionJti: horariosJtiCe,
+        deviceFp: req.body?.device_fp || null,
+        ipOrigem: ipCe,
+      });
+    }
 
     const token = jwt.sign(
       {
@@ -2349,6 +2396,7 @@ router.post("/confirmar-escola", async (req, res) => {
         perfil: usuarioEscola.perfil || "aluno", // ✅ perfil REAL do contexto
         perfis,
         permissoes,
+        ...(horariosJtiCe ? { horarios_jti: horariosJtiCe } : {}),
       },
       getJwtSecret(),
       { expiresIn: "8h" }
@@ -2357,13 +2405,9 @@ router.post("/confirmar-escola", async (req, res) => {
     const fotoUrlEscola = await buscarFotoUsuario(usuarioEscola.id, usuarioEscola.escola_id);
     const cpfEscolaLimpo = String(usuarioBase.cpf || "").replace(/\D/g, "");
 
-    // Buscar módulos ativos + tipo da escola + contexto Dual-Mode
+    // Buscar módulos ativos + tipo da escola
     const modulos_ativos_ce = await resolveModulosAtivos(pool, usuarioEscola.escola_id, usuarioEscola.perfil);
     const escola_tipo_ce = await resolveEscolaTipo(pool, usuarioEscola.escola_id);
-    const ctxEscolaCe = await obterContextoGovernancaEscola(pool, usuarioEscola.escola_id);
-    if (ctxEscolaCe && !ctxEscolaCe.escolaAtiva && !PERFIS_SUPER.has(String(usuarioEscola.perfil || "").toLowerCase())) {
-      return res.status(403).json({ message: "Esta unidade escolar encontra-se suspensa ou bloqueada." });
-    }
 
     return res.json({
       token,

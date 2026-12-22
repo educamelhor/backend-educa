@@ -55,6 +55,22 @@ router.post("/rascunho", requireEscola, async (req, res) => {
     if (!ids.length) return res.status(400).json({ error: "Informe turma_ids (mínimo 1)" });
     if (!Array.isArray(slots)) return res.status(400).json({ error: "slots deve ser um array." });
 
+    if (
+      req.escola_contexto?.isHorariosStandalone &&
+      req.escola_contexto?.liberadoPublicarExportar &&
+      !req.escola_contexto?.temCortesia
+    ) {
+      const tetoPlano = Math.max(1, Number(req.escola_contexto.limite_turmas || 12));
+      const turmasUnicas = new Set(ids.map(Number).filter((n) => n > 0));
+      if (turmasUnicas.size > tetoPlano) {
+        return res.status(402).json({
+          ok: false,
+          code: "LIMITE_TURMAS_PLANO_ATINGIDO",
+          error: `Sua licença atual cobre até ${tetoPlano} turmas, mas esta grade contém ${turmasUnicas.size} turmas. Faça upgrade de faixa em Assinatura & Faturas.`,
+        });
+      }
+    }
+
     const out = await upsertRascunhoCompleto(pool, {
       escolaId: req.escolaId,
       turno,

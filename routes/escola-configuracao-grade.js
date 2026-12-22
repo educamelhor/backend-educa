@@ -69,6 +69,18 @@ router.get('/', async (req, res) => {
             apelido: escolaRow.apelido || '',
           }
         : null,
+      governanca_assinatura: req.escola_contexto
+        ? {
+            modo_contratacao: req.escola_contexto.modo_contratacao,
+            is_horarios_standalone: Boolean(req.escola_contexto.isHorariosStandalone),
+            status_assinatura: req.escola_contexto.status_assinatura,
+            liberado_publicar_exportar: Boolean(req.escola_contexto.liberadoPublicarExportar),
+            somente_leitura: Boolean(req.escola_contexto.somenteLeitura),
+            trial_expirado: Boolean(req.escola_contexto.trialExpirado),
+            trial_expira_em: req.escola_contexto.trial_expira_em || null,
+            limite_turmas: Number(req.escola_contexto.limite_turmas || 12),
+          }
+        : null,
       turnos:       parseJson(row.turnos,      []),
       dias_semana:  parseJson(row.dias_semana, [1, 2, 3, 4, 5]),
       periodos:     parsedPeriodos,
