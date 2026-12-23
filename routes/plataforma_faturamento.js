@@ -19,6 +19,7 @@ import {
 import {
   ensureEscolaHorariosSchema,
   obterTabelaPlanosHorarios,
+  enquadrarPlanoPorTurmas,
   liquidarFaturaHorariosAtomica,
   invalidarCacheEscolaHorarios,
 } from "../services/escolaHorariosSchemaService.js";
@@ -537,7 +538,7 @@ router.post("/gerar-renovacoes", async (req, res) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 6) PAINEL CEO — ASSINATURAS EDUCA HORÁRIOS (ESCOLAS STANDALONE)
+// 6) PAINEL CEO — RADAR COMERCIAL DE LEADS & ASSINATURAS EDUCA HORÁRIOS
 // ══════════════════════════════════════════════════════════════════════════════
 router.get("/horarios-resumo", async (req, res) => {
   const db = req.db || pool;
@@ -550,10 +551,32 @@ router.get("/horarios-resumo", async (req, res) => {
              COALESCE(emc.modo_contratacao, 'HORARIOS_STANDALONE') AS modo_contratacao,
              e.status AS escola_status,
              (SELECT COUNT(*) FROM turmas t WHERE t.escola_id = e.id AND CAST(t.ano AS UNSIGNED) >= YEAR(CURDATE()) - 1) AS qtd_turmas,
+             (SELECT COUNT(*) FROM professores p WHERE p.escola_id = e.id) AS qtd_professores,
+             (SELECT u.nome FROM usuarios u WHERE u.escola_id = e.id ORDER BY CASE WHEN LOWER(COALESCE(u.perfil, '')) IN ('diretor', 'vice_diretor') THEN 0 ELSE 1 END, u.id ASC LIMIT 1) AS diretor_nome,
+             (SELECT u.email FROM usuarios u WHERE u.escola_id = e.id ORDER BY CASE WHEN LOWER(COALESCE(u.perfil, '')) IN ('diretor', 'vice_diretor') THEN 0 ELSE 1 END, u.id ASC LIMIT 1) AS diretor_email,
+             COALESCE(
+               NULLIF((SELECT u.celular FROM usuarios u WHERE u.escola_id = e.id AND u.celular IS NOT NULL AND TRIM(u.celular) <> '' ORDER BY CASE WHEN LOWER(COALESCE(u.perfil, '')) IN ('diretor', 'vice_diretor') THEN 0 ELSE 1 END, u.id ASC LIMIT 1), ''),
+               (SELECT f2.sacado_telefone FROM faturas_escola_saas f2 WHERE f2.escola_id = e.id AND f2.sacado_telefone IS NOT NULL AND TRIM(f2.sacado_telefone) <> '' ORDER BY f2.id DESC LIMIT 1)
+             ) AS diretor_telefone,
              a.id AS assinatura_id, a.plano_codigo, a.limite_turmas, a.valor_contratado,
+             COALESCE(a.desconto_percentual_custom, 0) AS desconto_percentual_custom,
              COALESCE(a.status_assinatura, 'TRIAL') AS status_assinatura,
              a.cortesia_ceo, DATE_FORMAT(a.cortesia_ate, '%Y-%m-%d') AS cortesia_ate, a.cortesia_motivo,
-             DATE_FORMAT(a.cobertura_fim, '%Y-%m-%d') AS cobertura_fim
+             DATE_FORMAT(a.cobertura_fim, '%Y-%m-%d') AS cobertura_fim,
+             DATE_FORMAT(a.created_at, '%d/%m/%Y %H:%i') AS criado_em,
+             DATE_FORMAT(a.trial_expira_em, '%Y-%m-%d %H:%i:%s') AS trial_expira_em,
+             CASE
+               WHEN a.trial_expira_em IS NULL THEN NULL
+               ELSE DATEDIFF(DATE(a.trial_expira_em), CURDATE())
+             END AS dias_restantes_trial,
+             CASE
+               WHEN COALESCE(a.status_assinatura, 'TRIAL') IN ('TRIAL', 'AGUARDANDO_PAGAMENTO')
+                    AND COALESCE(a.cortesia_ceo, 0) = 0
+                    AND a.trial_expira_em IS NOT NULL
+                    AND a.trial_expira_em < NOW()
+               THEN 1
+               ELSE 0
+             END AS trial_expirado
         FROM escolas e
         LEFT JOIN escolas_modo_contratacao emc ON emc.escola_id = e.id
         LEFT JOIN assinaturas_escola_saas a ON a.escola_id = e.id
@@ -561,9 +584,30 @@ router.get("/horarios-resumo", async (req, res) => {
        ORDER BY e.id DESC
     `);
 
+    // Telemetria real de slots alocados na grade por escola (resiliente caso tabela ainda não exista)
+    const mapaSlotsPorEscola = new Map();
+    const idsEscolas = (escolasRows || []).map((r) => Number(r.escola_id)).filter((n) => n > 0);
+    if (idsEscolas.length > 0) {
+      try {
+        const [slotsAgg] = await db.query(
+          `SELECT gr.escola_id, COUNT(gs.id) AS qtd_aulas_alocadas
+             FROM grade_resultado gr
+             JOIN grade_slot gs ON gs.resultado_id = gr.id
+            WHERE gr.escola_id IN (?)
+            GROUP BY gr.escola_id`,
+          [idsEscolas]
+        );
+        for (const s of slotsAgg || []) {
+          mapaSlotsPorEscola.set(Number(s.escola_id), Number(s.qtd_aulas_alocadas || 0));
+        }
+      } catch {
+        // Ignora silenciosamente se grade_slot ainda não existir no ambiente
+      }
+    }
+
     const [faturasRows] = await db.query(`
       SELECT f.id, f.escola_id, e.nome AS escola_nome, f.plano_codigo, f.nome_plano,
-             f.qtd_turmas_momento, f.sacado_nome, f.sacado_cpf_cnpj, f.valor_total,
+             f.qtd_turmas_momento, f.sacado_nome, f.sacado_cpf_cnpj, f.sacado_telefone, f.valor_total,
              DATE_FORMAT(f.data_vencimento, '%Y-%m-%d') AS data_vencimento,
              DATE_FORMAT(f.data_pagamento, '%d/%m/%Y %H:%i') AS pago_em,
              f.status, f.gateway_charge_id, f.invoice_url
@@ -573,6 +617,13 @@ router.get("/horarios-resumo", async (req, res) => {
        LIMIT 100
     `);
 
+    const mapaFaturaPendente = new Map();
+    for (const f of faturasRows || []) {
+      if (f.status === "PENDENTE") {
+        mapaFaturaPendente.set(Number(f.escola_id), (mapaFaturaPendente.get(Number(f.escola_id)) || 0) + 1);
+      }
+    }
+
     const [[recRow]] = await db.query(`
       SELECT COALESCE(SUM(CASE WHEN status = 'PAGO' THEN valor_total ELSE 0 END), 0) AS receita_total
         FROM faturas_escola_saas
@@ -581,14 +632,51 @@ router.get("/horarios-resumo", async (req, res) => {
     let arrAtivo = 0;
     let escolasPagantes = 0;
     let escolasTrial = 0;
-    for (const r of escolasRows || []) {
-      if (r.status_assinatura === "ATIVA" && !Number(r.cortesia_ceo)) {
-        arrAtivo += Number(r.valor_contratado || 0);
+    let leadsQuentes = 0;
+    let trialsExpirados = 0;
+
+    const listaPlanos = precificacao?.planos || [];
+    const escolasEnriquecidas = (escolasRows || []).map((r) => {
+      const escolaIdNum = Number(r.escola_id);
+      const qtdTurmas = Number(r.qtd_turmas || 0);
+      const qtdAulasAlocadas = mapaSlotsPorEscola.get(escolaIdNum) || 0;
+      const faturasPendentes = mapaFaturaPendente.get(escolaIdNum) || 0;
+      const planoSugerido = enquadrarPlanoPorTurmas(listaPlanos, Math.max(1, qtdTurmas));
+      const valorSugerido = Number(planoSugerido?.valor_anual || r.valor_contratado || 590);
+      const descPct = Math.min(Math.max(Number(r.desconto_percentual_custom || 0), 0), 90);
+      const valorComDesconto = Number(Math.max(5, valorSugerido - (valorSugerido * descPct) / 100).toFixed(2));
+
+      const isCortesia = Boolean(Number(r.cortesia_ceo));
+      const isPagante = r.status_assinatura === "ATIVA" && !isCortesia;
+      const isTrialLike = !isCortesia && (r.status_assinatura === "TRIAL" || r.status_assinatura === "AGUARDANDO_PAGAMENTO");
+      const isTrialExpirado = Boolean(Number(r.trial_expirado));
+
+      if (isPagante) {
+        arrAtivo += Number(r.valor_contratado || valorSugerido || 0);
         escolasPagantes++;
-      } else if (r.status_assinatura === "TRIAL" || r.status_assinatura === "AGUARDANDO_PAGAMENTO") {
-        escolasTrial++;
+      } else if (isTrialLike) {
+        if (isTrialExpirado) {
+          trialsExpirados++;
+        } else {
+          escolasTrial++;
+        }
+        if (qtdAulasAlocadas > 0 || faturasPendentes > 0) {
+          leadsQuentes++;
+        }
       }
-    }
+
+      return {
+        ...r,
+        qtd_turmas: qtdTurmas,
+        qtd_professores: Number(r.qtd_professores || 0),
+        qtd_aulas_alocadas: qtdAulasAlocadas,
+        faturas_pendentes: faturasPendentes,
+        plano_sugerido_codigo: planoSugerido?.codigo || r.plano_codigo || "FAIXA_P",
+        plano_sugerido_nome: planoSugerido?.nome_plano || "Plano Porte P",
+        valor_sugerido_anual: valorSugerido,
+        valor_liquido_sugerido: valorComDesconto,
+      };
+    });
 
     return res.json({
       ok: true,
@@ -598,10 +686,12 @@ router.get("/horarios-resumo", async (req, res) => {
         receita_liquidada: Number(recRow?.receita_total || 0),
         escolas_pagantes: escolasPagantes,
         escolas_trial: escolasTrial,
-        total_escolas_horarios: (escolasRows || []).length,
+        leads_quentes: leadsQuentes,
+        trials_expirados: trialsExpirados,
+        total_escolas_horarios: escolasEnriquecidas.length,
       },
       precificacao,
-      escolas: escolasRows || [],
+      escolas: escolasEnriquecidas,
       faturas: faturasRows || [],
     });
   } catch (err) {
@@ -631,8 +721,8 @@ router.put("/horarios-planos", async (req, res) => {
         [
           p.nome_plano || null,
           p.max_turmas ? Number(p.max_turmas) : null,
-          Math.max(1, Number(p.valor_ancora || 990)),
-          Math.max(5, Number(p.valor_anual || 690)),
+          Math.max(1, Number(p.valor_ancora || 1190)),
+          Math.max(5, Number(p.valor_anual || 590)),
           lote_fundador_ativo ? 1 : 0,
           String(lote_fundador_badge || "SAFRA 2027 • CONDIÇÃO DE LANÇAMENTO").slice(0, 90),
           req.user?.email || "ceo",
@@ -694,6 +784,72 @@ router.post("/horarios-escolas/:escolaId/cortesia", async (req, res) => {
   } catch (err) {
     console.error("[PLATAFORMA_FATURAMENTO][CORTESIA_HORARIOS] Erro:", err);
     return res.status(500).json({ ok: false, message: "Erro ao atualizar cortesia." });
+  }
+});
+
+router.post("/horarios-escolas/:escolaId/desconto", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  const descPct = Number(req.body?.desconto_percentual ?? 0);
+  if (!escolaId || Number.isNaN(descPct) || descPct < 0 || descPct > 50) {
+    return res.status(400).json({
+      ok: false,
+      message: "Informe um percentual de desconto comercial válido entre 0% e 50%.",
+    });
+  }
+  try {
+    await ensureEscolaHorariosSchema(db);
+    await db.query(
+      `INSERT INTO assinaturas_escola_saas
+        (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, desconto_percentual_custom, trial_expira_em)
+       VALUES (?, 'FAIXA_P', 12, 590.00, 'TRIAL', 'MANUAL_CEO', ?, DATE_ADD(NOW(), INTERVAL 7 DAY))
+       ON DUPLICATE KEY UPDATE
+         desconto_percentual_custom = VALUES(desconto_percentual_custom)`,
+      [escolaId, Number(descPct.toFixed(2))]
+    );
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.desconto_custom", "escolas", escolaId, {
+      desconto_percentual: Number(descPct.toFixed(2)),
+    });
+    return res.json({
+      ok: true,
+      message:
+        descPct > 0
+          ? `Desconto comercial de ${descPct}% aplicado para fechamento da escola!`
+          : "Desconto comercial removido (tabela padrão restaurada).",
+    });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][DESCONTO_HORARIOS] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao aplicar desconto comercial." });
+  }
+});
+
+router.post("/horarios-escolas/:escolaId/estender-trial", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  const dias = Math.min(Math.max(Number(req.body?.dias || 3), 1), 15);
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "Escola inválida." });
+  }
+  try {
+    await ensureEscolaHorariosSchema(db);
+    await db.query(
+      `INSERT INTO assinaturas_escola_saas
+        (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, trial_expira_em)
+       VALUES (?, 'FAIXA_P', 12, 590.00, 'TRIAL', 'MANUAL_CEO', DATE_ADD(NOW(), INTERVAL ? DAY))
+       ON DUPLICATE KEY UPDATE
+         trial_expira_em = DATE_ADD(GREATEST(COALESCE(trial_expira_em, NOW()), NOW()), INTERVAL ? DAY)`,
+      [escolaId, dias, dias]
+    );
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.estender_trial", "escolas", escolaId, { dias });
+    return res.json({
+      ok: true,
+      message: `Prazo de degustação blindada prorrogado por +${dias} dia(s) sem abrir mão do bloqueio de PDFs!`,
+    });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][ESTENDER_TRIAL] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao prorrogar prazo de degustação." });
   }
 });
 
