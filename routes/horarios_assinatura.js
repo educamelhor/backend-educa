@@ -391,7 +391,7 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
       await conn.query(
         `INSERT INTO assinaturas_escola_saas
           (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, trial_expira_em)
-         VALUES (?, 'FAIXA_P', 12, 690.00, 'TRIAL', 'TRIAL_AUTO', DATE_ADD(NOW(), INTERVAL 7 DAY))`,
+         VALUES (?, 'FAIXA_P', 12, 590.00, 'TRIAL', 'TRIAL_AUTO', DATE_ADD(NOW(), INTERVAL 7 DAY))`,
         [escolaId]
       );
 
@@ -622,7 +622,7 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
     );
 
     const descPct = Math.min(Math.max(Number(assAtual?.desconto_percentual_custom || 0), 0), 90);
-    const valorBase = Number(planoSolicitado.valor_anual || 690);
+    const valorBase = Number(planoSolicitado.valor_anual || 590);
     const valorDesconto = Number(((valorBase * descPct) / 100).toFixed(2));
     const valorTotal = Math.max(5, Number((valorBase - valorDesconto).toFixed(2)));
 

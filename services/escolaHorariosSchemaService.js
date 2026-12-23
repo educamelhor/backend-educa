@@ -58,7 +58,7 @@ export const PLANOS_DEFAULT_HORARIOS_ANUAL = [
     max_turmas: 12,
     dias_cobertura: 365,
     valor_ancora: 1190.0,
-    valor_anual: 690.0,
+    valor_anual: 590.0,
     destaque: 0,
     ordem: 1,
   },
@@ -70,7 +70,7 @@ export const PLANOS_DEFAULT_HORARIOS_ANUAL = [
     max_turmas: 30,
     dias_cobertura: 365,
     valor_ancora: 1890.0,
-    valor_anual: 1190.0,
+    valor_anual: 990.0,
     destaque: 1,
     ordem: 2,
   },
@@ -82,7 +82,7 @@ export const PLANOS_DEFAULT_HORARIOS_ANUAL = [
     max_turmas: 60,
     dias_cobertura: 365,
     valor_ancora: 2690.0,
-    valor_anual: 1790.0,
+    valor_anual: 1590.0,
     destaque: 0,
     ordem: 3,
   },
@@ -191,7 +191,7 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
         max_turmas                 INT NOT NULL DEFAULT 12,
         dias_cobertura             INT NOT NULL DEFAULT 365,
         valor_ancora               DECIMAL(10,2) NOT NULL DEFAULT 1190.00,
-        valor_anual                DECIMAL(10,2) NOT NULL DEFAULT 690.00,
+        valor_anual                DECIMAL(10,2) NOT NULL DEFAULT 590.00,
         destaque                   TINYINT(1) NOT NULL DEFAULT 0,
         ordem                      INT NOT NULL DEFAULT 1,
         lote_fundador_ativo        TINYINT(1) NOT NULL DEFAULT 1,
@@ -226,6 +226,32 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
           ]
         );
       }
+    } else {
+      // Migração idempotente única: atualiza o seed inicial (690/1190/1790) para a Tabela Oficial de Lançamento Opção A (590/990/1590/2490)
+      const [[seedLegado]] = await dbConn.query(
+        `SELECT COUNT(*) AS total
+           FROM config_planos_horarios
+          WHERE (codigo = 'FAIXA_P' AND valor_anual = 690.00)
+             OR (codigo = 'FAIXA_M' AND valor_anual = 1190.00)
+             OR (codigo = 'FAIXA_G' AND valor_anual = 1790.00)`
+      );
+      if (Number(seedLegado?.total || 0) === 3) {
+        await dbConn.query(
+          `UPDATE config_planos_horarios
+              SET valor_ancora = 1190.00, valor_anual = 590.00, updated_by = 'lote_lancamento_2027_opcao_a'
+            WHERE codigo = 'FAIXA_P' AND valor_anual = 690.00`
+        );
+        await dbConn.query(
+          `UPDATE config_planos_horarios
+              SET valor_ancora = 1890.00, valor_anual = 990.00, updated_by = 'lote_lancamento_2027_opcao_a'
+            WHERE codigo = 'FAIXA_M' AND valor_anual = 1190.00`
+        );
+        await dbConn.query(
+          `UPDATE config_planos_horarios
+              SET valor_ancora = 2690.00, valor_anual = 1590.00, updated_by = 'lote_lancamento_2027_opcao_a'
+            WHERE codigo = 'FAIXA_G' AND valor_anual = 1790.00`
+        );
+      }
     }
 
     // 7) Assinatura SaaS da Unidade Escolar (Módulo Horários Standalone)
@@ -235,7 +261,7 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
         escola_id                  INT NOT NULL,
         plano_codigo               VARCHAR(30) NOT NULL DEFAULT 'FAIXA_P',
         limite_turmas              INT NOT NULL DEFAULT 12,
-        valor_contratado           DECIMAL(10,2) NOT NULL DEFAULT 690.00,
+        valor_contratado           DECIMAL(10,2) NOT NULL DEFAULT 590.00,
         status_assinatura          ENUM('TRIAL', 'AGUARDANDO_PAGAMENTO', 'ATIVA', 'VENCIDA_BLOQUEADA', 'CANCELADA') NOT NULL DEFAULT 'TRIAL',
         origem_ativacao            ENUM('TRIAL_AUTO', 'CHECKOUT_ASAAS', 'CORTESIA_CEO', 'MANUAL_CEO') NOT NULL DEFAULT 'TRIAL_AUTO',
         asaas_customer_id          VARCHAR(80) DEFAULT NULL,
