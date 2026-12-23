@@ -1171,33 +1171,66 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
       });
     }
 
-    // 6) Auto-dimensionamento de vagas restantes + Pré-Modulação Automática 100% pronta para Gerar Horário em 90s!
+    // 6) Auto-dimensionamento sem colisão de nomes + Pré-Modulação Automática com folga matemática (fecha 100% na 1ª tentativa!)
     let modulacoesAplicadas = 0;
     if (autoModular && demandasTurmaDisc.length > 0) {
+      // Limpa modulação anterior das turmas deste Setup Rápido para evitar sobras/sobrecarga ao rodar o assistente novamente
+      const turmaIdsAlvo = [...new Set(demandasTurmaDisc.map((d) => Number(d.turmaId)).filter((id) => id > 0))];
+      if (turmaIdsAlvo.length > 0) {
+        await conn
+          .query("DELETE FROM modulacao WHERE escola_id = ? AND turma_id IN (?)", [escolaId, turmaIdsAlvo])
+          .catch(() => {});
+      }
+
+      // Garante que todo candidato pré-cadastrado respeite o teto saudável por turno (~70% da grade semanal, máx. 20 aulas)
+      for (const [kPool, listaCand] of poolProfsPorTurnoDisc.entries()) {
+        const turnoKey = kPool.split("|")[0] || "matutino";
+        const slotsSemana = (Number(periodosObj[turnoKey]) || 6) * 5;
+        const tetoSaudavel = Math.max(10, Math.min(20, Math.floor(slotsSemana * 0.7)));
+        for (const c of listaCand) {
+          c.usado = 0;
+          c.capacidade = Math.min(Number(c.capacidade || tetoSaudavel), tetoSaudavel);
+        }
+      }
+
       let autoSeed = 500;
+      const seqPorPool = new Map();
+
       for (const dem of demandasTurmaDisc) {
         const turnoLow = String(dem.turnoLabel || "matutino").trim().toLowerCase();
-        const maxSlotsTurno = (Number(periodosObj[turnoLow]) || 5) * 5;
-        const capDocenteIdeal = Math.max(12, Math.min(20, maxSlotsTurno - 5));
+        const maxSlotsTurno = (Number(periodosObj[turnoLow]) || 6) * 5;
+        const capDocenteIdeal = Math.max(Number(dem.carga) || 5, Math.min(20, Math.floor(maxSlotsTurno * 0.7)));
         const kPool = `${turnoLow}|${dem.discId}`;
         if (!poolProfsPorTurnoDisc.has(kPool)) poolProfsPorTurnoDisc.set(kPool, []);
         const candidatos = poolProfsPorTurnoDisc.get(kPool);
 
-        let escolhido = candidatos.find((c) => c.usado + dem.carga <= Math.max(c.capacidade, capDocenteIdeal));
-        if (!escolhido) {
+        let escolhido = candidatos.find((c) => c.usado + dem.carga <= Math.min(c.capacidade, capDocenteIdeal));
+
+        // Cria ou localiza nova vaga numerada sem colidir com vaga já cheia (ex.: se PROF_MAT_2 já existir e estiver cheia, avança p/ PROF_MAT_3)
+        let tentativasVaga = 0;
+        const sufixoTurno = turnosNorm.length > 1 ? `_${turnoLow.slice(0, 3).toUpperCase()}` : "";
+        while (!escolhido && tentativasVaga < 50) {
+          tentativasVaga++;
           autoSeed++;
-          const numVaga = candidatos.length + 1;
-          const nomeVaga = `PROF_${dem.abrev}_${numVaga}`;
+          const numVaga = (seqPorPool.get(kPool) || 0) + 1;
+          seqPorPool.set(kPool, numVaga);
+
+          const nomeVaga = `PROF_${dem.abrev}${sufixoTurno}_${numVaga}`;
           const apelidoVaga = `P.${dem.abrev}${numVaga}`;
           const novoProfId = await ensureProfRecord({
             nomeP: nomeVaga,
             apelidoP: apelidoVaga,
             turnoP: dem.turnoLabel,
-            aulasP: Math.max(capDocenteIdeal, dem.carga),
+            aulasP: capDocenteIdeal,
             discIdP: dem.discId,
             seedIdx: autoSeed,
           });
-          escolhido = candidatos.find((c) => c.profId === novoProfId) || candidatos[candidatos.length - 1];
+
+          const candCriado = candidatos.find((c) => c.profId === novoProfId);
+          if (candCriado && candCriado.usado + dem.carga <= capDocenteIdeal) {
+            candCriado.capacidade = capDocenteIdeal;
+            escolhido = candCriado;
+          }
         }
 
         if (escolhido) {
@@ -1216,14 +1249,46 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
 
           await conn
             .query(
+              `UPDATE professores SET aulas = ? WHERE id = ? AND escola_id = ?`,
+              [escolhido.usado, escolhido.profId, escolaId]
+            )
+            .catch(() => {});
+
+          await conn
+            .query(
               `UPDATE professor_vinculos
-                  SET aulas = GREATEST(aulas, ?)
+                  SET aulas = ?
                 WHERE escola_id = ? AND professor_id = ? AND disciplina_id = ? AND ano_letivo = ?`,
               [escolhido.usado, escolaId, escolhido.profId, dem.discId, anoLetivo]
             )
             .catch(() => {});
         }
       }
+
+      // Higieniza vagas genéricas órfãs sem nenhuma aula modulada (mantém lista docente e Mosaico A4 100% limpos ao reexecutar o Setup)
+      await conn
+        .query(
+          `DELETE pv FROM professor_vinculos pv
+             JOIN professores p ON p.id = pv.professor_id AND p.escola_id = pv.escola_id
+            WHERE pv.escola_id = ?
+              AND UPPER(p.nome) LIKE 'PROF\\_%'
+              AND NOT EXISTS (
+                SELECT 1 FROM modulacao m WHERE m.escola_id = pv.escola_id AND m.professor_id = p.id
+              )`,
+          [escolaId]
+        )
+        .catch(() => {});
+      await conn
+        .query(
+          `DELETE p FROM professores p
+            WHERE p.escola_id = ?
+              AND UPPER(p.nome) LIKE 'PROF\\_%'
+              AND NOT EXISTS (
+                SELECT 1 FROM modulacao m WHERE m.escola_id = p.escola_id AND m.professor_id = p.id
+              )`,
+          [escolaId]
+        )
+        .catch(() => {});
     }
 
     await conn.commit();
