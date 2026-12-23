@@ -18,7 +18,7 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import pool from "../db.js";
 import asaasEducaService from "../services/asaasEducaService.js";
-import { enviarEmail } from "../services/mailer.js";
+import { enviarEmail, isMailerConfigurado } from "../services/mailer.js";
 import { getPermissoesPorPerfil } from "./rbacMatrix.js";
 import {
   ensureEscolaHorariosSchema,
@@ -218,7 +218,7 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
       console.log(`[HORARIOS_SIGNUP][DEV] Código para ${email}: ${codigo}`);
     }
 
-    if (process.env.MAIL_HOST && process.env.MAIL_USER) {
+    if (isMailerConfigurado()) {
       try {
         await enviarEmail({
           to: email,
@@ -245,6 +245,12 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
           });
         }
       }
+    } else if (isProd) {
+      console.error("[HORARIOS_SIGNUP] Serviço SMTP ausente em produção (SMTP_HOST/SMTP_USER).");
+      return res.status(502).json({
+        ok: false,
+        message: "Serviço de envio de e-mail temporariamente indisponível. Tente novamente em instantes.",
+      });
     }
 
     return res.json({
