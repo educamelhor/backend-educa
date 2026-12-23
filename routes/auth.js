@@ -835,6 +835,76 @@ router.get('/status', async (req, res) => {
 });
 
 /**
+ * Isolamento de Esferas Institucionais no Login Unificado:
+ * - Contas globais da Plataforma CEO (escola_id <= 0 e perfil super_admin/admin_global/admin/ceo/plataforma)
+ *   autenticam exclusivamente em /api/auth-plataforma e jamais podem emitir JWT com scope: "escola".
+ */
+function isContaGlobalPlataforma(usuarioRow) {
+  const perfilNorm = String(usuarioRow?.perfil || "").toLowerCase().trim();
+  const escolaIdNum = Number(usuarioRow?.escola_id || 0);
+  return (PERFIS_SUPER.has(perfilNorm) || perfilNorm === "admin") && escolaIdNum <= 0;
+}
+
+async function buscarEscolasVinculadasUsuario(dbPool, usuarioRow) {
+  const cpfLimpo = String(usuarioRow?.cpf || "").replace(/\D/g, "");
+  const emailLimpo = String(usuarioRow?.email || "").trim().toLowerCase();
+  const celularLimpo = String(usuarioRow?.celular || "").replace(/\D/g, "");
+
+  const [rows] = await dbPool.query(
+    `
+    SELECT DISTINCT
+      u.escola_id AS id,
+      e.nome      AS nome,
+      e.apelido   AS apelido,
+      COALESCE(NULLIF(LOWER(TRIM(e.origem)), ''), 'publica') AS origem,
+      u.perfil    AS perfil,
+      u.id        AS usuario_ctx_id,
+      u.nome      AS usuario_nome
+    FROM usuarios u
+    INNER JOIN escolas e ON e.id = u.escola_id
+    WHERE u.ativo = 1
+      AND u.escola_id IS NOT NULL
+      AND u.escola_id > 0
+      AND (u.senha_hash IS NOT NULL AND u.senha_hash <> '')
+      AND LOWER(COALESCE(u.perfil, '')) NOT IN (
+        'super_admin', 'admin_global', 'admin', 'ceo', 'plataforma',
+        'chefe_regional', 'coordenador_regional', 'servidor_regional', 'contador'
+      )
+      AND (
+        (
+          ? <> ''
+          AND u.cpf IS NOT NULL
+          AND REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), '/', '') = ?
+          AND (
+            (? <> '' AND u.email IS NOT NULL AND LOWER(TRIM(u.email)) = ?)
+            OR
+            (? <> '' AND u.celular IS NOT NULL AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(u.celular,'(',''),')',''),'-',''),' ',''),'+','') = ?)
+          )
+        )
+        OR
+        (? <> '' AND u.email IS NOT NULL AND LOWER(TRIM(u.email)) = ?)
+        OR
+        u.id = ?
+      )
+    ORDER BY COALESCE(NULLIF(TRIM(e.apelido), ''), e.nome) ASC, u.perfil ASC
+    `,
+    [
+      cpfLimpo,
+      cpfLimpo,
+      emailLimpo,
+      emailLimpo,
+      celularLimpo,
+      celularLimpo,
+      emailLimpo,
+      emailLimpo,
+      Number(usuarioRow?.id || 0),
+    ]
+  );
+
+  return Array.isArray(rows) ? rows : [];
+}
+
+/**
  * 1) Login – envia código de confirmação (OTP) OU login escolar (CPF+senha)
  */
 router.post("/login", async (req, res) => {
@@ -882,51 +952,101 @@ router.post("/login", async (req, res) => {
     try { await pool.query("ALTER TABLE usuarios ADD COLUMN cargo_regional VARCHAR(60) DEFAULT NULL"); } catch {}
     await ensureContabilidadeSchema(pool);
 
-    const [[usuario]] = await pool.query(
+    const [candidatosEmail] = await pool.query(
       `
       SELECT *
       FROM usuarios
       WHERE email IS NOT NULL
         AND email <> ''
-        AND LOWER(email) = ?
+        AND LOWER(TRIM(email)) = ?
       ORDER BY
-        CASE
-          WHEN ? = 'cre' AND LOWER(COALESCE(perfil, '')) IN ('chefe_regional', 'coordenador_regional', 'servidor_regional') THEN 0
-          WHEN ? = 'escola' AND LOWER(COALESCE(perfil, '')) NOT IN ('chefe_regional', 'coordenador_regional', 'servidor_regional') THEN 0
-          ELSE 1
-        END ASC,
         (ativo = 1) DESC,
+        (senha_hash IS NOT NULL AND senha_hash <> '') DESC,
         id DESC
-      LIMIT 1
       `,
-      [emailNorm, contextoReq, contextoReq]
+      [emailNorm]
     );
 
-    if (!usuario) return res.status(404).json({ message: "Usuário não encontrado." });
-
-    if (Number(usuario.ativo) !== 1) {
-      return res.status(403).json({ message: "Conta inativa ou aguardando ativação pelo link de convite." });
+    if (!Array.isArray(candidatosEmail) || candidatosEmail.length === 0) {
+      return res.status(404).json({ message: "Usuário não encontrado." });
     }
 
-    // Validação inteligente de esfera (Escola / Contabilidade vs CREs)
+    const isRowPlataforma = (u) => isContaGlobalPlataforma(u);
+    const isRowCre = (u) =>
+      PERFIS_CRE.has(String(u?.perfil || "").toLowerCase().trim()) &&
+      Number(u?.escola_id || 0) <= 0;
+    const isRowContabilidade = (u) =>
+      String(u?.perfil || "").toLowerCase().trim() === "contador";
+    const isRowEscola = (u) =>
+      !isRowPlataforma(u) &&
+      !isRowCre(u) &&
+      !isRowContabilidade(u) &&
+      Number(u?.escola_id || 0) > 0;
+
+    let candidatosEsfera = [];
+    if (contextoReq === "cre") {
+      candidatosEsfera = candidatosEmail.filter(isRowCre);
+      if (candidatosEsfera.length === 0) {
+        if (candidatosEmail.some(isRowContabilidade)) {
+          return res.status(403).json({
+            message:
+              "Este e-mail pertence a um Escritório de Contabilidade. Selecione o card ESCOLA para entrar na Carteira Contábil.",
+          });
+        }
+        if (candidatosEmail.some(isRowEscola)) {
+          return res.status(403).json({
+            message: "Este e-mail pertence a uma Unidade Escolar. Selecione a aba ESCOLA para entrar.",
+          });
+        }
+        if (candidatosEmail.some(isRowPlataforma)) {
+          return res.status(403).json({
+            message: "Este e-mail é exclusivo da Plataforma Executiva. Selecione o card CEO para entrar.",
+          });
+        }
+        return res.status(403).json({
+          message: "Este e-mail não possui vínculo com uma Coordenação Regional.",
+        });
+      }
+    } else {
+      // Esfera ESCOLA (inclui Unidades Escolares e Escritórios de Contabilidade, excluindo sentinela global CEO e CRE)
+      candidatosEsfera = candidatosEmail.filter((u) => isRowEscola(u) || isRowContabilidade(u));
+      if (candidatosEsfera.length === 0) {
+        if (candidatosEmail.some(isRowCre)) {
+          return res.status(403).json({
+            message: "Este e-mail pertence a uma Coordenação Regional. Selecione a aba CREs para entrar.",
+          });
+        }
+        if (candidatosEmail.some(isRowPlataforma)) {
+          return res.status(403).json({
+            message:
+              "Este e-mail é exclusivo da Plataforma Executiva. Selecione o card CEO na tela de login para entrar.",
+          });
+        }
+        return res.status(403).json({
+          message: "Nenhuma unidade escolar ativa vinculada a este e-mail.",
+        });
+      }
+    }
+
+    const candidatosAtivos = candidatosEsfera.filter((u) => Number(u.ativo) === 1);
+    if (candidatosAtivos.length === 0) {
+      return res.status(403).json({
+        message: "Conta inativa ou aguardando ativação pelo link de convite.",
+      });
+    }
+
+    let usuario = null;
+    for (const cand of candidatosAtivos) {
+      if (cand.senha_hash && (await bcrypt.compare(senha, cand.senha_hash))) {
+        usuario = cand;
+        break;
+      }
+    }
+    if (!usuario) return res.status(401).json({ message: "Senha incorreta." });
+
     const perfilUsuarioNorm = String(usuario.perfil || "").toLowerCase().trim();
     const isChefeCre = PERFIS_CRE.has(perfilUsuarioNorm);
     const isContador = perfilUsuarioNorm === "contador";
-    if (contextoReq === "cre" && !isChefeCre) {
-      return res.status(403).json({
-        message: isContador
-          ? "Este e-mail pertence a um Escritório de Contabilidade. Selecione o card ESCOLA para entrar na Carteira Contábil."
-          : "Este e-mail pertence a uma Unidade Escolar. Selecione a aba ESCOLA para entrar.",
-      });
-    }
-    if (contextoReq === "escola" && isChefeCre && Number(usuario.escola_id || 0) === 0) {
-      return res.status(403).json({
-        message: "Este e-mail pertence a uma Coordenação Regional. Selecione a aba CREs para entrar.",
-      });
-    }
-
-    const senhaOk = await bcrypt.compare(senha, usuario.senha_hash);
-    if (!senhaOk) return res.status(401).json({ message: "Senha incorreta." });
 
     await ensureEscolaHorariosSchema(pool);
 
@@ -981,10 +1101,14 @@ router.post("/login", async (req, res) => {
          FROM dispositivos_confiados dc
          JOIN usuarios u2 ON u2.id = dc.usuario_id
          WHERE dc.token_hash = ?
-           AND REPLACE(REPLACE(REPLACE(u2.cpf,'.',''),'-',''),'/','') = ?
            AND dc.expira_em > NOW()
+           AND (
+             u2.id = ?
+             OR (? <> '' AND u2.cpf IS NOT NULL AND REPLACE(REPLACE(REPLACE(u2.cpf,'.',''),'-',''),'/','') = ?)
+             OR (? <> '' AND u2.email IS NOT NULL AND LOWER(TRIM(u2.email)) = ?)
+           )
          LIMIT 1`,
-        [deviceHash, cpfBase]
+        [deviceHash, usuario.id, cpfBase, cpfBase, emailNorm, emailNorm]
       );
 
       if (dispositivo?.id) {
@@ -1041,49 +1165,34 @@ router.post("/login", async (req, res) => {
           });
         }
 
-        // Descobre contextos escolares do usuário (exclui escola_id = 0 de CRE)
-        const cpfLimpo = String(usuario.cpf || "").replace(/\D/g, "");
-        const [escolasVinculadas] = await pool.query(
-          `SELECT DISTINCT
-             u.escola_id AS id,
-             e.nome      AS nome,
-             e.apelido   AS apelido,
-             COALESCE(NULLIF(LOWER(TRIM(e.origem)), ''), 'publica') AS origem,
-             u.perfil    AS perfil,
-             u.id        AS usuario_ctx_id
-           FROM usuarios u
-           LEFT JOIN escolas e ON e.id = u.escola_id
-           WHERE REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), '/', '') = ?
-             AND u.ativo = 1
-             AND u.escola_id IS NOT NULL
-             AND u.escola_id > 0
-             AND (u.senha_hash IS NOT NULL AND u.senha_hash <> '')
-             AND (
-               (u.email IS NOT NULL AND u.email <> '' AND u.email = ?)
-               OR
-               (u.celular IS NOT NULL AND u.celular <> '' AND u.celular = ?)
-             )
-           ORDER BY e.nome ASC, u.perfil ASC`,
-          [cpfLimpo, usuario.email || "", usuario.celular || ""]
-        );
+        // Descobre contextos escolares ativos do usuário (exclui sentinela global CEO, CRE e Contabilidade)
+        const escolasVinculadas = await buscarEscolasVinculadasUsuario(pool, usuario);
 
         // Multi-escola: ainda precisa escolher o contexto (frontend mostrará seleção de escola)
         if (Array.isArray(escolasVinculadas) && escolasVinculadas.length > 1) {
           return res.json({
             dispositivo_confiado: true,
             multi_escola: true,
-            nome: usuario.nome || "Usuário",
-            perfil: usuario.perfil || "aluno",
+            nome: escolasVinculadas[0]?.usuario_nome || usuario.nome || "Usuário",
+            perfil: escolasVinculadas[0]?.perfil || usuario.perfil || "aluno",
             escolas: escolasVinculadas,
             usuarioId: usuario.id,
           });
         }
 
-        // Contexto único → emite JWT direto
+        // Contexto único → exige escola válida (Fail-Closed contra sessão órfã/CEO no portal escolar)
         const ctx0 = escolasVinculadas?.[0] || null;
-        const usuarioIdFinal = ctx0?.usuario_ctx_id ?? usuario.id;
-        const escolaIdFinal  = ctx0?.id ?? usuario.escola_id ?? null;
-        const perfilFinal    = ctx0?.perfil ?? usuario.perfil ?? "aluno";
+        if (!ctx0 || !(Number(ctx0.id) > 0)) {
+          return res.status(403).json({
+            message: isContaGlobalPlataforma(usuario)
+              ? "Esta conta pertence à Plataforma Executiva. Selecione o card CEO na tela de login."
+              : "Nenhuma unidade escolar ativa foi localizada para esta conta.",
+          });
+        }
+        const usuarioIdFinal = ctx0.usuario_ctx_id;
+        const escolaIdFinal  = Number(ctx0.id);
+        const perfilFinal    = ctx0.perfil || usuario.perfil || "aluno";
+        const nomeUsuarioDevice = ctx0.usuario_nome || usuario.nome || "Usuário";
 
         let nomeInstituicaoDevice = null;
         if (Number(escolaIdFinal) > 0) {
@@ -1166,7 +1275,7 @@ router.post("/login", async (req, res) => {
           ok: true,
           dispositivo_confiado: true,
           token,
-          nome: usuario.nome || "Usuário",
+          nome: nomeUsuarioDevice,
           cpf: cpfLoginLimpo,
           foto_url: fotoUrl,
           escola_id: escolaIdFinal,
@@ -1382,52 +1491,59 @@ router.post("/confirmar", async (req, res) => {
       });
     }
 
-    const cpfLimpo = String(usuarioBase.cpf || "").replace(/\D/g, "");
+    // ── Bloqueio Fail-Closed: conta sentinela da Plataforma CEO jamais autentica no escopo escolar ──
+    if (isContaGlobalPlataforma(usuarioBase)) {
+      const escolasDoMesmoEmail = await buscarEscolasVinculadasUsuario(pool, usuarioBase);
+      if (!escolasDoMesmoEmail.length) {
+        return res.status(403).json({
+          message:
+            "Esta conta é exclusiva da Plataforma Executiva. Selecione o card CEO na tela de login para entrar.",
+        });
+      }
+    }
 
-    // 2) Descobre todos os CONTEXTOS escolares ativos para o MESMO CPF (exclui escola_id = 0 de CRE)
-    //    Retorna: escola_id + nome + perfil + usuario_ctx_id (id da linha em usuarios)
-    const [escolasVinculadas] = await pool.query(
-      `
-      SELECT DISTINCT
-        u.escola_id AS id,
-        e.nome      AS nome,
-        e.apelido   AS apelido,
-        COALESCE(NULLIF(LOWER(TRIM(e.origem)), ''), 'publica') AS origem,
-        u.perfil    AS perfil,
-        u.id        AS usuario_ctx_id
-      FROM usuarios u
-      LEFT JOIN escolas e ON e.id = u.escola_id
-      WHERE REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), '/', '') = ?
-        AND u.ativo = 1
-        AND u.escola_id IS NOT NULL
-        AND u.escola_id > 0
-        AND (u.senha_hash IS NOT NULL AND u.senha_hash <> '')
-        AND (
-          (u.email IS NOT NULL AND u.email <> '' AND u.email = ?)
-          OR
-          (u.celular IS NOT NULL AND u.celular <> '' AND u.celular = ?)
-        )
-      ORDER BY e.nome ASC, u.perfil ASC
-      `,
-      [cpfLimpo, usuarioBase.email || "", usuarioBase.celular || ""]
-    );
+    // 2) Descobre todos os CONTEXTOS escolares ativos do usuário (por e-mail autenticado ou CPF, excluindo CEO/CRE/Contador)
+    const escolasVinculadas = await buscarEscolasVinculadasUsuario(pool, usuarioBase);
 
     // 3) Se houver mais de uma escola, NÃO emite token ainda — força escolha de contexto no frontend
     if (Array.isArray(escolasVinculadas) && escolasVinculadas.length > 1) {
+      let deviceTokenMulti = null;
+      if (confiar_dispositivo) {
+        const rawToken = randomBytes(32).toString("hex");
+        const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+        try {
+          await pool.query(
+            `INSERT INTO dispositivos_confiados (usuario_id, token_hash, descricao, expira_em)
+             VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL 90 DAY))`,
+            [escolasVinculadas[0].usuario_ctx_id || usuarioBase.id, tokenHash, userAgent]
+          );
+          deviceTokenMulti = rawToken;
+        } catch (e) {
+          console.error("[AUTH/confirmar][MULTI] Falha ao registrar dispositivo confiado:", e.message);
+        }
+      }
+
       return res.json({
         multi_escola: true,
-        nome: usuarioBase.nome || "Usuário",
-        perfil: usuarioBase.perfil || "aluno",
-        escolas: escolasVinculadas, // [{id, nome}, ...]
+        nome: escolasVinculadas[0]?.usuario_nome || usuarioBase.nome || "Usuário",
+        perfil: escolasVinculadas[0]?.perfil || usuarioBase.perfil || "aluno",
+        escolas: escolasVinculadas,
+        ...(deviceTokenMulti ? { device_token: deviceTokenMulti } : {}),
       });
     }
 
-    // 4) Caso padrão: 1 contexto — emite token usando a linha correta em `usuarios`
+    // 4) Caso padrão: 1 contexto — exige escola válida (Fail-Closed) e emite token usando a linha escolar correta
     const ctx0 = escolasVinculadas?.[0] || null;
+    if (!ctx0 || !(Number(ctx0.id) > 0)) {
+      return res.status(403).json({
+        message: "Nenhuma unidade escolar ativa foi localizada para esta conta.",
+      });
+    }
 
-    const usuarioIdFinal = ctx0?.usuario_ctx_id ?? usuarioBase.id;
-    const escolaIdFinal = ctx0?.id ?? usuarioBase.escola_id ?? null;
-    const perfilFinal = ctx0?.perfil ?? usuarioBase.perfil ?? "aluno";
+    const usuarioIdFinal = ctx0.usuario_ctx_id;
+    const escolaIdFinal = Number(ctx0.id);
+    const perfilFinal = ctx0.perfil || usuarioBase.perfil || "aluno";
+    const nomeUsuarioOtp = ctx0.usuario_nome || usuarioBase.nome || "Usuário";
 
     let nomeInstituicaoOtp = null;
     if (Number(escolaIdFinal) > 0) {
@@ -1525,7 +1641,7 @@ router.post("/confirmar", async (req, res) => {
 
       return res.json({
         token,
-        nome: usuarioBase.nome || "Usuário",
+        nome: nomeUsuarioOtp,
         cpf: cpfLoginLimpo,
         foto_url: fotoUrlLogin,
         escola_id: escolaIdFinal,
@@ -2343,19 +2459,28 @@ router.post("/confirmar-escola", async (req, res) => {
     }
 
     const cpfBaseNorm = String(usuarioBase.cpf || "").replace(/\D/g, "");
+    const emailBaseNorm = String(usuarioBase.email || "").trim().toLowerCase();
     const [[usuarioEscola]] = await pool.query(
       `
-      SELECT u.id, u.escola_id, u.perfil, e.apelido AS nome_escola
+      SELECT u.id, u.nome, u.cpf, u.escola_id, u.perfil, COALESCE(NULLIF(TRIM(e.apelido), ''), e.nome) AS nome_escola
       FROM usuarios u
-      LEFT JOIN escolas e ON e.id = u.escola_id
+      INNER JOIN escolas e ON e.id = u.escola_id
       WHERE u.id = ?
-        AND REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), '/', '') = ?
         AND u.ativo = 1
         AND u.escola_id = ?
         AND (u.senha_hash IS NOT NULL AND u.senha_hash <> '')
+        AND LOWER(COALESCE(u.perfil, '')) NOT IN (
+          'super_admin', 'admin_global', 'admin', 'ceo', 'plataforma',
+          'chefe_regional', 'coordenador_regional', 'servidor_regional', 'contador'
+        )
+        AND (
+          (? <> '' AND u.cpf IS NOT NULL AND REPLACE(REPLACE(REPLACE(u.cpf, '.', ''), '-', ''), '/', '') = ?)
+          OR
+          (? <> '' AND u.email IS NOT NULL AND LOWER(TRIM(u.email)) = ?)
+        )
       LIMIT 1
       `,
-      [ctxId, cpfBaseNorm, escolaId]
+      [ctxId, escolaId, cpfBaseNorm, cpfBaseNorm, emailBaseNorm, emailBaseNorm]
     );
 
     if (!usuarioEscola) {
@@ -2403,7 +2528,7 @@ router.post("/confirmar-escola", async (req, res) => {
     );
 
     const fotoUrlEscola = await buscarFotoUsuario(usuarioEscola.id, usuarioEscola.escola_id);
-    const cpfEscolaLimpo = String(usuarioBase.cpf || "").replace(/\D/g, "");
+    const cpfEscolaLimpo = String(usuarioEscola.cpf || usuarioBase.cpf || "").replace(/\D/g, "");
 
     // Buscar módulos ativos + tipo da escola
     const modulos_ativos_ce = await resolveModulosAtivos(pool, usuarioEscola.escola_id, usuarioEscola.perfil);
@@ -2411,7 +2536,7 @@ router.post("/confirmar-escola", async (req, res) => {
 
     return res.json({
       token,
-      nome: usuarioBase.nome || "Usuário",
+      nome: usuarioEscola.nome || usuarioBase.nome || "Usuário",
       cpf: cpfEscolaLimpo,
       foto_url: fotoUrlEscola,
       escola_id: usuarioEscola.escola_id,
@@ -2496,7 +2621,7 @@ router.get('/modulos', async (req, res) => {
 
     let payload;
     try {
-      payload = jwt.verify(token, process.env.JWT_SECRET || 'segredo_jwt_educamelhor');
+      payload = jwt.verify(token, getJwtSecret());
     } catch {
       return res.json({ ok: false, modulos_ativos: [] });
     }

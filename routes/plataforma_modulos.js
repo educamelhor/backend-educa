@@ -48,7 +48,7 @@ const MODULOS_VALIDOS = new Set([
   'biblioteca.concurso', 'biblioteca.metadados',
   // Professores
   'professores', 'professores.planos', 'professores.avaliacoes', 'professores.chamada',
-  'professores.conteudos', 'professores.provas', 'professores.boletim',
+  'professores.horario', 'professores.conteudos', 'professores.provas', 'professores.boletim',
   'professores.conselho', 'professores.sala_recurso',
   // Monitoramento
   'monitoramento', 'monitoramento.painel', 'monitoramento.alertas',
@@ -131,7 +131,7 @@ const BIBLIOTECA_ALL = [
 ];
 const PROFESSORES_ALL = [
   'professores', 'professores.planos', 'professores.avaliacoes', 'professores.chamada',
-  'professores.conteudos', 'professores.provas', 'professores.conselho',
+  'professores.horario', 'professores.conteudos', 'professores.provas', 'professores.conselho',
   'professores.boletim', 'professores.sala_recurso',
 ];
 const MONITORAMENTO_ALL = [
