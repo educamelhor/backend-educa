@@ -16,7 +16,18 @@
 //   4. Leitura consolidada de objetivos em conteudos_objetivos_escola (+ seedf_conteudos)
 //      e conteudos_plano_itens, tolerando variações de grafia de série ("3° ANO",
 //      "3º ANO", "3ª SÉRIE") e IDs de disciplinas mescladas/homônimas.
+//   5. Catálogo Curricular Oficial Congelado v3.0:
+//      - Para as 13 disciplinas oficiais (disciplinas.curriculo_slug_oficial IS NOT NULL),
+//        lê diretamente de curriculo_oficial_capitulos (mobile_item_json).
+//      - Fallback em conteudos_objetivos_escola apenas para Eletivas/IFAs/Parte Diversificada
+//        (curriculo_slug_oficial IS NULL).
 // ============================================================================
+
+import {
+  buscarObjetivosMobileCurriculoOficial,
+  normalizarSerieCodigoOficial,
+  resolverCurriculoSlugOficialPorNome,
+} from "./curriculoOficialHelper.js";
 
 function normTxt(s) {
   return String(s || "")
@@ -281,6 +292,7 @@ export async function resolverContextoConteudosAluno(db, req, alunoId, anoLetivo
     escolaId,
     turmaId,
     turmaNome,
+    turmaNomeOficial: oficialUpper,
     serie,
     etapa: etapaResolvida,
     isEnsinoMedio,
@@ -395,24 +407,34 @@ export async function handleGetConteudosDisciplinas(db, req, res) {
           : ctx.semestreAtual
         : 1;
 
-    // Catálogo completo de disciplinas da escola (para resolver mesclada_em e metadados)
+    // Catálogo completo de disciplinas da escola (para resolver mesclada_em, curriculo_slug_oficial e metadados)
     let catalogoRows = [];
     try {
       const [rows] = await db.query(
-        `SELECT id, nome, etapa, tipo, modo_oferta, mesclada_em
+        `SELECT id, nome, etapa, tipo, modo_oferta, mesclada_em, curriculo_slug_oficial
            FROM disciplinas
           WHERE escola_id = ?`,
         [ctx.escolaId]
       );
       catalogoRows = rows || [];
     } catch {
-      const [rowsFallback] = await db.query(
-        `SELECT id, nome, etapa, 'REGULAR' AS tipo, 'TURMA' AS modo_oferta, NULL AS mesclada_em
-           FROM disciplinas
-          WHERE escola_id = ?`,
-        [ctx.escolaId]
-      );
-      catalogoRows = rowsFallback || [];
+      try {
+        const [rowsMid] = await db.query(
+          `SELECT id, nome, etapa, tipo, modo_oferta, mesclada_em, NULL AS curriculo_slug_oficial
+             FROM disciplinas
+            WHERE escola_id = ?`,
+          [ctx.escolaId]
+        );
+        catalogoRows = rowsMid || [];
+      } catch {
+        const [rowsFallback] = await db.query(
+          `SELECT id, nome, etapa, 'REGULAR' AS tipo, 'TURMA' AS modo_oferta, NULL AS mesclada_em, NULL AS curriculo_slug_oficial
+             FROM disciplinas
+            WHERE escola_id = ?`,
+          [ctx.escolaId]
+        );
+        catalogoRows = rowsFallback || [];
+      }
     }
 
     const discById = new Map(catalogoRows.map((d) => [Number(d.id), d]));
@@ -647,7 +669,7 @@ export async function handleGetConteudosDisciplinas(db, req, res) {
       const candidato = {
         id: Number(d.id),
         nome: String(d.nome).trim(),
-        temConteudo: idsComConteudo.has(Number(d.id)),
+        temConteudo: Boolean(d.curriculo_slug_oficial) || idsComConteudo.has(Number(d.id)),
         canonica: !d.mesclada_em,
       };
 
@@ -832,29 +854,59 @@ export async function handleGetConteudos(db, req, res) {
     let discRows = [];
     try {
       const [rows] = await db.query(
-        `SELECT id, nome, tipo, modo_oferta, mesclada_em
+        `SELECT id, nome, tipo, modo_oferta, mesclada_em, curriculo_slug_oficial
            FROM disciplinas
           WHERE escola_id = ?`,
         [ctx.escolaId]
       );
       discRows = rows || [];
     } catch {
-      const [rowsFb] = await db.query(
-        `SELECT id, nome, 'REGULAR' AS tipo, 'TURMA' AS modo_oferta, NULL AS mesclada_em
-           FROM disciplinas
-          WHERE escola_id = ?`,
-        [ctx.escolaId]
-      );
-      discRows = rowsFb || [];
+      try {
+        const [rowsMid] = await db.query(
+          `SELECT id, nome, tipo, modo_oferta, mesclada_em, NULL AS curriculo_slug_oficial
+             FROM disciplinas
+            WHERE escola_id = ?`,
+          [ctx.escolaId]
+        );
+        discRows = rowsMid || [];
+      } catch {
+        const [rowsFb] = await db.query(
+          `SELECT id, nome, 'REGULAR' AS tipo, 'TURMA' AS modo_oferta, NULL AS mesclada_em, NULL AS curriculo_slug_oficial
+             FROM disciplinas
+            WHERE escola_id = ?`,
+          [ctx.escolaId]
+        );
+        discRows = rowsFb || [];
+      }
     }
 
-    const alvo = discRows.find((d) => Number(d.id) === disciplinaId);
+    const discById = new Map(discRows.map((d) => [Number(d.id), d]));
+    const alvo = discById.get(disciplinaId) || null;
     const idsEquivalentes = new Set([disciplinaId]);
     let isDisciplinaMultisserieAgrupamento = false;
+    let slugOficialResolvido = null;
 
     if (alvo) {
       isDisciplinaMultisserieAgrupamento = !isDisciplinaRegularDaTurma(alvo);
-      const rootId = alvo.mesclada_em ? Number(alvo.mesclada_em) : Number(alvo.id);
+      // Segue cadeia de mesclagem para resolver a disciplina canônica da escola
+      let canonica = alvo;
+      const visitados = new Set();
+      while (canonica?.mesclada_em && !visitados.has(Number(canonica.id))) {
+        visitados.add(Number(canonica.id));
+        const pai = discById.get(Number(canonica.mesclada_em));
+        if (!pai) break;
+        canonica = pai;
+      }
+
+      if (!isDisciplinaMultisserieAgrupamento) {
+        slugOficialResolvido =
+          canonica?.curriculo_slug_oficial ||
+          alvo.curriculo_slug_oficial ||
+          resolverCurriculoSlugOficialPorNome(canonica?.nome || alvo.nome) ||
+          null;
+      }
+
+      const rootId = Number(canonica?.id || alvo.id);
       const chaveNomeAlvo = normNomeDisciplinaKey(alvo.nome);
 
       idsEquivalentes.add(rootId);
@@ -872,6 +924,49 @@ export async function handleGetConteudos(db, req, res) {
       }
     }
 
+    // =========================================================================
+    // FONTE PRINCIPAL — Catálogo Curricular Oficial Congelado v3.0
+    // (13 disciplinas oficiais BNCC/SAEB/ENEM — 6º Ano EF à 3ª Série EM)
+    // =========================================================================
+    if (slugOficialResolvido) {
+      const serieCodigo = normalizarSerieCodigoOficial({
+        serie: ctx.serie,
+        etapa: ctx.etapa,
+        turmaNome: ctx.turmaNome,
+        turmaNomeOficial: ctx.turmaNomeOficial,
+        isEnsinoMedio: ctx.isEnsinoMedio,
+      });
+
+      let objetivosOficiais = [];
+      if (serieCodigo) {
+        try {
+          objetivosOficiais = await buscarObjetivosMobileCurriculoOficial(db, {
+            disciplinaSlug: slugOficialResolvido,
+            serieCodigo,
+            bimestre,
+          });
+        } catch (err) {
+          console.warn("[CONTEUDOS_MOBILE] Aviso curriculo_oficial_capitulos:", err.message);
+        }
+      }
+
+      return res.json({
+        ok: true,
+        ref: {
+          escola_id: ctx.escolaId,
+          turma_id: ctx.turmaId,
+          disciplina_id: disciplinaId,
+          bimestre,
+          ano_letivo: anoLetivo,
+        },
+        objetivos: objetivosOficiais,
+      });
+    }
+
+    // =========================================================================
+    // FALLBACK COMPLEMENTAR — Exclusivo para Eletivas / IFAs / Parte Diversificada
+    // (somente quando curriculo_slug_oficial IS NULL)
+    // =========================================================================
     const listaDiscIds = Array.from(idsEquivalentes);
     const textosBrutos = [];
 

@@ -1,8 +1,43 @@
 // api/routes/conteudos_admin.js
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import { Router } from "express";
 import { autorizarPermissao } from "../middleware/autorizarPermissao.js";
+import {
+  VERSAO_CATALOGO_OFICIAL,
+  normalizarSerieCodigoOficial,
+  resolverCurriculoSlugOficialPorNome,
+  verificarDisciplinaOficialCongelada,
+  verificarItemObjetivoCongelado,
+} from "../utils/curriculoOficialHelper.js";
+
+const __filenameCur = fileURLToPath(import.meta.url);
+const __dirnameCur = path.dirname(__filenameCur);
 
 const router = Router();
+
+function responderDisciplinaCongelada403(res, check) {
+  return res.status(403).json({
+    ok: false,
+    congelado: true,
+    versao_catalogo: VERSAO_CATALOGO_OFICIAL,
+    curriculo_slug_oficial: check?.slug || null,
+    disciplina: check?.nome || null,
+    message:
+      "Disciplina vinculada ao Catálogo Curricular Oficial Congelado v3.0 (BNCC/SAEB/ENEM). Edição, exclusão e solicitações são permitidas apenas para Eletivas, IFAs e Parte Diversificada.",
+  });
+}
+
+function parseJsonSafe(val, fallback) {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val === "object") return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return fallback;
+  }
+}
 
 // ✅ PING público (diagnóstico) — sem auth, confirma que o módulo está ativo
 router.get("/conteudos/admin/ping", (_req, res) =>
@@ -49,26 +84,25 @@ function normTxt(s) {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-// Mapeamento BNCC (componente_id) por "nome da disciplina" (fallback)
-// Ajuste/expansão conforme seu catálogo interno de disciplinas evoluir.
-
+// Mapeamento BNCC (componente_id) por igualdade canônica exata (ZERO .includes() aberto)
 function mapDisciplinaNomeToComponenteId(nomeDisciplina) {
-  const n = normTxt(nomeDisciplina);
+  const slug = resolverCurriculoSlugOficialPorNome(nomeDisciplina);
+  if (!slug) return null;
 
-  if (!n) return null;
-
-  // BNCC componentes (padrão comum):
+  // BNCC componentes EF (padrão legado compatível):
   // 1 LP, 2 MAT, 3 CIÊNCIAS, 4 GEOG, 5 HIST, 6 ARTE, 7 ED.FÍSICA, 8 INGLÊS
-  if (n.includes("matemat")) return 2;
-  if (n.includes("portugues") || n.includes("lingua portuguesa")) return 1;
-  if (n.includes("ciencia")) return 3;
-  if (n.includes("geograf")) return 4;
-  if (n.includes("histor")) return 5;
-  if (n.includes("arte")) return 6;
-  if (n.includes("educacao fisica") || n.includes("ed fisica") || n.includes("educacao fis")) return 7;
-  if (n.includes("ingles") || n.includes("lingua inglesa")) return 8;
+  const MAP_SLUG_TO_BNCC_ID = {
+    "lingua-portuguesa": 1,
+    matematica: 2,
+    ciencias: 3,
+    geografia: 4,
+    historia: 5,
+    arte: 6,
+    "educacao-fisica": 7,
+    "lingua-inglesa": 8,
+  };
 
-  return null;
+  return MAP_SLUG_TO_BNCC_ID[slug] ?? null;
 }
 
 async function isDisciplinaGeometria(db, disciplina_id) {
@@ -189,6 +223,12 @@ router.post(
     }
 
     const db = req.db;
+
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarDisciplinaOficialCongelada(db, escola_id, disciplina_id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
 
     // 🔒 Anti-duplicação: já existe solicitação PENDENTE igual?
     const [existente] = await db.query(
@@ -475,6 +515,12 @@ router.post(
 
     const db = req.db;
 
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarDisciplinaOficialCongelada(db, escola_id, disciplina_id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
+
     const [result] = await db.query(
       `
       INSERT INTO conteudos_objetivos_escola
@@ -535,30 +581,36 @@ router.post(
 
 /**
  * Helper: resolve componente_id BNCC a partir do nome da disciplina da escola
- * (matching por keyword contra bncc_componentes.nome)
+ * usando igualdade canônica exata (sem colisão FÍSICA vs EDUCAÇÃO FÍSICA).
  */
 async function resolveComponenteByNome(db, nomeDisc) {
-  // normTxt: lowercase + remove acentos  
-  const n = normTxt(nomeDisc || "");
-  let keyword = null;
-  // Keywords sem acentos (normTxt já normalizou `n`; o LIKE usa CONVERT para também normalizar o BD)
-  if      (n.includes("matemat"))                        keyword = "matem";
-  else if (n.includes("portugues"))                      keyword = "portugu";
-  else if (n.includes("cienc"))                          keyword = "cienc";
-  else if (n.includes("geograf"))                        keyword = "geogr";
-  else if (n.includes("histor"))                         keyword = "hist";
-  else if (n.includes("arte"))                           keyword = "arte";
-  else if (n.includes("fisica") || (n.includes("ed") && n.includes("fis"))) keyword = "sica";
-  else if (n.includes("ingl"))                           keyword = "ingl";
+  const slug = resolverCurriculoSlugOficialPorNome(nomeDisc);
+  if (!slug) return null;
 
-  if (!keyword) return null;
+  const SLUG_TO_EXACT_NOME = {
+    matematica: "matematica",
+    "lingua-portuguesa": "lingua portuguesa",
+    ciencias: "ciencias",
+    geografia: "geografia",
+    historia: "historia",
+    arte: "arte",
+    "educacao-fisica": "educacao fisica",
+    "lingua-inglesa": "lingua inglesa",
+    biologia: "biologia",
+    fisica: "fisica",
+    quimica: "quimica",
+    filosofia: "filosofia",
+    sociologia: "sociologia",
+  };
+
+  const alvo = SLUG_TO_EXACT_NOME[slug];
+  if (!alvo) return null;
   try {
-    // CONVERT...USING ASCII descarta acentos no lado do BD antes do LIKE
     const [rows] = await db.query(
       `SELECT id, disciplina_id FROM bncc_componentes
        WHERE ativo = 1
-       AND LOWER(CONVERT(nome USING ASCII)) LIKE ? LIMIT 1`,
-      [`%${keyword}%`]
+       AND LOWER(TRIM(CONVERT(nome USING ASCII))) = ? LIMIT 1`,
+      [alvo]
     );
     return rows?.[0] || null;
   } catch { return null; }
@@ -1021,6 +1073,12 @@ router.delete(
 
     const db = req.db;
 
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarItemObjetivoCongelado(db, escola_id, id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
+
     const [r] = await db.query(
       `
       UPDATE conteudos_objetivos_escola
@@ -1076,6 +1134,12 @@ router.patch(
     }
 
     const db = req.db;
+
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarItemObjetivoCongelado(db, escola_id, id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
 
     const [r] = await db.query(
       `
@@ -1162,6 +1226,12 @@ router.patch(
     }
 
     const db = req.db;
+
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarDisciplinaOficialCongelada(db, escola_id, disciplina_id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
 
     const [r] = await db.query(
       `
@@ -1519,6 +1589,12 @@ router.post(
 
     const db = req.db;
 
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarDisciplinaOficialCongelada(db, escola_id, disciplina_id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
+
     let serie = serieBody;
 
     // Compatibilidade: deriva série pela turma (se necessário)
@@ -1707,6 +1783,12 @@ router.post(
     }
 
     const db = req.db;
+
+    // 🔒 Bloqueio de congelamento curricular v3.0 (HTTP 403 para as 13 disciplinas oficiais)
+    const checkCongelada = await verificarDisciplinaOficialCongelada(db, escola_id, disciplina_id);
+    if (checkCongelada.congelada) {
+      return responderDisciplinaCongelada403(res, checkCongelada);
+    }
 
     await db.query("START TRANSACTION");
 
@@ -1951,5 +2033,351 @@ router.get("/conteudos/professor/meus-conteudos", async (req, res) => {
     return res.status(500).json({ ok: false, message: "Erro ao carregar conteúdos." });
   }
 });
+
+// ============================================================================
+// CATÁLOGO CURRICULAR OFICIAL CONGELADO v3.0 (SOMENTE LEITURA)
+//   • GET /api/conteudos/oficial/disciplinas
+//   • GET /api/conteudos/oficial/estrutura?slug=&serie=&bimestre=
+//   • GET /api/conteudos/oficial/bncc?slug=&etapa=&serie=&codigo=&busca=
+//   • GET /api/conteudos/oficial/dossie
+//   (+ espelhos somente-leitura /conteudos/professor/oficial/* para docentes)
+// ============================================================================
+
+async function handleOficialDisciplinas(req, res) {
+  try {
+    if (!assertAuthEscola(req, res)) return;
+    const db = req.db;
+
+    const [rows] = await db.query(
+      `SELECT
+         slug, nome, area, cor_hex, icone_svg,
+         series_json, aliases_canonicos_json,
+         volumes_total, capitulos_total, bncc_total,
+         ordem, versao_catalogo
+       FROM curriculo_oficial_disciplinas
+       WHERE versao_catalogo = ?
+       ORDER BY ordem ASC, nome ASC`,
+      [VERSAO_CATALOGO_OFICIAL]
+    );
+
+    const disciplinas = (rows || []).map((r) => ({
+      slug: r.slug,
+      nome: r.nome,
+      area: r.area,
+      cor_hex: r.cor_hex,
+      icone_svg: r.icone_svg,
+      series: parseJsonSafe(r.series_json, []),
+      aliases_canonicos: parseJsonSafe(r.aliases_canonicos_json, []),
+      volumes_total: Number(r.volumes_total || 0),
+      capitulos_total: Number(r.capitulos_total || 0),
+      bncc_total: Number(r.bncc_total || 0),
+      ordem: Number(r.ordem || 0),
+      versao_catalogo: r.versao_catalogo,
+    }));
+
+    const [[totTop]] = await db.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN nivel = 'TOPICO' THEN 1 ELSE 0 END), 0) AS topicos,
+         COALESCE(SUM(CASE WHEN nivel = 'SUBTOPICO' THEN 1 ELSE 0 END), 0) AS subtopicos
+       FROM curriculo_oficial_topicos
+       WHERE versao_catalogo = ?`,
+      [VERSAO_CATALOGO_OFICIAL]
+    );
+
+    const totais = {
+      disciplinas: disciplinas.length,
+      volumes: disciplinas.reduce((acc, d) => acc + d.volumes_total, 0),
+      capitulos: disciplinas.reduce((acc, d) => acc + d.capitulos_total, 0),
+      topicos: Number(totTop?.topicos || 0),
+      subtopicos: Number(totTop?.subtopicos || 0),
+      registros_bncc: disciplinas.reduce((acc, d) => acc + d.bncc_total, 0),
+    };
+
+    return res.json({
+      ok: true,
+      versao_catalogo: VERSAO_CATALOGO_OFICIAL,
+      congelado: true,
+      totais,
+      disciplinas,
+    });
+  } catch (err) {
+    console.error("Erro GET /conteudos/oficial/disciplinas:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar disciplinas oficiais." });
+  }
+}
+
+async function handleOficialEstrutura(req, res) {
+  try {
+    if (!assertAuthEscola(req, res)) return;
+    const db = req.db;
+
+    const slug = String(req.query.slug || req.query.disciplina_slug || "").trim().toLowerCase();
+    const serieRaw = String(req.query.serie || req.query.serie_codigo || "").trim();
+    const etapaRaw = String(req.query.etapa || "").trim().toUpperCase();
+    const bimestre = req.query.bimestre ? Number(req.query.bimestre) : null;
+    const busca = String(req.query.busca || "").trim();
+
+    const serieCodigo = serieRaw
+      ? normalizarSerieCodigoOficial({ serie: serieRaw, etapa: etapaRaw }) || serieRaw.toLowerCase()
+      : null;
+
+    let where = "WHERE c.versao_catalogo = ?";
+    const params = [VERSAO_CATALOGO_OFICIAL];
+
+    if (slug) {
+      where += " AND c.disciplina_slug = ?";
+      params.push(slug);
+    }
+    if (etapaRaw === "EF" || etapaRaw === "EM") {
+      where += " AND c.etapa = ?";
+      params.push(etapaRaw);
+    }
+    if (serieCodigo) {
+      where += " AND c.serie_codigo = ?";
+      params.push(serieCodigo);
+    }
+    if (bimestre && bimestre >= 1 && bimestre <= 4) {
+      where += " AND c.bimestre = ?";
+      params.push(bimestre);
+    }
+
+    const [capRows] = await db.query(
+      `SELECT
+         c.id, c.id_canonico, c.disciplina_slug, c.disciplina_nome,
+         c.etapa, c.serie_codigo, c.serie_label, c.serie_ordem,
+         c.bimestre, c.volume_titulo, c.capitulo_numero, c.titulo,
+         c.codigos_bncc_json, c.descritores_saeb_enem_json,
+         c.transversalidade_afro, c.transversalidade_indigena,
+         c.ordem, c.mobile_item_json, c.versao_catalogo
+       FROM curriculo_oficial_capitulos c
+       ${where}
+       ORDER BY c.disciplina_slug ASC, c.serie_ordem ASC, c.bimestre ASC, c.ordem ASC, c.capitulo_numero ASC
+       LIMIT 600`,
+      params
+    );
+
+    const capIds = (capRows || []).map((r) => Number(r.id));
+    const topicosPorCap = new Map();
+
+    if (capIds.length > 0) {
+      const [topRows] = await db.query(
+        `SELECT
+           capitulo_id, codigo_hierarquico, nivel, texto,
+           transversalidade_afro, transversalidade_indigena, ordem
+         FROM curriculo_oficial_topicos
+         WHERE capitulo_id IN (?)
+         ORDER BY capitulo_id ASC, ordem ASC`,
+        [capIds]
+      );
+
+      for (const t of topRows || []) {
+        const cid = Number(t.capitulo_id);
+        if (!topicosPorCap.has(cid)) topicosPorCap.set(cid, []);
+        const lista = topicosPorCap.get(cid);
+
+        if (t.nivel === "TOPICO") {
+          lista.push({
+            codigo: t.codigo_hierarquico,
+            texto: t.texto,
+            transversalidade_afro: Boolean(t.transversalidade_afro),
+            transversalidade_indigena: Boolean(t.transversalidade_indigena),
+            subtopicos: [],
+          });
+        } else {
+          const pai = lista[lista.length - 1];
+          const subObj = {
+            codigo: t.codigo_hierarquico,
+            texto: t.texto,
+            transversalidade_afro: Boolean(t.transversalidade_afro),
+            transversalidade_indigena: Boolean(t.transversalidade_indigena),
+          };
+          if (pai) {
+            pai.subtopicos.push(subObj);
+          } else {
+            lista.push({ ...subObj, subtopicos: [] });
+          }
+        }
+      }
+    }
+
+    let capitulos = (capRows || []).map((r) => ({
+      id: Number(r.id),
+      id_canonico: r.id_canonico,
+      disciplina_slug: r.disciplina_slug,
+      disciplina_nome: r.disciplina_nome,
+      etapa: r.etapa,
+      serie_codigo: r.serie_codigo,
+      serie_label: r.serie_label,
+      serie_ordem: Number(r.serie_ordem),
+      bimestre: Number(r.bimestre),
+      volume_titulo: r.volume_titulo,
+      capitulo_numero: Number(r.capitulo_numero),
+      titulo: r.titulo,
+      codigos_bncc: parseJsonSafe(r.codigos_bncc_json, []),
+      descritores_saeb_enem: parseJsonSafe(r.descritores_saeb_enem_json, []),
+      transversalidade_afro: Boolean(r.transversalidade_afro),
+      transversalidade_indigena: Boolean(r.transversalidade_indigena),
+      ordem: Number(r.ordem),
+      topicos: topicosPorCap.get(Number(r.id)) || [],
+      mobile_item: parseJsonSafe(r.mobile_item_json, null),
+      versao_catalogo: r.versao_catalogo,
+    }));
+
+    if (busca) {
+      const q = normTxt(busca);
+      capitulos = capitulos.filter((cap) => {
+        const blob = normTxt(
+          [
+            cap.titulo,
+            cap.volume_titulo,
+            ...(cap.codigos_bncc || []),
+            ...(cap.descritores_saeb_enem || []),
+            ...(cap.topicos || []).flatMap((t) => [
+              t.codigo,
+              t.texto,
+              ...(t.subtopicos || []).map((s) => `${s.codigo} ${s.texto}`),
+            ]),
+          ].join(" ")
+        );
+        return blob.includes(q);
+      });
+    }
+
+    return res.json({
+      ok: true,
+      versao_catalogo: VERSAO_CATALOGO_OFICIAL,
+      congelado: true,
+      filtros: {
+        slug: slug || null,
+        etapa: etapaRaw || null,
+        serie: serieCodigo || null,
+        bimestre: bimestre || null,
+      },
+      total: capitulos.length,
+      capitulos,
+    });
+  } catch (err) {
+    console.error("Erro GET /conteudos/oficial/estrutura:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar estrutura curricular oficial." });
+  }
+}
+
+async function handleOficialBncc(req, res) {
+  try {
+    if (!assertAuthEscola(req, res)) return;
+    const db = req.db;
+
+    const slug = String(req.query.slug || req.query.disciplina_slug || "").trim().toLowerCase();
+    const etapa = String(req.query.etapa || "").trim().toUpperCase();
+    const serie = String(req.query.serie || "").trim().toLowerCase();
+    const codigo = String(req.query.codigo || "").trim().toUpperCase();
+    const busca = String(req.query.busca || "").trim();
+
+    let where = "WHERE versao_catalogo = ?";
+    const params = [VERSAO_CATALOGO_OFICIAL];
+
+    if (slug) {
+      where += " AND disciplina_slug = ?";
+      params.push(slug);
+    }
+    if (etapa === "EF" || etapa === "EM") {
+      where += " AND etapa = ?";
+      params.push(etapa);
+    }
+    if (serie) {
+      // Suporta tanto série única ("6ano") quanto multissérie ("6ano;7ano" / "1em;2em;3em")
+      where += " AND (LOWER(serie) = ? OR LOWER(serie) LIKE ?)";
+      params.push(serie, `%${serie}%`);
+    }
+    if (codigo) {
+      where += " AND UPPER(codigo) = ?";
+      params.push(codigo);
+    }
+    if (busca) {
+      where +=
+        " AND (codigo LIKE ? OR unidade_ou_competencia LIKE ? OR objeto_conhecimento LIKE ? OR descricao LIKE ? OR descritores_saeb_enem LIKE ?)";
+      const like = `%${busca}%`;
+      params.push(like, like, like, like, like);
+    }
+
+    const [rows] = await db.query(
+      `SELECT
+         id, disciplina_slug, codigo, componente, etapa, serie,
+         unidade_ou_competencia, objeto_conhecimento, descricao,
+         volume, capitulo, descritores_saeb_enem,
+         prerequisitos_interdisciplinares, status_normativo, versao_catalogo
+       FROM curriculo_oficial_bncc
+       ${where}
+       ORDER BY disciplina_slug ASC, etapa ASC, codigo ASC
+       LIMIT 1500`,
+      params
+    );
+
+    return res.json({
+      ok: true,
+      versao_catalogo: VERSAO_CATALOGO_OFICIAL,
+      congelado: true,
+      total: (rows || []).length,
+      registros: rows || [],
+    });
+  } catch (err) {
+    console.error("Erro GET /conteudos/oficial/bncc:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar matriz BNCC oficial." });
+  }
+}
+
+async function handleOficialDossie(req, res) {
+  try {
+    if (!assertAuthEscola(req, res)) return;
+    const candidates = [
+      path.resolve(__dirnameCur, "../data/DOSSIE_BLINDAGEM_CURRICULAR.md"),
+      "c:\\projetos\\educa-material-didatico\\_planejamento-mestre\\DOSSIE_BLINDAGEM_CURRICULAR.md",
+    ];
+    let markdown = "";
+    for (const p of candidates) {
+      if (fs.existsSync(p)) {
+        markdown = fs.readFileSync(p, "utf8");
+        break;
+      }
+    }
+    return res.json({
+      ok: true,
+      versao_catalogo: VERSAO_CATALOGO_OFICIAL,
+      titulo: "Dossiê de Blindagem Curricular — Coleção EDUCA.MELHOR (v3.0)",
+      markdown,
+    });
+  } catch (err) {
+    console.error("Erro GET /conteudos/oficial/dossie:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao carregar dossiê institucional." });
+  }
+}
+
+// Rotas oficiais (Direção / Coordenação / Pedagógico com RBAC conteudos.visualizar)
+router.get(
+  "/conteudos/oficial/disciplinas",
+  autorizarPermissao("conteudos.visualizar"),
+  handleOficialDisciplinas
+);
+router.get(
+  "/conteudos/oficial/estrutura",
+  autorizarPermissao("conteudos.visualizar"),
+  handleOficialEstrutura
+);
+router.get(
+  "/conteudos/oficial/bncc",
+  autorizarPermissao("conteudos.visualizar"),
+  handleOficialBncc
+);
+router.get(
+  "/conteudos/oficial/dossie",
+  autorizarPermissao("conteudos.visualizar"),
+  handleOficialDossie
+);
+
+// Espelhos somente-leitura para Professores autenticados na escola (mesmo padrão de /conteudos/professor/meus-conteudos)
+router.get("/conteudos/professor/oficial/disciplinas", handleOficialDisciplinas);
+router.get("/conteudos/professor/oficial/estrutura", handleOficialEstrutura);
+router.get("/conteudos/professor/oficial/bncc", handleOficialBncc);
+router.get("/conteudos/professor/oficial/dossie", handleOficialDossie);
 
 export default router;

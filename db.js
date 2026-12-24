@@ -226,6 +226,24 @@ pool
     } catch (e) {
       console.log("[DB] cleanup v3 (banco_global) skip:", e.message?.slice(0, 80));
     }
+
+    // ── Catálogo Curricular Oficial Congelado v3.0 (idempotente com GET_LOCK) ──
+    try {
+      const { executarSeedCurriculoOficialV3 } = await import(
+        "./utils/curriculoOficialSeedService.js"
+      );
+      const resSeed = await executarSeedCurriculoOficialV3(pool, {
+        force: false,
+        logger: console,
+      });
+      if (resSeed?.skipped) {
+        console.log("[DB] Catálogo Curricular Oficial v3.0 já sincronizado ✅", resSeed.contagens || "");
+      } else {
+        console.log("[DB] Catálogo Curricular Oficial v3.0 populado automaticamente ✅", resSeed?.contagens || "");
+      }
+    } catch (e) {
+      console.warn("[DB] Aviso seed Catálogo Curricular v3.0:", e.message?.slice(0, 160));
+    }
   })
   .catch((err) => {
     console.error("[DB] connection FAIL ❌", {
