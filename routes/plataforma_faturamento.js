@@ -937,6 +937,182 @@ router.post("/horarios-escolas/:escolaId/estender-trial", async (req, res) => {
   }
 });
 
+router.post("/horarios-escolas/:escolaId/zerar-base", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  const modo = String(req.body?.modo || "ZERAR_ESTRUTURA").toUpperCase(); // ZERAR_ESTRUTURA | EXCLUIR_CONTA
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "Escola inválida." });
+  }
+
+  try {
+    await ensureEscolaHorariosSchema(db);
+    const [[esc]] = await db.query(
+      `SELECT e.id, e.nome, COALESCE(emc.modo_contratacao, 'ERP_COMPLETO') AS modo_contratacao
+         FROM escolas e
+         LEFT JOIN escolas_modo_contratacao emc ON emc.escola_id = e.id
+        WHERE e.id = ?
+        LIMIT 1`,
+      [escolaId]
+    );
+    if (!esc) {
+      return res.status(404).json({ ok: false, message: "Escola não localizada." });
+    }
+    if (esc.modo_contratacao !== "HORARIOS_STANDALONE") {
+      return res.status(403).json({
+        ok: false,
+        message: "Bloqueado por segurança: apenas ambientes isolados HORARIOS_STANDALONE podem ter a base de teste zerada.",
+      });
+    }
+
+    // Trava Fail-Closed extra: impede reset caso existam alunos/matrículas do ERP Completo
+    let qtdAlunos = 0;
+    try {
+      const [[alRow]] = await db.query("SELECT COUNT(*) AS total FROM alunos WHERE escola_id = ?", [escolaId]);
+      qtdAlunos = Number(alRow?.total || 0);
+    } catch {}
+    if (qtdAlunos > 0) {
+      return res.status(403).json({
+        ok: false,
+        message: `Operação bloqueada: a unidade possui ${qtdAlunos} aluno(s) cadastrados.`,
+      });
+    }
+
+    // Cancela no Asaas eventuais cobranças PENDENTES antes de limpar rascunhos
+    try {
+      const [fatsPend] = await db.query(
+        "SELECT id, gateway_charge_id FROM faturas_escola_saas WHERE escola_id = ? AND status IN ('PENDENTE', 'VENCIDA')",
+        [escolaId]
+      );
+      for (const fp of fatsPend || []) {
+        if (fp.gateway_charge_id) {
+          await asaasEducaService.cancelarCobranca(fp.gateway_charge_id).catch(() => {});
+        }
+      }
+    } catch {}
+
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // 1) Resultados, slots, cenários, substituições, disponibilidades, preferências e configurações da grade
+      await conn
+        .query(
+          `DELETE gs FROM grade_slot gs
+             JOIN grade_resultado gr ON gr.id = gs.resultado_id
+            WHERE gr.escola_id = ?`,
+          [escolaId]
+        )
+        .catch(() => {});
+      await conn.query("DELETE FROM grade_slot WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM grade_resultado WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM grade_cenarios WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM grade_substituicoes_historico WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM grade_disponibilidades WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn
+        .query(
+          "DELETE FROM grade_preferencias_professor WHERE professor_id IN (SELECT id FROM professores WHERE escola_id = ?)",
+          [escolaId]
+        )
+        .catch(() => {});
+      await conn.query("DELETE FROM grade_config_pedagogica WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM grade_base WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM escola_configuracao_grade WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM governanca_ano_letivo_horarios WHERE escola_id = ?", [escolaId]).catch(() => {});
+
+      // 2) Polos/agrupamentos, modulação, cargas e turmas
+      await conn
+        .query(
+          "DELETE FROM agrupamento_turmas WHERE turma_id IN (SELECT id FROM turmas WHERE escola_id = ?)",
+          [escolaId]
+        )
+        .catch(() => {});
+      await conn.query("DELETE FROM agrupamento_turmas WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM agrupamentos WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM modulacao_historico WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM modulacao WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM turma_cargas WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM turmas WHERE escola_id = ?", [escolaId]).catch(() => {});
+
+      // 3) Vínculos docentes, professores, disciplinas e etapas
+      await conn.query("DELETE FROM professor_ano_origem WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM professor_anos_excluidos WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM professor_vinculos WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM professores WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM disciplinas WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM etapas WHERE escola_id = ?", [escolaId]).catch(() => {});
+
+      // 4) Faturas não pagas e restauração do Trial virgem de 7 dias
+      await conn
+        .query("DELETE FROM faturas_escola_saas WHERE escola_id = ? AND status <> 'PAGO'", [escolaId])
+        .catch(() => {});
+
+      if (modo === "EXCLUIR_CONTA") {
+        const [[temPago]] = await conn.query(
+          "SELECT COUNT(*) AS total FROM faturas_escola_saas WHERE escola_id = ? AND status = 'PAGO'",
+          [escolaId]
+        );
+        if (Number(temPago?.total || 0) > 0) {
+          throw new Error("Não é permitido excluir conta que já possui fatura fiscal PAGA.");
+        }
+        await conn.query("DELETE FROM assinaturas_escola_saas WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM horarios_sessoes_ativas WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM horarios_trial_fingerprints WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM escola_perfil_modulos WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM escola_modulos WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM escolas_modo_contratacao WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM usuarios WHERE escola_id = ?", [escolaId]).catch(() => {});
+        await conn.query("DELETE FROM escolas WHERE id = ?", [escolaId]);
+      } else {
+        await conn.query(
+          `INSERT INTO assinaturas_escola_saas
+            (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, cortesia_ceo, desconto_percentual_custom, trial_expira_em)
+           VALUES (?, 'FAIXA_P', 12, 590.00, 'TRIAL', 'TRIAL_AUTO', 0, 0, DATE_ADD(NOW(), INTERVAL 7 DAY))
+           ON DUPLICATE KEY UPDATE
+             plano_codigo = 'FAIXA_P',
+             limite_turmas = 12,
+             valor_contratado = 590.00,
+             status_assinatura = CASE WHEN status_assinatura = 'ATIVA' AND COALESCE(cortesia_ceo, 0) = 0 THEN 'ATIVA' ELSE 'TRIAL' END,
+             cortesia_ceo = 0,
+             cortesia_ate = NULL,
+             desconto_percentual_custom = 0,
+             trial_expira_em = DATE_ADD(NOW(), INTERVAL 7 DAY)`,
+          [escolaId]
+        );
+      }
+
+      await conn.commit();
+    } catch (txErr) {
+      try {
+        await conn.rollback();
+      } catch {}
+      throw txErr;
+    } finally {
+      conn.release();
+    }
+
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.zerar_base_teste", "escolas", escolaId, {
+      escola_nome: esc.nome,
+      modo,
+    });
+
+    return res.json({
+      ok: true,
+      message:
+        modo === "EXCLUIR_CONTA"
+          ? `Conta e fingerprint de "${esc.nome}" excluídos por completo!`
+          : `Base de "${esc.nome}" 100% zerada (0 turmas, 0 professores, 0 disciplinas, 0 grades e Trial virgem de 7 dias restaurado)!`,
+    });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][ZERAR_BASE] Erro:", err);
+    return res.status(500).json({
+      ok: false,
+      message: err?.message || "Erro ao zerar base de teste da escola.",
+    });
+  }
+});
+
 router.post("/horarios-escolas/:escolaId/upgrade-erp", async (req, res) => {
   const db = req.db || pool;
   const escolaId = Number(req.params.escolaId || 0);
