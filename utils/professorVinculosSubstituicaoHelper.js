@@ -435,19 +435,41 @@ export async function sincronizarVinculosSubstituicao(
     if (!primeiroVinculo) primeiroVinculo = resumoItem;
   }
 
-  // 4. Compatibilidade legada: preenche professores.disciplina_id/turno/aulas se ainda estiverem nulos
+  // 4. Compatibilidade e coerência de carga de cadastro: garante que `professores.aulas` nunca fique menor que a carga transferida/consolidada
   if (primeiroVinculo) {
+    const [todosVincDest] = await conn
+      .query(
+        `SELECT aulas, COALESCE(semestre, 0) AS semestre
+           FROM professor_vinculos
+          WHERE professor_id = ? AND escola_id = ? AND ano_letivo = ? AND COALESCE(status, 'ativo') <> 'inativo'`,
+        [destinoId, escId, anoVal]
+      )
+      .catch(() => [[]]);
+    let s1 = 0;
+    let s2 = 0;
+    for (const vd of todosVincDest || []) {
+      const a = Math.max(0, Number(vd.aulas) || 0);
+      const sem = Number(vd.semestre) || 0;
+      if (sem === 1) s1 += a;
+      else if (sem === 2) s2 += a;
+      else {
+        s1 += a;
+        s2 += a;
+      }
+    }
+    const tetoConsolidadoDest = Math.max(primeiroVinculo.aulas, s1, s2);
+
     await conn
       .query(
         `UPDATE professores
             SET disciplina_id = COALESCE(disciplina_id, ?),
                 turno = COALESCE(NULLIF(TRIM(turno), ''), ?),
-                aulas = CASE WHEN COALESCE(aulas, 0) = 0 THEN ? ELSE aulas END
+                aulas = GREATEST(COALESCE(aulas, 0), ?)
           WHERE id = ? AND escola_id = ?`,
         [
           primeiroVinculo.disciplina_id,
           primeiroVinculo.turno,
-          primeiroVinculo.aulas,
+          tetoConsolidadoDest,
           destinoId,
           escId,
         ]

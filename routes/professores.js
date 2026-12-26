@@ -551,6 +551,239 @@ export function calcularResumoCargaProfessor(vinculos = [], agrupamentosVinculos
   };
 }
 
+/**
+ * Avalia se a criação ou edição de um vínculo ultrapassa a carga horária de cadastro do professor.
+ * - Respeita semestralidade (1º vs 2º semestre) e modo híbrido (agrupamentos) via `calcularResumoCargaProfessor`.
+ * - Se `aulasCadastroBruto === 0` e o professor ainda não tinha carga prévia (`carga_antes === 0`, ex.: Vaga Genérica recém-criada),
+ *   sinaliza `is_bootstrap_zero = true` para inicializar automaticamente a carga de cadastro no 1º vínculo.
+ */
+export function avaliarCoerenciaVinculoComCadastro({
+  aulasCadastroBruto = 0,
+  vinculosAtuais = [],
+  agrupamentosAtuais = [],
+  modo = "criar",
+  vinculoId = null,
+  novoVinculo = {},
+} = {}) {
+  const vinculosBase = (Array.isArray(vinculosAtuais) ? vinculosAtuais : []).filter(
+    (v) => v && String(v.vinculo_status || "ativo").toLowerCase() !== "inativo"
+  );
+  const agrBase = Array.isArray(agrupamentosAtuais) ? agrupamentosAtuais : [];
+
+  const alvo = {
+    id: vinculoId ?? "__novo__",
+    turno: String(novoVinculo?.turno || "").trim().toUpperCase(),
+    disciplina_id: Number(novoVinculo?.disciplina_id) || 0,
+    disciplina_nome: novoVinculo?.disciplina_nome || "—",
+    etapa_id:
+      novoVinculo?.etapa_id !== undefined && novoVinculo?.etapa_id !== null
+        ? Number(novoVinculo.etapa_id) || null
+        : null,
+    semestre: Number(novoVinculo?.semestre) || 0,
+    aulas: Math.max(0, Number(novoVinculo?.aulas) || 0),
+    vinculo_status: "ativo",
+  };
+
+  const montarListaComAulas = (aulasTeste) => {
+    const valAulas = Math.max(0, Number(aulasTeste) || 0);
+    const numId = Number(vinculoId);
+    if (modo === "editar" && Number.isFinite(numId) && numId > 0) {
+      let encontrou = false;
+      const lista = vinculosBase.map((v) => {
+        if (Number(v.id) === numId) {
+          encontrou = true;
+          return {
+            ...v,
+            turno: alvo.turno,
+            disciplina_id: alvo.disciplina_id,
+            etapa_id: alvo.etapa_id ?? v.etapa_id ?? null,
+            semestre: alvo.semestre,
+            aulas: valAulas,
+            vinculo_status: "ativo",
+          };
+        }
+        return v;
+      });
+      if (encontrou) return lista;
+    }
+
+    // Semântica idêntica a `upsertVinculoConsolidado` (criação ou vínculo legado id=0)
+    const turnoLow = alvo.turno.toLowerCase();
+    const filtrados = vinculosBase.filter((v) => {
+      const mesmoDisc = Number(v.disciplina_id) === alvo.disciplina_id;
+      const mesmoTurno = String(v.turno || "").trim().toLowerCase() === turnoLow;
+      const mesmoSem = (Number(v.semestre) || 0) === alvo.semestre;
+      const vEtapa = v.etapa_id ? Number(v.etapa_id) : null;
+      const mesmaEtapa = vEtapa === alvo.etapa_id;
+      return !(mesmoDisc && mesmoTurno && mesmoSem && mesmaEtapa);
+    });
+    filtrados.push({ ...alvo, aulas: valAulas });
+    return filtrados;
+  };
+
+  const resumoAntes = calcularResumoCargaProfessor(vinculosBase, agrBase);
+  const resumoDepois = calcularResumoCargaProfessor(montarListaComAulas(alvo.aulas), agrBase);
+
+  const bruto = Math.max(0, Number(aulasCadastroBruto) || 0);
+  const isBootstrapZero = bruto === 0 && resumoAntes.carga_total === 0;
+  const cargaCadastroEfetiva = bruto > 0 ? bruto : resumoAntes.carga_total;
+
+  const excede =
+    !isBootstrapZero &&
+    cargaCadastroEfetiva > 0 &&
+    resumoDepois.carga_total > cargaCadastroEfetiva;
+  const excedente = excede ? resumoDepois.carga_total - cargaCadastroEfetiva : 0;
+
+  let maxAulasEsteVinculo = 0;
+  let outrosVinculosJaExcedem = false;
+  if (cargaCadastroEfetiva > 0) {
+    let achouValido = false;
+    const tetoBusca = Math.min(60, cargaCadastroEfetiva);
+    for (let cand = tetoBusca; cand >= 0; cand--) {
+      const resCand = calcularResumoCargaProfessor(montarListaComAulas(cand), agrBase);
+      if (resCand.carga_total <= cargaCadastroEfetiva) {
+        maxAulasEsteVinculo = cand;
+        achouValido = true;
+        break;
+      }
+    }
+    if (!achouValido) {
+      maxAulasEsteVinculo = 0;
+      outrosVinculosJaExcedem = true;
+    }
+  }
+
+  return {
+    ok: !excede,
+    is_bootstrap_zero: isBootstrapZero,
+    carga_cadastro_bruta: bruto,
+    carga_cadastro: cargaCadastroEfetiva,
+    carga_antes: resumoAntes.carga_total,
+    nova_carga_vinculos: resumoDepois.carga_total,
+    excedente,
+    max_aulas_este_vinculo: maxAulasEsteVinculo,
+    outros_vinculos_ja_excedem: outrosVinculosJaExcedem,
+    resumo_antes: resumoAntes,
+    resumo_depois: resumoDepois,
+  };
+}
+
+/**
+ * Avalia se a nova carga horária de cadastro do professor comporta os vínculos ativos do ano letivo.
+ */
+export function avaliarCoerenciaCadastroComVinculos({
+  novaCargaCadastro = 0,
+  vinculosAtuais = [],
+  agrupamentosAtuais = [],
+} = {}) {
+  const novaCarga = Math.max(0, Number(novaCargaCadastro) || 0);
+  const vinculosAtivos = (Array.isArray(vinculosAtuais) ? vinculosAtuais : []).filter(
+    (v) => v && String(v.vinculo_status || "ativo").toLowerCase() !== "inativo"
+  );
+  const agrBase = Array.isArray(agrupamentosAtuais) ? agrupamentosAtuais : [];
+  const resumoAtual = calcularResumoCargaProfessor(vinculosAtivos, agrBase);
+  const cargaVinculosAtual = resumoAtual.carga_total;
+
+  if (cargaVinculosAtual > 0 && novaCarga < cargaVinculosAtual) {
+    const podeAjustarVinculoUnico =
+      vinculosAtivos.length === 1 &&
+      resumoAtual.carga_agrupamentos_bruta <= novaCarga &&
+      novaCarga > 0;
+    return {
+      ok: false,
+      carga_cadastro_proposta: novaCarga,
+      carga_vinculos_atual: cargaVinculosAtual,
+      diferenca: cargaVinculosAtual - novaCarga,
+      qtd_vinculos: vinculosAtivos.length,
+      pode_ajustar_vinculo_unico: podeAjustarVinculoUnico,
+      vinculo_unico: vinculosAtivos.length === 1 ? vinculosAtivos[0] : null,
+      resumo_atual: resumoAtual,
+    };
+  }
+
+  return {
+    ok: true,
+    carga_cadastro_proposta: novaCarga,
+    carga_vinculos_atual: cargaVinculosAtual,
+    diferenca: 0,
+    qtd_vinculos: vinculosAtivos.length,
+    pode_ajustar_vinculo_unico: false,
+    vinculo_unico: vinculosAtivos.length === 1 ? vinculosAtivos[0] : null,
+    resumo_atual: resumoAtual,
+  };
+}
+
+async function carregarVinculosEAgrupamentosProfessorAno(
+  executor,
+  { escolaId, professorId, anoLetivo, profRow = null, lockVinculos = false }
+) {
+  const anoPadrao = getAnoLetivoAtual();
+  const anoFiltro = normalizarAnoLetivoParam(anoLetivo, anoPadrao);
+  const forUpdateSql = lockVinculos ? " FOR UPDATE" : "";
+
+  const [vinRows] = await executor
+    .query(
+      `SELECT pv.id, pv.professor_id, pv.ano_letivo, pv.turno, pv.disciplina_id, pv.etapa_id,
+              pv.aulas, pv.semestre, pv.status AS vinculo_status,
+              d.nome AS disciplina_nome
+         FROM professor_vinculos pv
+         LEFT JOIN disciplinas d ON d.id = pv.disciplina_id
+        WHERE pv.professor_id = ? AND pv.escola_id = ? AND pv.ano_letivo = ?
+        ORDER BY pv.turno, pv.semestre, d.nome, pv.id${forUpdateSql}`,
+      [professorId, escolaId, anoFiltro]
+    )
+    .catch(() => [[]]);
+
+  const [agrRows] = await executor
+    .query(
+      `SELECT am.professor_id,
+              g.turno,
+              COALESCE(g.semestre, 0) AS semestre,
+              am.disciplina_id,
+              d.nome AS disciplina_nome,
+              SUM(am.aulas) AS aulas,
+              COUNT(DISTINCT g.id) AS qtd_agrupamentos,
+              GROUP_CONCAT(CONCAT(g.nome, ' (', am.aulas, 'h)') ORDER BY g.nome SEPARATOR ', ') AS agrupamentos_nomes
+         FROM agrupamento_modulacao am
+         JOIN agrupamentos g ON g.id = am.agrupamento_id
+         LEFT JOIN disciplinas d ON d.id = am.disciplina_id
+        WHERE am.professor_id = ?
+          AND g.escola_id = ?
+          AND g.ano_letivo = ?
+          AND g.status <> 'ENCERRADO'
+        GROUP BY am.professor_id, g.turno, COALESCE(g.semestre, 0), am.disciplina_id, d.nome
+        ORDER BY g.turno, COALESCE(g.semestre, 0), d.nome`,
+      [professorId, escolaId, anoFiltro]
+    )
+    .catch(() => [[]]);
+
+  const vinculos = Array.isArray(vinRows) ? [...vinRows] : [];
+  if (vinculos.length === 0 && anoFiltro <= anoPadrao && profRow?.disciplina_id) {
+    vinculos.push({
+      professor_id: Number(professorId),
+      turno: profRow.turno,
+      disciplina_id: profRow.disciplina_id,
+      aulas: Number(profRow.aulas) || 0,
+      semestre: 0,
+      vinculo_status: profRow.status || "ativo",
+      disciplina_nome: profRow.disciplina_nome || null,
+    });
+  }
+
+  const agrupamentos = (agrRows || []).map((ag) => ({
+    professor_id: Number(ag.professor_id),
+    turno: ag.turno,
+    semestre: Number(ag.semestre) || 0,
+    disciplina_id: Number(ag.disciplina_id) || null,
+    disciplina_nome: ag.disciplina_nome || "Agrupamento",
+    aulas: Number(ag.aulas) || 0,
+    qtd_agrupamentos: Number(ag.qtd_agrupamentos) || 1,
+    agrupamentos_nomes: ag.agrupamentos_nomes || "",
+  }));
+
+  return { anoFiltro, vinculos, agrupamentos };
+}
+
 // ────────────────────────────────────────────────
 // GET: Listar professores (com disciplina, turma e escola)
 // - Retorna p.turno (campo da própria tabela)
@@ -586,6 +819,9 @@ router.get("/", verificarEscola, async (req, res) => {
             p.data_nascimento,
             p.sexo,
             p.status,
+            p.turno,
+            p.disciplina_id,
+            COALESCE(p.aulas, 0) AS aulas,
             e.nome AS nome_escola
           FROM professores p
           LEFT JOIN escolas e ON p.escola_id = e.id
@@ -620,6 +856,9 @@ router.get("/", verificarEscola, async (req, res) => {
             p.data_nascimento,
             p.sexo,
             p.status,
+            p.turno,
+            p.disciplina_id,
+            COALESCE(p.aulas, 0) AS aulas,
             e.nome AS nome_escola
           FROM professores p
           LEFT JOIN escolas e ON p.escola_id = e.id
@@ -650,6 +889,9 @@ router.get("/", verificarEscola, async (req, res) => {
             p.data_nascimento,
             p.sexo,
             p.status,
+            p.turno,
+            p.disciplina_id,
+            COALESCE(p.aulas, 0) AS aulas,
             e.nome AS nome_escola
           FROM professores p
           LEFT JOIN escolas e ON p.escola_id = e.id
@@ -690,6 +932,9 @@ router.get("/", verificarEscola, async (req, res) => {
             p.data_nascimento,
             p.sexo,
             p.status,
+            p.turno,
+            p.disciplina_id,
+            COALESCE(p.aulas, 0) AS aulas,
             e.nome AS nome_escola
           FROM professores p
           LEFT JOIN escolas e ON p.escola_id = e.id
@@ -784,8 +1029,16 @@ router.get("/", verificarEscola, async (req, res) => {
       const vincList = vinculosMap[p.id] || [];
       const agrList = agrupamentosMap[p.id] || [];
       const resumoCarga = calcularResumoCargaProfessor(vincList, agrList);
+      const aulasCadastroBruta = Math.max(0, Number(p.aulas) || 0);
+      const cargaCadastroEfetiva =
+        aulasCadastroBruta > 0 ? aulasCadastroBruta : resumoCarga.carga_total;
       return {
         ...normalizarProfessorRowSaida(p),
+        aulas: cargaCadastroEfetiva,
+        carga_cadastro: cargaCadastroEfetiva,
+        carga_cadastro_bruta: aulasCadastroBruta,
+        inconsistencia_carga:
+          aulasCadastroBruta > 0 && resumoCarga.carga_total > aulasCadastroBruta,
         vinculos: vincList,
         agrupamentos_vinculos: agrList,
         carga_total: resumoCarga.carga_total,
@@ -4371,7 +4624,35 @@ router.get("/:id", verificarEscola, async (req, res) => {
       [id, escola_id]
     );
     if (!rows.length) return res.status(404).json({ message: "Professor não encontrado." });
-    res.json(normalizarProfessorRowSaida(rows[0]));
+
+    const profBase = normalizarProfessorRowSaida(rows[0]);
+    const { anoFiltro, vinculos, agrupamentos } = await carregarVinculosEAgrupamentosProfessorAno(
+      pool,
+      {
+        escolaId: escola_id,
+        professorId: Number(id),
+        anoLetivo: req.query.ano_letivo || req.query.ano,
+        profRow: rows[0],
+      }
+    );
+    const resumoCarga = calcularResumoCargaProfessor(vinculos, agrupamentos);
+    const aulasCadastroBruta = Math.max(0, Number(rows[0].aulas) || 0);
+    const cargaCadastroEfetiva =
+      aulasCadastroBruta > 0 ? aulasCadastroBruta : resumoCarga.carga_total;
+
+    res.json({
+      ...profBase,
+      aulas: cargaCadastroEfetiva,
+      carga_cadastro: cargaCadastroEfetiva,
+      carga_cadastro_bruta: aulasCadastroBruta,
+      inconsistencia_carga:
+        aulasCadastroBruta > 0 && resumoCarga.carga_total > aulasCadastroBruta,
+      ano_letivo_contexto: anoFiltro,
+      vinculos,
+      agrupamentos_vinculos: agrupamentos,
+      carga_total: resumoCarga.carga_total,
+      resumo_carga: resumoCarga,
+    });
   } catch (err) {
     console.error("Erro ao buscar professor:", err);
     res.status(500).json({ message: "Erro ao buscar professor." });
@@ -4718,33 +4999,61 @@ router.post("/gerar-vaga-rapida", verificarEscola, async (req, res) => {
 });
 
 // ────────────────────────────────────────────────
-// PATCH: Atualizar Nome / Apelido / CPF de professor ou efetivar Vaga (Prof_1 -> Titular Real)
-// Mantém o mesmo `professor_id`, preservando 100% da Modulação e da Grade Horária!
+// PATCH: Atualizar Nome / Apelido / CPF / Carga de Cadastro de professor ou efetivar Vaga (Prof_1 -> Titular Real)
+// Mantém o mesmo `professor_id`, preservando 100% da Modulação e da Grade Horária e garantindo coerência com os vínculos!
 // ────────────────────────────────────────────────
 router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
+  const connPatch = await pool.getConnection();
   try {
     const profId = Number(req.params.id);
     const { escola_id } = req.user;
-    const { nome, apelido, cpf } = req.body || {};
+    const {
+      nome,
+      apelido,
+      cpf,
+      aulas,
+      turno,
+      disciplina_id,
+      ano_letivo = null,
+      ano = null,
+      ajustar_vinculo_unico = false,
+    } = req.body || {};
 
-    const schemaMetaPatch = await getProfessoresSchemaMeta(pool);
+    if (aulas !== undefined && aulas !== null && aulas !== "") {
+      const aulasNum = Number(aulas);
+      if (Number.isNaN(aulasNum) || aulasNum < 0 || aulasNum > 60) {
+        return res
+          .status(400)
+          .json({ message: "A carga horária de cadastro deve estar entre 0 e 60 aulas semanais." });
+      }
+    }
+
+    const schemaMetaPatch = await getProfessoresSchemaMeta(connPatch);
+    await connPatch.beginTransaction();
+
     const selectColsPatch = [
       "id",
       "nome",
       "cpf",
+      "turno",
+      "disciplina_id",
+      "COALESCE(aulas, 0) AS aulas",
+      "status",
       schemaMetaPatch.hasApelido ? "apelido" : "NULL AS apelido",
       schemaMetaPatch.hasEhVagaGenerica ? "eh_vaga_generica" : "0 AS eh_vaga_generica",
     ];
-    const [[atual]] = await pool.query(
-      `SELECT ${selectColsPatch.join(", ")} FROM professores WHERE id = ? AND escola_id = ? LIMIT 1`,
+    const [[atual]] = await connPatch.query(
+      `SELECT ${selectColsPatch.join(", ")} FROM professores WHERE id = ? AND escola_id = ? LIMIT 1 FOR UPDATE`,
       [profId, escola_id]
     );
     if (!atual) {
+      await connPatch.rollback();
       return res.status(404).json({ message: "Professor não encontrado." });
     }
 
     const novoNome = nome !== undefined ? String(nome || "").trim() : atual.nome;
     if (!novoNome) {
+      await connPatch.rollback();
       return res.status(400).json({ message: "O nome do professor não pode ficar vazio." });
     }
 
@@ -4759,19 +5068,94 @@ router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
       if (digits.length === 0) {
         novoCpf = null;
       } else if (digits.length === 11) {
-        const [[dup]] = await pool.query(
+        const [[dup]] = await connPatch.query(
           `SELECT id, nome FROM professores
             WHERE REPLACE(REPLACE(cpf, '.', ''), '-', '') = ? AND escola_id = ? AND id != ? LIMIT 1`,
           [digits, escola_id, profId]
         );
         if (dup) {
+          await connPatch.rollback();
           return res.status(409).json({
             message: `Este CPF já pertence a outro cadastro (${dup.nome}). Use Substituição Docente se desejar unificar.`,
           });
         }
         novoCpf = digits;
       } else {
+        await connPatch.rollback();
         return res.status(400).json({ message: "CPF inválido: informe 11 dígitos ou deixe em branco." });
+      }
+    }
+
+    let novaCargaCadastro =
+      aulas !== undefined && aulas !== null && aulas !== ""
+        ? Math.max(0, Number(aulas) || 0)
+        : Math.max(0, Number(atual.aulas) || 0);
+
+    const anoEfetivo = normalizarAnoLetivoParam(ano_letivo || ano, getAnoLetivoAtual());
+
+    if (aulas !== undefined && aulas !== null && aulas !== "") {
+      const { vinculos: vincAno, agrupamentos: agrAno } =
+        await carregarVinculosEAgrupamentosProfessorAno(connPatch, {
+          escolaId: escola_id,
+          professorId: profId,
+          anoLetivo: anoEfetivo,
+          profRow: atual,
+          lockVinculos: true,
+        });
+
+      const coerencia = avaliarCoerenciaCadastroComVinculos({
+        novaCargaCadastro,
+        vinculosAtuais: vincAno,
+        agrupamentosAtuais: agrAno,
+      });
+
+      if (!coerencia.ok) {
+        if (
+          Boolean(ajustar_vinculo_unico) &&
+          coerencia.pode_ajustar_vinculo_unico &&
+          coerencia.vinculo_unico?.id
+        ) {
+          await connPatch.query(
+            `UPDATE professor_vinculos
+                SET aulas = ?
+              WHERE id = ? AND professor_id = ? AND escola_id = ?`,
+            [novaCargaCadastro, coerencia.vinculo_unico.id, profId, escola_id]
+          );
+        } else {
+          await connPatch.rollback();
+          return res.status(409).json({
+            code: "CADASTRO_MENOR_QUE_VINCULOS",
+            message: `A carga de cadastro informada (${novaCargaCadastro}h) é menor que a soma atual dos vínculos do professor em ${anoEfetivo} (${coerencia.carga_vinculos_atual}h).`,
+            carga_cadastro_proposta: novaCargaCadastro,
+            carga_vinculos_atual: coerencia.carga_vinculos_atual,
+            diferenca: coerencia.diferenca,
+            qtd_vinculos: coerencia.qtd_vinculos,
+            pode_ajustar_vinculo_unico: coerencia.pode_ajustar_vinculo_unico,
+            vinculo_unico: coerencia.vinculo_unico
+              ? {
+                  id: coerencia.vinculo_unico.id,
+                  turno: coerencia.vinculo_unico.turno,
+                  disciplina_id: coerencia.vinculo_unico.disciplina_id,
+                  disciplina_nome: coerencia.vinculo_unico.disciplina_nome,
+                  aulas: Number(coerencia.vinculo_unico.aulas) || 0,
+                  semestre: Number(coerencia.vinculo_unico.semestre) || 0,
+                }
+              : null,
+            ano_letivo: anoEfetivo,
+          });
+        }
+      } else if (coerencia.qtd_vinculos === 0 && turno && disciplina_id) {
+        // Caso o docente ainda não possuísse nenhum vínculo no ano letivo e tenha preenchido Turno + Disciplina na edição:
+        await upsertVinculoConsolidado(connPatch, {
+          escolaId: escola_id,
+          professorId: profId,
+          turno: String(turno).trim().toUpperCase(),
+          disciplinaId: Number(disciplina_id),
+          etapaId: null,
+          aulas: novaCargaCadastro,
+          semestre: 0,
+          anoLetivo: anoEfetivo,
+        });
       }
     }
 
@@ -4794,110 +5178,221 @@ router.patch("/:id/dados-basicos", verificarEscola, async (req, res) => {
       setClauses.push("eh_vaga_generica = ?");
       setParams.push(novaFlagVaga);
     }
+    if (aulas !== undefined && aulas !== null && aulas !== "") {
+      setClauses.push("aulas = ?");
+      setParams.push(novaCargaCadastro);
+    }
+    if (turno && disciplina_id && (!atual.disciplina_id || !atual.turno)) {
+      setClauses.push("turno = ?", "disciplina_id = ?");
+      setParams.push(String(turno).trim().toUpperCase(), Number(disciplina_id));
+    }
     setParams.push(profId, escola_id);
 
-    await pool.query(
+    await connPatch.query(
       `UPDATE professores SET ${setClauses.join(", ")} WHERE id = ? AND escola_id = ?`,
       setParams
     );
 
     if (novoCpf) {
-      await pool.query(
+      await connPatch.query(
         `INSERT IGNORE INTO usuarios (cpf, nome, perfil, escola_id, senha_hash, ativo)
            VALUES (?, UPPER(?), 'professor', ?, '', 1)`,
         [novoCpf, novoNome, escola_id]
       );
     }
 
+    await connPatch.commit();
+
     return res.json({
       ok: true,
-      message: "Cadastro do professor atualizado mantendo 100% da grade e modulação.",
+      message: "Cadastro do professor atualizado mantendo 100% da coerência de carga e grade horária.",
       professor: {
         id: profId,
         nome: novoNome.toUpperCase(),
         apelido: novoApelido,
         cpf: novoCpf,
+        aulas: novaCargaCadastro,
+        carga_cadastro: novaCargaCadastro,
         eh_vaga_generica: novaFlagVaga,
       },
     });
   } catch (err) {
+    try {
+      await connPatch.rollback();
+    } catch {}
     console.error("Erro ao atualizar dados básicos do professor:", err);
     return res.status(500).json({ message: "Erro ao atualizar professor." });
+  } finally {
+    connPatch.release();
   }
 });
 
 // ────────────────────────────────────────────────
 // POST: Adicionar vínculo a professor existente
-// Body: { turno, disciplina_id, etapa_id, aulas, semestre }
+// Body: { turno, disciplina_id, etapa_id, aulas, semestre, ano_letivo, atualizar_carga_cadastro, nova_carga_cadastro }
 // ────────────────────────────────────────────────
 router.post("/:id/vinculos", verificarEscola, async (req, res) => {
+  const connVinc = await pool.getConnection();
   try {
     const profId = Number(req.params.id);
     const { escola_id } = req.user;
-    const { turno, disciplina_id, etapa_id = null, aulas = 0, semestre = 0, ano_letivo = null, ano = null } = req.body;
+    const {
+      turno,
+      disciplina_id,
+      etapa_id = null,
+      aulas = 0,
+      semestre = 0,
+      ano_letivo = null,
+      ano = null,
+      atualizar_carga_cadastro = false,
+      nova_carga_cadastro = null,
+    } = req.body || {};
     const anoPadraoVinc = getAnoLetivoAtual();
     const anoVinc = normalizarAnoLetivoParam(ano_letivo || ano, anoPadraoVinc);
+    const aulasNum = Number(aulas);
 
     if (!turno || !disciplina_id) {
       return res.status(400).json({ message: "turno e disciplina_id são obrigatórios." });
     }
-    if (aulas < 0 || aulas > 40) {
-      return res.status(400).json({ message: "aulas deve ser entre 0 e 40." });
+    if (Number.isNaN(aulasNum) || aulasNum < 0 || aulasNum > 45) {
+      return res.status(400).json({ message: "aulas deve ser entre 0 e 45." });
     }
 
-    // Verifica se professor pertence à escola
-    const [[prof]] = await pool.query(
-      `SELECT id FROM professores WHERE id = ? AND escola_id = ? LIMIT 1`,
+    await connVinc.beginTransaction();
+
+    // Verifica pertencimento multi-tenant e bloqueia linha do professor para coerência atômica de carga
+    const [[prof]] = await connVinc.query(
+      `SELECT id, nome, turno, disciplina_id, COALESCE(aulas, 0) AS aulas, status
+         FROM professores
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1
+        FOR UPDATE`,
       [profId, escola_id]
     );
-    if (!prof) return res.status(404).json({ message: "Professor não encontrado." });
+    if (!prof) {
+      await connVinc.rollback();
+      return res.status(404).json({ message: "Professor não encontrado." });
+    }
 
     const semVal = Number(semestre) || 0;
     const etapaVal = etapa_id ? Number(etapa_id) : null;
+    const turnoUpper = String(turno).trim().toUpperCase();
 
-    // Insere ou atualiza o vínculo no ano_letivo solicitado sem gerar linhas duplicadas quando etapa_id é NULL
-    const connVinc = await pool.getConnection();
-    try {
-      await connVinc.beginTransaction();
-      await upsertVinculoConsolidado(connVinc, {
+    const { vinculos: vincAtuais, agrupamentos: agrAtuais } =
+      await carregarVinculosEAgrupamentosProfessorAno(connVinc, {
         escolaId: escola_id,
         professorId: profId,
-        turno,
-        disciplinaId: disciplina_id,
-        etapaId: etapaVal,
-        aulas: Number(aulas) || 0,
-        semestre: semVal,
         anoLetivo: anoVinc,
+        profRow: prof,
+        lockVinculos: true,
       });
-      await connVinc.commit();
-    } catch (vErr) {
-      try { await connVinc.rollback(); } catch {}
-      throw vErr;
-    } finally {
-      connVinc.release();
+
+    const coerencia = avaliarCoerenciaVinculoComCadastro({
+      aulasCadastroBruto: prof.aulas,
+      vinculosAtuais: vincAtuais,
+      agrupamentosAtuais: agrAtuais,
+      modo: "criar",
+      vinculoId: null,
+      novoVinculo: {
+        turno: turnoUpper,
+        disciplina_id: Number(disciplina_id),
+        etapa_id: etapaVal,
+        semestre: semVal,
+        aulas: aulasNum,
+      },
+    });
+
+    if (!coerencia.ok && !Boolean(atualizar_carga_cadastro)) {
+      await connVinc.rollback();
+      return res.status(409).json({
+        code: "CARGA_VINCULOS_EXCEDE_CADASTRO",
+        message: `A soma das cargas dos vínculos (${coerencia.nova_carga_vinculos}h) ultrapassa a carga de cadastro do professor (${coerencia.carga_cadastro}h).`,
+        carga_cadastro: coerencia.carga_cadastro,
+        carga_antes: coerencia.carga_antes,
+        nova_carga_vinculos: coerencia.nova_carga_vinculos,
+        excedente: coerencia.excedente,
+        max_aulas_este_vinculo: coerencia.max_aulas_este_vinculo,
+        outros_vinculos_ja_excedem: coerencia.outros_vinculos_ja_excedem,
+        ano_letivo: anoVinc,
+      });
     }
 
-    // Atualiza legado somente quando editando o ano vigente/anterior (preserva 2026 intacto durante planejamento 2027)
-    if (anoVinc <= anoPadraoVinc) {
-      await pool.query(
-        `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
-        [disciplina_id, turno, aulas, profId, escola_id]
+    await upsertVinculoConsolidado(connVinc, {
+      escolaId: escola_id,
+      professorId: profId,
+      turno: turnoUpper,
+      disciplinaId: Number(disciplina_id),
+      etapaId: etapaVal,
+      aulas: aulasNum,
+      semestre: semVal,
+      anoLetivo: anoVinc,
+    });
+
+    let cargaCadastroAtualizada = coerencia.carga_cadastro;
+    if (coerencia.is_bootstrap_zero) {
+      cargaCadastroAtualizada = coerencia.nova_carga_vinculos;
+      await connVinc.query(
+        `UPDATE professores
+            SET aulas = ?,
+                turno = COALESCE(turno, ?),
+                disciplina_id = COALESCE(disciplina_id, ?)
+          WHERE id = ? AND escola_id = ?`,
+        [cargaCadastroAtualizada, turnoUpper, Number(disciplina_id), profId, escola_id]
+      );
+    } else if (Boolean(atualizar_carga_cadastro)) {
+      const solicitado = Number(nova_carga_cadastro);
+      cargaCadastroAtualizada = Math.min(
+        60,
+        Math.max(
+          coerencia.nova_carga_vinculos,
+          Number.isFinite(solicitado) && solicitado > 0 ? solicitado : coerencia.nova_carga_vinculos
+        )
+      );
+      await connVinc.query(
+        `UPDATE professores
+            SET aulas = ?,
+                turno = COALESCE(turno, ?),
+                disciplina_id = COALESCE(disciplina_id, ?)
+          WHERE id = ? AND escola_id = ?`,
+        [cargaCadastroAtualizada, turnoUpper, Number(disciplina_id), profId, escola_id]
+      );
+    } else if (!prof.disciplina_id || !prof.turno) {
+      await connVinc.query(
+        `UPDATE professores
+            SET turno = COALESCE(turno, ?),
+                disciplina_id = COALESCE(disciplina_id, ?)
+          WHERE id = ? AND escola_id = ?`,
+        [turnoUpper, Number(disciplina_id), profId, escola_id]
       );
     }
 
-    res.status(201).json({ message: "Vínculo adicionado com sucesso." });
+    await connVinc.commit();
+
+    res.status(201).json({
+      ok: true,
+      message: Boolean(atualizar_carga_cadastro)
+        ? `Vínculo adicionado e carga de cadastro atualizada para ${cargaCadastroAtualizada}h.`
+        : "Vínculo adicionado com sucesso.",
+      carga_cadastro: cargaCadastroAtualizada,
+      carga_vinculos: coerencia.nova_carga_vinculos,
+    });
   } catch (err) {
+    try {
+      await connVinc.rollback();
+    } catch {}
     if (err.code === "ER_DUP_ENTRY") {
       return res.status(409).json({ message: "Professor já tem este vínculo (turno + disciplina + semestre)." });
     }
     console.error("Erro ao adicionar vínculo:", err);
     res.status(500).json({ message: "Erro ao adicionar vínculo." });
+  } finally {
+    connVinc.release();
   }
 });
 
 // ────────────────────────────────────────────────
 // PUT: Editar vínculo específico de professor existente
-// Body: { turno, disciplina_id, etapa_id, aulas, semestre, ano_letivo }
+// Body: { turno, disciplina_id, etapa_id, aulas, semestre, ano_letivo, atualizar_carga_cadastro, nova_carga_cadastro }
 // Funciona tanto para escolas completas (Educa.Melhor) quanto para HORARIOS_STANDALONE
 // ────────────────────────────────────────────────
 router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
@@ -4915,6 +5410,8 @@ router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
       semestre = 0,
       ano_letivo = null,
       ano = null,
+      atualizar_carga_cadastro = false,
+      nova_carga_cadastro = null,
     } = req.body || {};
 
     const anoPadraoVinc = getAnoLetivoAtual();
@@ -4931,25 +5428,80 @@ router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
     if (!turnoUpper || !discIdNum) {
       return res.status(400).json({ message: "turno e disciplina_id são obrigatórios." });
     }
-    if (Number.isNaN(aulasNum) || aulasNum < 0 || aulasNum > 40) {
-      return res.status(400).json({ message: "aulas deve ser entre 0 e 40." });
+    if (Number.isNaN(aulasNum) || aulasNum < 0 || aulasNum > 45) {
+      return res.status(400).json({ message: "aulas deve ser entre 0 e 45." });
     }
     if (![0, 1, 2].includes(semVal)) {
       return res.status(400).json({ message: "semestre inválido (use 0=Anual, 1=1º Sem ou 2=2º Sem)." });
     }
 
-    // Verifica pertencimento multi-tenant do professor e da disciplina à escola autenticada
-    const [[[prof]], [[disc]]] = await Promise.all([
-      connVinc.query(`SELECT id FROM professores WHERE id = ? AND escola_id = ? LIMIT 1`, [profId, escola_id]),
-      connVinc.query(`SELECT id FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1`, [discIdNum, escola_id]),
-    ]);
-    if (!prof) return res.status(404).json({ message: "Professor não encontrado nesta escola." });
-    if (!disc) return res.status(404).json({ message: "Disciplina não encontrada nesta escola." });
-
     await connVinc.beginTransaction();
+
+    // Verifica pertencimento multi-tenant do professor e da disciplina à escola autenticada (com lock no professor)
+    const [[[prof]], [[disc]]] = await Promise.all([
+      connVinc.query(
+        `SELECT id, nome, turno, disciplina_id, COALESCE(aulas, 0) AS aulas, status
+           FROM professores
+          WHERE id = ? AND escola_id = ?
+          LIMIT 1
+          FOR UPDATE`,
+        [profId, escola_id]
+      ),
+      connVinc.query(`SELECT id FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1`, [
+        discIdNum,
+        escola_id,
+      ]),
+    ]);
+    if (!prof) {
+      await connVinc.rollback();
+      return res.status(404).json({ message: "Professor não encontrado nesta escola." });
+    }
+    if (!disc) {
+      await connVinc.rollback();
+      return res.status(404).json({ message: "Disciplina não encontrada nesta escola." });
+    }
 
     // Caso especial de registro legado sem linha prévia em professor_vinculos (vinculo_id === 0)
     if (vinculoId === 0) {
+      const { vinculos: vincAtuaisLeg, agrupamentos: agrAtuaisLeg } =
+        await carregarVinculosEAgrupamentosProfessorAno(connVinc, {
+          escolaId: escola_id,
+          professorId: profId,
+          anoLetivo: anoVincReq,
+          profRow: prof,
+          lockVinculos: true,
+        });
+
+      const coerenciaLeg = avaliarCoerenciaVinculoComCadastro({
+        aulasCadastroBruto: prof.aulas,
+        vinculosAtuais: vincAtuaisLeg,
+        agrupamentosAtuais: agrAtuaisLeg,
+        modo: "editar",
+        vinculoId: 0,
+        novoVinculo: {
+          turno: turnoUpper,
+          disciplina_id: discIdNum,
+          etapa_id: etapa_id ? Number(etapa_id) : null,
+          semestre: semVal,
+          aulas: aulasNum,
+        },
+      });
+
+      if (!coerenciaLeg.ok && !Boolean(atualizar_carga_cadastro)) {
+        await connVinc.rollback();
+        return res.status(409).json({
+          code: "CARGA_VINCULOS_EXCEDE_CADASTRO",
+          message: `A soma das cargas dos vínculos (${coerenciaLeg.nova_carga_vinculos}h) ultrapassa a carga de cadastro do professor (${coerenciaLeg.carga_cadastro}h).`,
+          carga_cadastro: coerenciaLeg.carga_cadastro,
+          carga_antes: coerenciaLeg.carga_antes,
+          nova_carga_vinculos: coerenciaLeg.nova_carga_vinculos,
+          excedente: coerenciaLeg.excedente,
+          max_aulas_este_vinculo: coerenciaLeg.max_aulas_este_vinculo,
+          outros_vinculos_ja_excedem: coerenciaLeg.outros_vinculos_ja_excedem,
+          ano_letivo: anoVincReq,
+        });
+      }
+
       const up = await upsertVinculoConsolidado(connVinc, {
         escolaId: escola_id,
         professorId: profId,
@@ -4960,14 +5512,37 @@ router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
         semestre: semVal,
         anoLetivo: anoVincReq,
       });
-      await connVinc.commit();
-      if (anoVincReq <= anoPadraoVinc) {
-        await pool.query(
+
+      let cargaCadastroFinalLeg = coerenciaLeg.carga_cadastro;
+      if (coerenciaLeg.is_bootstrap_zero || Boolean(atualizar_carga_cadastro)) {
+        const solicitado = Number(nova_carga_cadastro);
+        cargaCadastroFinalLeg = coerenciaLeg.is_bootstrap_zero
+          ? coerenciaLeg.nova_carga_vinculos
+          : Math.min(
+              60,
+              Math.max(
+                coerenciaLeg.nova_carga_vinculos,
+                Number.isFinite(solicitado) && solicitado > 0
+                  ? solicitado
+                  : coerenciaLeg.nova_carga_vinculos
+              )
+            );
+        await connVinc.query(
           `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
-          [discIdNum, turnoUpper, aulasNum, profId, escola_id]
+          [discIdNum, turnoUpper, cargaCadastroFinalLeg, profId, escola_id]
         );
       }
-      return res.json({ ok: true, id: up.id, message: "Vínculo atualizado com sucesso." });
+
+      await connVinc.commit();
+      return res.json({
+        ok: true,
+        id: up.id,
+        carga_cadastro: cargaCadastroFinalLeg,
+        carga_vinculos: coerenciaLeg.nova_carga_vinculos,
+        message: Boolean(atualizar_carga_cadastro)
+          ? `Vínculo atualizado e carga de cadastro ajustada para ${cargaCadastroFinalLeg}h.`
+          : "Vínculo atualizado com sucesso.",
+      });
     }
 
     const [[vincAtual]] = await connVinc.query(
@@ -5014,6 +5589,45 @@ router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
       });
     }
 
+    const { vinculos: vincAtuais, agrupamentos: agrAtuais } =
+      await carregarVinculosEAgrupamentosProfessorAno(connVinc, {
+        escolaId: escola_id,
+        professorId: profId,
+        anoLetivo: anoEfetivo,
+        profRow: prof,
+        lockVinculos: true,
+      });
+
+    const coerencia = avaliarCoerenciaVinculoComCadastro({
+      aulasCadastroBruto: prof.aulas,
+      vinculosAtuais: vincAtuais,
+      agrupamentosAtuais: agrAtuais,
+      modo: "editar",
+      vinculoId,
+      novoVinculo: {
+        turno: turnoUpper,
+        disciplina_id: discIdNum,
+        etapa_id: etapaVal,
+        semestre: semVal,
+        aulas: aulasNum,
+      },
+    });
+
+    if (!coerencia.ok && !Boolean(atualizar_carga_cadastro)) {
+      await connVinc.rollback();
+      return res.status(409).json({
+        code: "CARGA_VINCULOS_EXCEDE_CADASTRO",
+        message: `A soma das cargas dos vínculos (${coerencia.nova_carga_vinculos}h) ultrapassa a carga de cadastro do professor (${coerencia.carga_cadastro}h).`,
+        carga_cadastro: coerencia.carga_cadastro,
+        carga_antes: coerencia.carga_antes,
+        nova_carga_vinculos: coerencia.nova_carga_vinculos,
+        excedente: coerencia.excedente,
+        max_aulas_este_vinculo: coerencia.max_aulas_este_vinculo,
+        outros_vinculos_ja_excedem: coerencia.outros_vinculos_ja_excedem,
+        ano_letivo: anoEfetivo,
+      });
+    }
+
     await connVinc.query(
       `UPDATE professor_vinculos
           SET turno = ?,
@@ -5026,17 +5640,53 @@ router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
       [turnoUpper, discIdNum, etapaVal, aulasNum, semVal, vinculoId, profId, escola_id]
     );
 
-    await connVinc.commit();
-
-    // Sincroniza colunas legadas somente no ano vigente/anterior (preserva 2026 intacto durante planejamento 2027)
-    if (anoEfetivo <= anoPadraoVinc) {
-      await pool.query(
-        `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
-        [discIdNum, turnoUpper, aulasNum, profId, escola_id]
+    let cargaCadastroFinal = coerencia.carga_cadastro;
+    if (coerencia.is_bootstrap_zero) {
+      cargaCadastroFinal = coerencia.nova_carga_vinculos;
+      await connVinc.query(
+        `UPDATE professores
+            SET aulas = ?,
+                turno = COALESCE(turno, ?),
+                disciplina_id = COALESCE(disciplina_id, ?)
+          WHERE id = ? AND escola_id = ?`,
+        [cargaCadastroFinal, turnoUpper, discIdNum, profId, escola_id]
+      );
+    } else if (Boolean(atualizar_carga_cadastro)) {
+      const solicitado = Number(nova_carga_cadastro);
+      cargaCadastroFinal = Math.min(
+        60,
+        Math.max(
+          coerencia.nova_carga_vinculos,
+          Number.isFinite(solicitado) && solicitado > 0 ? solicitado : coerencia.nova_carga_vinculos
+        )
+      );
+      await connVinc.query(
+        `UPDATE professores
+            SET aulas = ?,
+                turno = COALESCE(turno, ?),
+                disciplina_id = COALESCE(disciplina_id, ?)
+          WHERE id = ? AND escola_id = ?`,
+        [cargaCadastroFinal, turnoUpper, discIdNum, profId, escola_id]
+      );
+    } else if (anoEfetivo <= anoPadraoVinc && vincAtuais.length <= 1) {
+      // Preserva turno/disciplina legada sem jamais encolher `professores.aulas` abaixo da carga cadastrada
+      await connVinc.query(
+        `UPDATE professores SET disciplina_id = ?, turno = ? WHERE id = ? AND escola_id = ?`,
+        [discIdNum, turnoUpper, profId, escola_id]
       );
     }
 
-    return res.json({ ok: true, id: vinculoId, message: "Vínculo atualizado com sucesso." });
+    await connVinc.commit();
+
+    return res.json({
+      ok: true,
+      id: vinculoId,
+      carga_cadastro: cargaCadastroFinal,
+      carga_vinculos: coerencia.nova_carga_vinculos,
+      message: Boolean(atualizar_carga_cadastro)
+        ? `Vínculo atualizado e carga de cadastro ajustada para ${cargaCadastroFinal}h.`
+        : "Vínculo atualizado com sucesso.",
+    });
   } catch (err) {
     try {
       await connVinc.rollback();
@@ -5089,7 +5739,7 @@ PUT: Atualizar professor
 router.put("/:id", verificarEscola, async (req, res) => {
   try {
     const { id } = req.params;
-    const { disciplina_id, aulas, turno } = req.body;
+    const { disciplina_id, aulas, turno, ano_letivo = null, ano = null } = req.body;
     const { escola_id } = req.user;
 
     if (!turno || !disciplina_id || aulas == null) {
@@ -5097,12 +5747,12 @@ router.put("/:id", verificarEscola, async (req, res) => {
         .status(400)
         .json({ message: "Turno, disciplina e aulas são obrigatórios na edição." });
     }
-    if (aulas < 0 || aulas > 40) {
-      return res.status(400).json({ message: "Número de aulas deve estar entre 0 e 40." });
+    if (aulas < 0 || aulas > 60) {
+      return res.status(400).json({ message: "Número de aulas deve estar entre 0 e 60." });
     }
 
     const [[profAtual]] = await pool.query(
-      "SELECT cpf FROM professores WHERE id = ? AND escola_id = ?",
+      "SELECT id, cpf, turno, disciplina_id, COALESCE(aulas, 0) AS aulas, status FROM professores WHERE id = ? AND escola_id = ?",
       [id, escola_id]
     );
 
@@ -5110,13 +5760,43 @@ router.put("/:id", verificarEscola, async (req, res) => {
       return res.status(404).json({ message: "Professor não encontrado." });
     }
 
-    const [[existente]] = await pool.query(
-      "SELECT id FROM professores WHERE cpf = ? AND escola_id = ? AND disciplina_id = ? AND turno = ? AND id != ? LIMIT 1",
-      [profAtual.cpf, escola_id, disciplina_id, turno, id]
-    );
+    const anoEfetivo = normalizarAnoLetivoParam(ano_letivo || ano, getAnoLetivoAtual());
+    const { vinculos: vincAno, agrupamentos: agrAno } =
+      await carregarVinculosEAgrupamentosProfessorAno(pool, {
+        escolaId: escola_id,
+        professorId: Number(id),
+        anoLetivo: anoEfetivo,
+        profRow: profAtual,
+      });
 
-    if (existente) {
-      return res.status(409).json({ message: "Já existe um pré-cadastro para este professor com esta mesma disciplina no mesmo turno." });
+    const coerencia = avaliarCoerenciaCadastroComVinculos({
+      novaCargaCadastro: Number(aulas) || 0,
+      vinculosAtuais: vincAno,
+      agrupamentosAtuais: agrAno,
+    });
+
+    if (!coerencia.ok) {
+      return res.status(409).json({
+        code: "CADASTRO_MENOR_QUE_VINCULOS",
+        message: `A carga de cadastro informada (${coerencia.carga_cadastro_proposta}h) é menor que a soma atual dos vínculos do professor em ${anoEfetivo} (${coerencia.carga_vinculos_atual}h).`,
+        carga_cadastro_proposta: coerencia.carga_cadastro_proposta,
+        carga_vinculos_atual: coerencia.carga_vinculos_atual,
+        diferenca: coerencia.diferenca,
+        qtd_vinculos: coerencia.qtd_vinculos,
+        pode_ajustar_vinculo_unico: coerencia.pode_ajustar_vinculo_unico,
+        ano_letivo: anoEfetivo,
+      });
+    }
+
+    if (profAtual.cpf && !isCpfPlaceholderVaga(profAtual.cpf)) {
+      const [[existente]] = await pool.query(
+        "SELECT id FROM professores WHERE cpf = ? AND escola_id = ? AND disciplina_id = ? AND turno = ? AND id != ? LIMIT 1",
+        [profAtual.cpf, escola_id, disciplina_id, turno, id]
+      );
+
+      if (existente) {
+        return res.status(409).json({ message: "Já existe um pré-cadastro para este professor com esta mesma disciplina no mesmo turno." });
+      }
     }
 
     const [result] = await pool.query(
