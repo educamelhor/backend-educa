@@ -34,6 +34,9 @@ import {
   registrarSessaoUnicaHorarios,
   validarLimiteTurmasStandalone,
   extrairIpClienteESubnet,
+  registrarEventoFunilHorarios,
+  notificarNovoTrialHorarios,
+  notificarCheckoutEmitidoHorarios,
   MODULOS_SUITE_HORARIOS_STANDALONE,
 } from "../services/escolaHorariosSchemaService.js";
 import { inferirCodigoCanonicoDisciplina, inferirSerieOrdem } from "../services/onda1Fundacao2027Service.js";
@@ -88,6 +91,36 @@ publicHorariosSignupRouter.get("/planos", async (_req, res) => {
   } catch (err) {
     console.error("[HORARIOS_PUBLIC][PLANOS] Erro:", err?.message);
     return res.status(500).json({ ok: false, message: "Erro ao carregar planos do Educa Horários." });
+  }
+});
+
+const EVENTOS_FUNIL_PERMITIDOS = new Set([
+  "VIEW_LANDING",
+  "CLICK_CTA_CADASTRO",
+  "CLICK_WHATSAPP",
+]);
+
+publicHorariosSignupRouter.post("/evento-funil", rateLimitPublicSignup, async (req, res) => {
+  try {
+    const eventoRaw = String(req.body?.evento || "").trim().toUpperCase();
+    if (!EVENTOS_FUNIL_PERMITIDOS.has(eventoRaw)) {
+      return res.status(400).json({ ok: false });
+    }
+    const { ip } = extrairIpClienteESubnet(req);
+    const origemCanal = String(req.body?.origem_canal || "").trim().slice(0, 80) || null;
+    const detalhe = String(req.body?.detalhe || "").trim().slice(0, 180) || null;
+    const userAgent = String(req.headers?.["user-agent"] || "").slice(0, 250);
+
+    await registrarEventoFunilHorarios(pool, {
+      evento: eventoRaw,
+      origemCanal,
+      userAgent,
+      detalhe,
+      ip,
+    });
+    return res.json({ ok: true });
+  } catch {
+    return res.json({ ok: true });
   }
 });
 
@@ -252,6 +285,14 @@ publicHorariosSignupRouter.post("/solicitar-cadastro", rateLimitPublicSignup, as
         message: "Serviço de envio de e-mail temporariamente indisponível. Tente novamente em instantes.",
       });
     }
+
+    registrarEventoFunilHorarios(pool, {
+      evento: "SOLICITOU_OTP",
+      origemCanal: origem,
+      userAgent,
+      detalhe: `${nomeEscola} (${cidade}/${estado})`,
+      ip: ipOrigem,
+    }).catch(() => {});
 
     return res.json({
       ok: true,
@@ -458,6 +499,17 @@ publicHorariosSignupRouter.post("/confirmar-cadastro", rateLimitPublicSignup, as
       { expiresIn: "8h" }
     );
 
+    notificarNovoTrialHorarios(pool, {
+      escolaId,
+      nomeEscola: dados.nome_escola,
+      origem: dados.origem,
+      cidade: dados.cidade,
+      estado: dados.estado,
+      nomeDiretor: dados.nome_diretor,
+      emailDiretor: dados.email,
+      telefoneDiretor: dados.telefone,
+    }).catch(() => {});
+
     return res.status(201).json({
       ok: true,
       token,
@@ -627,7 +679,7 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
       [escolaId]
     );
 
-    const descPct = Math.min(Math.max(Number(assAtual?.desconto_percentual_custom || 0), 0), 90);
+    const descPct = Math.min(Math.max(Number(assAtual?.desconto_percentual_custom || 0), 0), 99.5);
     const valorBase = Number(planoSolicitado.valor_anual || 590);
     const valorDesconto = Number(((valorBase * descPct) / 100).toFixed(2));
     const valorTotal = Math.max(5, Number((valorBase - valorDesconto).toFixed(2)));
@@ -806,6 +858,17 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
         WHERE id = ? LIMIT 1`,
       [faturaId]
     );
+
+    notificarCheckoutEmitidoHorarios(pool, {
+      escolaId,
+      nomeEscola: escolaRow.nome,
+      nomePlano: planoSolicitado.nome_plano,
+      valorTotal,
+      sacadoNome,
+      sacadoEmail,
+      sacadoTelefone,
+      faturaId,
+    }).catch(() => {});
 
     return res.status(201).json({
       ok: true,

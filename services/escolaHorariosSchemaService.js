@@ -6,6 +6,7 @@
 
 import crypto from "crypto";
 import pool from "../db.js";
+import { enviarEmail, isMailerConfigurado } from "./mailer.js";
 
 let _escolaHorariosSchemaReady = false;
 
@@ -380,6 +381,22 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
+    // 12) Telemetria de Funil Comercial (Acessos ao link /horarios, cliques em Criar Conta, OTP, Trial, Checkout e Pagamento)
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_funil_eventos (
+        id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        evento          VARCHAR(40) NOT NULL,
+        origem_canal    VARCHAR(80) DEFAULT NULL,
+        dispositivo     VARCHAR(24) DEFAULT NULL,
+        detalhe         VARCHAR(180) DEFAULT NULL,
+        escola_id       INT DEFAULT NULL,
+        ip_mascarado    VARCHAR(48) DEFAULT NULL,
+        created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_hfe_evento_created (evento, created_at),
+        INDEX idx_hfe_created (created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
     _escolaHorariosSchemaReady = true;
   } catch (err) {
     console.error("[HORARIOS_SAAS][ENSURE_SCHEMA] Erro:", err?.message || err);
@@ -722,6 +739,16 @@ export async function liquidarFaturaHorariosAtomica(
 
     await conn.commit();
     invalidarCacheEscolaHorarios(fatura.escola_id);
+
+    // Dispara notificações executivas assíncronas (Escola + CEO) sem bloquear a liquidação
+    notificarPagamentoConfirmadoHorarios(dbPool, {
+      faturaId: fatura.id,
+      escolaId: fatura.escola_id,
+      planoCodigo: fatura.plano_codigo,
+      valorTotal: fatura.valor_total,
+      origemBaixa: manualCeoId ? "BAIXA_MANUAL_CEO" : "ASAAS_AUTOMATICO",
+    }).catch(() => {});
+
     return { ok: true, fatura_id: fatura.id, escola_id: fatura.escola_id };
   } catch (err) {
     try {
@@ -1217,4 +1244,274 @@ export async function validarLimiteTurmasStandalone(
     };
   }
   return { ok: true };
+}
+
+function mascararIpLgpd(ip = "") {
+  const s = String(ip || "").trim();
+  if (!s) return null;
+  if (s.includes(".")) {
+    const p = s.split(".");
+    if (p.length >= 4) return `${p[0]}.${p[1]}.${p[2]}.***`;
+  }
+  return `${s.slice(0, 8)}***`;
+}
+
+export async function registrarEventoFunilHorarios(
+  dbConn = pool,
+  { evento, origemCanal = null, userAgent = "", detalhe = null, escolaId = null, ip = "" }
+) {
+  try {
+    await ensureEscolaHorariosSchema(dbConn);
+    const ua = String(userAgent || "");
+    const dispositivo = /Mobile|Android|iPhone|iPad/i.test(ua) ? "Mobile" : "Desktop";
+    await dbConn.query(
+      `INSERT INTO horarios_funil_eventos
+        (evento, origem_canal, dispositivo, detalhe, escola_id, ip_mascarado)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        String(evento || "VIEW_LANDING").slice(0, 40),
+        origemCanal ? String(origemCanal).slice(0, 80) : null,
+        dispositivo,
+        detalhe ? String(detalhe).slice(0, 180) : null,
+        escolaId ? Number(escolaId) : null,
+        mascararIpLgpd(ip),
+      ]
+    );
+  } catch {
+    // Telemetria nunca interrompe o fluxo principal
+  }
+}
+
+export async function obterEmailsAlertaCeo(dbConn = pool) {
+  const set = new Set();
+  const envCeo = String(process.env.CEO_ALERT_EMAIL || process.env.SMTP_USER || process.env.MAIL_USER || "")
+    .trim()
+    .toLowerCase();
+  if (envCeo && envCeo.includes("@") && !envCeo.startsWith("demo@")) {
+    set.add(envCeo);
+  }
+  try {
+    const [rows] = await dbConn.query(
+      `SELECT DISTINCT LOWER(TRIM(email)) AS email
+         FROM usuarios
+        WHERE ativo = 1
+          AND email IS NOT NULL
+          AND email LIKE '%@%'
+          AND COALESCE(escola_id, 0) <= 0
+          AND LOWER(COALESCE(perfil, '')) IN ('super_admin', 'admin_global', 'ceo', 'plataforma')
+        LIMIT 5`
+    );
+    for (const r of rows || []) {
+      if (r.email && !r.email.startsWith("demo@")) set.add(r.email);
+    }
+  } catch {}
+  return [...set];
+}
+
+function linkWhatsAppDiretorE164(telefone, texto) {
+  const d = String(telefone || "").replace(/\D/g, "");
+  if (d.length < 10) return null;
+  const e164 = d.startsWith("55") && d.length >= 12 ? d : `55${d}`;
+  return `https://wa.me/${e164}?text=${encodeURIComponent(texto)}`;
+}
+
+export async function notificarNovoTrialHorarios(
+  dbConn = pool,
+  { escolaId, nomeEscola, origem, cidade, estado, nomeDiretor, emailDiretor, telefoneDiretor }
+) {
+  await registrarEventoFunilHorarios(dbConn, {
+    evento: "CONFIRMOU_TRIAL",
+    origemCanal: origem,
+    detalhe: `${nomeEscola} (${cidade}/${estado})`,
+    escolaId,
+  });
+
+  if (!isMailerConfigurado()) return;
+  const formatarMoeda = (v) =>
+    Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+
+  // 1) Boas-vindas para o Diretor da Escola
+  if (emailDiretor && emailDiretor.includes("@")) {
+    enviarEmail({
+      to: emailDiretor,
+      subject: `Bem-vindo ao Educa Horários — Ambiente de ${nomeEscola} Liberado!`,
+      text:
+        `Olá, ${nomeDiretor}!\n\n` +
+        `O ambiente gratuito de 7 dias da instituição ${nomeEscola} já está ativo em https://sistemaeducamelhor.com.br/login\n\n` +
+        `Próximo passo: use o Setup Rápido BNCC para criar suas turmas em 2 minutos e rodar o gerador em 100%.\n` +
+        `Qualquer dúvida, nosso suporte em Brasília atende no WhatsApp (61) 99935-1166.`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 16px;">
+          <h2 style="color: #1e3a8a; margin-top: 0;">Educa Horários — Seu Ambiente Está Liberado!</h2>
+          <p>Olá, <strong>${nomeDiretor}</strong>!</p>
+          <p>O ambiente de avaliação gratuita (7 dias) da instituição <strong>${nomeEscola}</strong> (${cidade}/${estado}) foi ativado com sucesso.</p>
+          <ul style="color: #334155; font-size: 14px; line-height: 1.6;">
+            <li><strong>E-mail de acesso:</strong> ${emailDiretor}</li>
+            <li><strong>Acesso direto:</strong> <a href="https://sistemaeducamelhor.com.br/login">https://sistemaeducamelhor.com.br/login</a></li>
+            <li><strong>Planos Anuais de Lançamento:</strong> a partir de ${formatarMoeda(590)}/ano</li>
+          </ul>
+          <p style="font-size: 13px; color: #475569;">Precisa de ajuda na montagem ou demonstração rápida? Fale com nossa equipe em Brasília no WhatsApp <strong>(61) 99935-1166</strong>.</p>
+        </div>
+      `,
+    }).catch(() => {});
+  }
+
+  // 2) Alerta Comercial Imediato ao CEO
+  const emailsCeo = await obterEmailsAlertaCeo(dbConn);
+  if (emailsCeo.length === 0) return;
+
+  const primeiroNome = String(nomeDiretor || "").trim().split(/\s+/)[0] || "Gestor(a)";
+  const zapUrl = linkWhatsAppDiretorE164(
+    telefoneDiretor,
+    `Olá, ${primeiroNome}! Tudo bem? Aqui é da direção do Educa Horários em Brasília. Vi que você acabou de criar o ambiente gratuito da ${nomeEscola}. Quer ajuda rápida de 5 minutos para gerar sua grade em 100%?`
+  );
+
+  for (const destCeo of emailsCeo) {
+    enviarEmail({
+      to: destCeo,
+      subject: `🚨 [NOVO LEAD TRIAL] ${nomeEscola} (${cidade}/${estado}) iniciou Teste Grátis!`,
+      text:
+        `NOVO LEAD EDUCA HORÁRIOS\n` +
+        `Escola: ${nomeEscola} (${origem} - ${cidade}/${estado})\n` +
+        `Gestor: ${nomeDiretor}\n` +
+        `WhatsApp: ${telefoneDiretor}\n` +
+        `E-mail: ${emailDiretor}\n` +
+        (zapUrl ? `Abordar no WhatsApp: ${zapUrl}\n` : "") +
+        `Painel CEO: https://sistemaeducamelhor.com.br/plataforma/faturamento`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 2px solid #f59e0b; border-radius: 16px; background: #fffbeb;">
+          <div style="font-size: 11px; font-weight: bold; color: #b45309; text-transform: uppercase;">🚨 Radar Comercial CEO • Novo Teste Grátis Iniciado</div>
+          <h2 style="color: #0f172a; margin: 8px 0 12px;">${nomeEscola}</h2>
+          <p style="margin: 4px 0; font-size: 14px;"><strong>Rede / Local:</strong> ${String(origem).toUpperCase()} • ${cidade}/${estado}</p>
+          <p style="margin: 4px 0; font-size: 14px;"><strong>Gestor(a):</strong> ${nomeDiretor}</p>
+          <p style="margin: 4px 0; font-size: 14px;"><strong>WhatsApp:</strong> ${telefoneDiretor || "—"}</p>
+          <p style="margin: 4px 0 18px; font-size: 14px;"><strong>E-mail:</strong> ${emailDiretor}</p>
+          ${
+            zapUrl
+              ? `<a href="${zapUrl}" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;margin-right:10px;">💬 Abordar Diretor no WhatsApp</a>`
+              : ""
+          }
+          <a href="https://sistemaeducamelhor.com.br/plataforma/faturamento" style="display:inline-block;padding:12px 18px;background:#1e3a8a;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;">Abrir Radar CEO</a>
+        </div>
+      `,
+    }).catch(() => {});
+  }
+}
+
+export async function notificarCheckoutEmitidoHorarios(
+  dbConn = pool,
+  { escolaId, nomeEscola, nomePlano, valorTotal, sacadoNome, sacadoEmail, sacadoTelefone, faturaId }
+) {
+  const valorFmt = Number(valorTotal || 0).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+  await registrarEventoFunilHorarios(dbConn, {
+    evento: "EMITIU_CHECKOUT",
+    detalhe: `${nomeEscola} • ${nomePlano} (${valorFmt})`,
+    escolaId,
+  });
+
+  if (!isMailerConfigurado()) return;
+  const emailsCeo = await obterEmailsAlertaCeo(dbConn);
+  if (emailsCeo.length === 0) return;
+
+  const zapUrl = linkWhatsAppDiretorE164(
+    sacadoTelefone,
+    `Olá! Aqui é da equipe do Educa Horários em Brasília. Vi que a ${nomeEscola} emitiu a cobrança anual (${nomePlano}). Posso ajudar em algo para liberarmos todas as impressões A4 agora mesmo?`
+  );
+
+  for (const destCeo of emailsCeo) {
+    enviarEmail({
+      to: destCeo,
+      subject: `💳 [CHECKOUT EMITIDO] ${nomeEscola} gerou PIX/Fatura #${faturaId} (${valorFmt})`,
+      text: `Escola ${nomeEscola} emitiu a Fatura #${faturaId} (${nomePlano} - ${valorFmt}). Sacado: ${sacadoNome} (${sacadoEmail}).`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 2px solid #4f46e5; border-radius: 16px; background: #eef2ff;">
+          <div style="font-size: 11px; font-weight: bold; color: #4338ca; text-transform: uppercase;">💳 Fundo de Funil • Cobrança Emitida</div>
+          <h2 style="color: #0f172a; margin: 8px 0;">${nomeEscola} — ${valorFmt}</h2>
+          <p style="margin: 4px 0; font-size: 14px;"><strong>Plano:</strong> ${nomePlano} (Fatura #${faturaId})</p>
+          <p style="margin: 4px 0 16px; font-size: 14px;"><strong>Contratante:</strong> ${sacadoNome} (${sacadoEmail || "—"})</p>
+          ${
+            zapUrl
+              ? `<a href="${zapUrl}" style="display:inline-block;padding:11px 18px;background:#059669;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;margin-right:8px;">💬 Acompanhar no WhatsApp</a>`
+              : ""
+          }
+          <a href="https://sistemaeducamelhor.com.br/plataforma/faturamento" style="display:inline-block;padding:11px 18px;background:#312e81;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;">Abrir Painel CEO</a>
+        </div>
+      `,
+    }).catch(() => {});
+  }
+}
+
+export async function notificarPagamentoConfirmadoHorarios(
+  dbConn = pool,
+  { faturaId, escolaId, planoCodigo, valorTotal, origemBaixa }
+) {
+  const valorFmt = Number(valorTotal || 0).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  });
+  let nomeEscola = `Escola #${escolaId}`;
+  let emailEscola = "";
+  try {
+    const [[esc]] = await dbConn.query("SELECT nome FROM escolas WHERE id = ? LIMIT 1", [escolaId]);
+    if (esc?.nome) nomeEscola = esc.nome;
+    const [[fat]] = await dbConn.query(
+      "SELECT sacado_email, nome_plano FROM faturas_escola_saas WHERE id = ? LIMIT 1",
+      [faturaId]
+    );
+    if (fat?.sacado_email) emailEscola = fat.sacado_email;
+    if (!emailEscola) {
+      const [[u]] = await dbConn.query(
+        "SELECT email FROM usuarios WHERE escola_id = ? AND email LIKE '%@%' ORDER BY id ASC LIMIT 1",
+        [escolaId]
+      );
+      if (u?.email) emailEscola = u.email;
+    }
+  } catch {}
+
+  await registrarEventoFunilHorarios(dbConn, {
+    evento: "PAGAMENTO_CONFIRMADO",
+    origemCanal: origemBaixa,
+    detalhe: `${nomeEscola} • Fatura #${faturaId} (${valorFmt})`,
+    escolaId,
+  });
+
+  if (!isMailerConfigurado()) return;
+
+  if (emailEscola && emailEscola.includes("@")) {
+    enviarEmail({
+      to: emailEscola,
+      subject: `✅ Licença Anual Ativada — Educa Horários (${nomeEscola})`,
+      text: `Pagamento confirmado (${valorFmt} - Fatura #${faturaId})! A Licença Anual (365 dias) da instituição ${nomeEscola} já está 100% liberada para visualizar todas as turmas, publicar e exportar todos os PDFs A4 e Excel.`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 2px solid #10b981; border-radius: 16px; background: #ecfdf5;">
+          <h2 style="color: #065f46; margin-top: 0;">✅ Pagamento Confirmado — Licença Anual Ativa!</h2>
+          <p>A Licença Anual (365 dias) do <strong>Educa Horários</strong> para <strong>${nomeEscola}</strong> foi ativada automaticamente.</p>
+          <p style="font-size: 14px;"><strong>Fatura #${faturaId}:</strong> ${valorFmt} (${planoCodigo})</p>
+          <p style="font-size: 14px;">100% das turmas, agendas docentes, publicação oficial, PDFs Vetoriais A4 (Mosaico 10/folha, Canhotos, Mural) e planilha Excel já estão desbloqueados na sua conta.</p>
+          <a href="https://sistemaeducamelhor.com.br/secretaria/horarios" style="display:inline-block;padding:12px 20px;background:#059669;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;">Acessar Painel de Horários →</a>
+        </div>
+      `,
+    }).catch(() => {});
+  }
+
+  const emailsCeo = await obterEmailsAlertaCeo(dbConn);
+  for (const destCeo of emailsCeo) {
+    enviarEmail({
+      to: destCeo,
+      subject: `💰 [VENDA CONFIRMADA] ${nomeEscola} pagou ${valorFmt} (Fatura #${faturaId})!`,
+      text: `VENDA LIQUIDADA! ${nomeEscola} pagou ${valorFmt} (${planoCodigo}, Fatura #${faturaId}, via ${origemBaixa}). Licença anual ativada por 365 dias.`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 2px solid #059669; border-radius: 16px; background: #ecfdf5;">
+          <div style="font-size: 11px; font-weight: bold; color: #047857; text-transform: uppercase;">💰 Caixa Liquidado • Educa Horários</div>
+          <h2 style="color: #064e3b; margin: 8px 0;">${nomeEscola} — ${valorFmt}</h2>
+          <p style="margin: 4px 0; font-size: 14px;"><strong>Fatura #${faturaId}:</strong> Plano ${planoCodigo} • Origem: ${origemBaixa}</p>
+          <p style="margin: 4px 0 16px; font-size: 14px;">A cobertura de 365 dias já foi liberada automaticamente para a escola.</p>
+          <a href="https://sistemaeducamelhor.com.br/plataforma/faturamento" style="display:inline-block;padding:11px 18px;background:#065f46;color:#ffffff;font-weight:bold;text-decoration:none;border-radius:10px;">Ver no Painel CEO</a>
+        </div>
+      `,
+    }).catch(() => {});
+  }
 }

@@ -162,8 +162,50 @@ router.get("/resumo", async (req, res) => {
       itens: itensMap.get(Number(f.id)) || [],
     }));
 
+    // Telemetria em tempo real de acessos ao link /horarios e cliques de funil
+    let funilAcessos = {
+      acessos_hoje: 0,
+      acessos_7d: 0,
+      cliques_cta_7d: 0,
+      cliques_whatsapp_7d: 0,
+      otp_solicitados_7d: 0,
+      ultimos_eventos: [],
+    };
+    try {
+      const [[aggFunil]] = await db.query(`
+        SELECT
+          COALESCE(SUM(CASE WHEN evento = 'VIEW_LANDING' AND DATE(created_at) = CURDATE() THEN 1 ELSE 0 END), 0) AS acessos_hoje,
+          COALESCE(SUM(CASE WHEN evento = 'VIEW_LANDING' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS acessos_7d,
+          COALESCE(SUM(CASE WHEN evento = 'CLICK_CTA_CADASTRO' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS cliques_cta_7d,
+          COALESCE(SUM(CASE WHEN evento = 'CLICK_WHATSAPP' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS cliques_whatsapp_7d,
+          COALESCE(SUM(CASE WHEN evento = 'SOLICITOU_OTP' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS otp_solicitados_7d
+        FROM horarios_funil_eventos
+      `);
+      const [ultimosEvs] = await db.query(`
+        SELECT id, evento, origem_canal, dispositivo, detalhe, ip_mascarado,
+               DATE_FORMAT(created_at, '%d/%m %H:%i:%s') AS horario
+          FROM horarios_funil_eventos
+         ORDER BY id DESC
+         LIMIT 15
+      `);
+      funilAcessos = {
+        acessos_hoje: Number(aggFunil?.acessos_hoje || 0),
+        acessos_7d: Number(aggFunil?.acessos_7d || 0),
+        cliques_cta_7d: Number(aggFunil?.cliques_cta_7d || 0),
+        cliques_whatsapp_7d: Number(aggFunil?.cliques_whatsapp_7d || 0),
+        otp_solicitados_7d: Number(aggFunil?.otp_solicitados_7d || 0),
+        ultimos_eventos: ultimosEvs || [],
+      };
+    } catch {}
+
     return res.json({
       ok: true,
+      gateway_asaas: {
+        configurado: Boolean(asaasEducaService.isConfigured),
+        ambiente: asaasEducaService.env,
+        webhook_token_configurado: Boolean(getAsaasWebhookTokenEduca()),
+      },
+      funil_acessos: funilAcessos,
       kpis: {
         mrr_ativo: Number(mrrAtivo.toFixed(2)),
         arr_projetado: Number((mrrAtivo * 12).toFixed(2)),
@@ -643,7 +685,7 @@ router.get("/horarios-resumo", async (req, res) => {
       const faturasPendentes = mapaFaturaPendente.get(escolaIdNum) || 0;
       const planoSugerido = enquadrarPlanoPorTurmas(listaPlanos, Math.max(1, qtdTurmas));
       const valorSugerido = Number(planoSugerido?.valor_anual || r.valor_contratado || 590);
-      const descPct = Math.min(Math.max(Number(r.desconto_percentual_custom || 0), 0), 90);
+      const descPct = Math.min(Math.max(Number(r.desconto_percentual_custom || 0), 0), 99.5);
       const valorComDesconto = Number(Math.max(5, valorSugerido - (valorSugerido * descPct) / 100).toFixed(2));
 
       const isCortesia = Boolean(Number(r.cortesia_ceo));
@@ -678,8 +720,50 @@ router.get("/horarios-resumo", async (req, res) => {
       };
     });
 
+    // Telemetria em tempo real de acessos ao link /horarios e cliques de funil
+    let funilAcessos = {
+      acessos_hoje: 0,
+      acessos_7d: 0,
+      cliques_cta_7d: 0,
+      cliques_whatsapp_7d: 0,
+      otp_solicitados_7d: 0,
+      ultimos_eventos: [],
+    };
+    try {
+      const [[aggFunil]] = await db.query(`
+        SELECT
+          COALESCE(SUM(CASE WHEN evento = 'VIEW_LANDING' AND DATE(created_at) = CURDATE() THEN 1 ELSE 0 END), 0) AS acessos_hoje,
+          COALESCE(SUM(CASE WHEN evento = 'VIEW_LANDING' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS acessos_7d,
+          COALESCE(SUM(CASE WHEN evento = 'CLICK_CTA_CADASTRO' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS cliques_cta_7d,
+          COALESCE(SUM(CASE WHEN evento = 'CLICK_WHATSAPP' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS cliques_whatsapp_7d,
+          COALESCE(SUM(CASE WHEN evento = 'SOLICITOU_OTP' AND created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1 ELSE 0 END), 0) AS otp_solicitados_7d
+        FROM horarios_funil_eventos
+      `);
+      const [ultimosEvs] = await db.query(`
+        SELECT id, evento, origem_canal, dispositivo, detalhe, ip_mascarado,
+               DATE_FORMAT(created_at, '%d/%m %H:%i:%s') AS horario
+          FROM horarios_funil_eventos
+         ORDER BY id DESC
+         LIMIT 15
+      `);
+      funilAcessos = {
+        acessos_hoje: Number(aggFunil?.acessos_hoje || 0),
+        acessos_7d: Number(aggFunil?.acessos_7d || 0),
+        cliques_cta_7d: Number(aggFunil?.cliques_cta_7d || 0),
+        cliques_whatsapp_7d: Number(aggFunil?.cliques_whatsapp_7d || 0),
+        otp_solicitados_7d: Number(aggFunil?.otp_solicitados_7d || 0),
+        ultimos_eventos: ultimosEvs || [],
+      };
+    } catch {}
+
     return res.json({
       ok: true,
+      gateway_asaas: {
+        configurado: Boolean(asaasEducaService.isConfigured),
+        ambiente: asaasEducaService.env,
+        webhook_token_configurado: Boolean(getAsaasWebhookTokenEduca()),
+      },
+      funil_acessos: funilAcessos,
       kpis: {
         arr_ativo: Number(arrAtivo.toFixed(2)),
         mrr_equivalente: Number((arrAtivo / 12).toFixed(2)),
@@ -791,10 +875,10 @@ router.post("/horarios-escolas/:escolaId/desconto", async (req, res) => {
   const db = req.db || pool;
   const escolaId = Number(req.params.escolaId || 0);
   const descPct = Number(req.body?.desconto_percentual ?? 0);
-  if (!escolaId || Number.isNaN(descPct) || descPct < 0 || descPct > 50) {
+  if (!escolaId || Number.isNaN(descPct) || descPct < 0 || descPct > 99.5) {
     return res.status(400).json({
       ok: false,
-      message: "Informe um percentual de desconto comercial válido entre 0% e 50%.",
+      message: "Informe um percentual de desconto válido entre 0% e 99,5% (piso mínimo bancário Asaas: R$ 5,00).",
     });
   }
   try {
