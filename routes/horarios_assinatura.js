@@ -950,6 +950,10 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
   const disciplinasMatriz = Array.isArray(body.disciplinas) ? body.disciplinas : [];
   const professoresRapidos = Array.isArray(body.professores) ? body.professores : [];
   const autoModular = body.auto_modular !== false;
+  const substituirBaseAnoReq = body.substituir_base_ano === true;
+
+  const ctxGovSetup = await obterContextoGovernancaEscola(pool, escolaId);
+  const podeLimparBaseAno = Boolean(substituirBaseAnoReq && ctxGovSetup?.isHorariosStandalone);
 
   const totalTurmasSolicitadas = seriesConfig.reduce(
     (acc, st) => acc + Math.min(Math.max(Number(st?.qtd_turmas) || 0, 0), 20),
@@ -960,7 +964,8 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
       pool,
       escolaId,
       totalTurmasSolicitadas,
-      anoLetivo
+      anoLetivo,
+      { substituirAno: podeLimparBaseAno }
     );
     if (!checkLimiteSetup.ok) {
       return res.status(checkLimiteSetup.status || 402).json({
@@ -974,6 +979,82 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+
+    // 0) Se solicitado em escola HORARIOS_STANDALONE, limpa o rascunho anterior do mesmo ano letivo (permite re-testar outro turno/porte do zero sem misturar turmas antigas)
+    if (podeLimparBaseAno) {
+      const [oldTurmas] = await conn.query(
+        "SELECT id FROM turmas WHERE escola_id = ? AND CAST(ano AS CHAR) = ?",
+        [escolaId, String(anoLetivo)]
+      );
+      const oldTurmaIds = (oldTurmas || []).map((t) => Number(t.id)).filter((n) => n > 0);
+      if (oldTurmaIds.length > 0) {
+        await conn
+          .query("DELETE FROM grade_slot WHERE escola_id = ? AND turma_id IN (?)", [escolaId, oldTurmaIds])
+          .catch(() => {});
+        await conn
+          .query("DELETE FROM modulacao WHERE escola_id = ? AND turma_id IN (?)", [escolaId, oldTurmaIds])
+          .catch(() => {});
+        await conn
+          .query("DELETE FROM turma_cargas WHERE escola_id = ? AND turma_id IN (?)", [escolaId, oldTurmaIds])
+          .catch(() => {});
+      }
+      await conn
+        .query(
+          `DELETE gs FROM grade_slot gs
+             JOIN grade_resultado gr ON gr.id = gs.resultado_id
+            WHERE gr.escola_id = ? AND gr.ano_letivo = ?`,
+          [escolaId, anoLetivo]
+        )
+        .catch(() => {});
+      await conn
+        .query("DELETE FROM grade_resultado WHERE escola_id = ? AND ano_letivo = ?", [escolaId, anoLetivo])
+        .catch(() => {});
+      await conn
+        .query("DELETE FROM turmas WHERE escola_id = ? AND CAST(ano AS CHAR) = ?", [
+          escolaId,
+          String(anoLetivo),
+        ])
+        .catch(() => {});
+      await conn
+        .query(
+          `DELETE pv FROM professor_vinculos pv
+             JOIN professores p ON p.id = pv.professor_id AND p.escola_id = pv.escola_id
+            WHERE pv.escola_id = ? AND pv.ano_letivo = ? AND UPPER(p.nome) LIKE 'PROF\\_%'`,
+          [escolaId, anoLetivo]
+        )
+        .catch(() => {});
+      await conn
+        .query(
+          `DELETE p FROM professores p
+            WHERE p.escola_id = ?
+              AND UPPER(p.nome) LIKE 'PROF\\_%'
+              AND NOT EXISTS (
+                SELECT 1 FROM modulacao m WHERE m.escola_id = p.escola_id AND m.professor_id = p.id
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM professor_vinculos pv WHERE pv.escola_id = p.escola_id AND pv.professor_id = p.id
+              )`,
+          [escolaId]
+        )
+        .catch(() => {});
+    }
+
+    // Higieniza eventuais vínculos duplicados legados do mesmo (professor, ano_letivo, turno, disciplina, semestre)
+    await conn
+      .query(
+        `DELETE pv1 FROM professor_vinculos pv1
+         INNER JOIN professor_vinculos pv2
+            ON pv1.escola_id = pv2.escola_id
+           AND pv1.professor_id = pv2.professor_id
+           AND pv1.ano_letivo = pv2.ano_letivo
+           AND LOWER(TRIM(pv1.turno)) = LOWER(TRIM(pv2.turno))
+           AND pv1.disciplina_id = pv2.disciplina_id
+           AND COALESCE(pv1.semestre, 0) = COALESCE(pv2.semestre, 0)
+           AND pv1.id > pv2.id
+         WHERE pv1.escola_id = ? AND pv1.ano_letivo = ?`,
+        [escolaId, anoLetivo]
+      )
+      .catch(() => {});
 
     // 1) Etapas padrão conforme segmentos escolhidos
     const mapaEtapas = {};
@@ -1002,7 +1083,18 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
       }
     }
 
-    // 2) Disciplinas BNCC
+    // 2) Disciplinas BNCC (cria apenas disciplinas com carga efetiva > 0 nos segmentos escolhidos ou citadas em professores manuais)
+    const segmentosComTurma = new Set(
+      seriesConfig
+        .filter((s) => Number(s?.qtd_turmas) > 0)
+        .map((s) => String(s?.segmento || "FUND_II"))
+    );
+    const nomesDiscManual = new Set(
+      professoresRapidos
+        .map((pr) => String(pr?.disciplina_nome || "").trim().toUpperCase())
+        .filter(Boolean)
+    );
+
     const discIdPorCodigo = {};
     const discIdPorNome = {};
     let disciplinasCriadas = 0;
@@ -1010,6 +1102,17 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
     for (const d of disciplinasMatriz) {
       const nome = String(d.nome || "").trim();
       if (!nome) continue;
+
+      const temCargaNoSegmentoEscolhido =
+        (segmentosComTurma.has("FUND_I") && Number(d.carga_fund1 || 0) > 0) ||
+        (segmentosComTurma.has("FUND_II") && Number(d.carga_fund2 || 0) > 0) ||
+        (segmentosComTurma.has("MEDIO") && Number(d.carga_medio || 0) > 0) ||
+        nomesDiscManual.has(nome.toUpperCase());
+
+      if (segmentosComTurma.size > 0 && !temCargaNoSegmentoEscolhido) {
+        continue;
+      }
+
       const abrev = String(d.abreviatura || nome.slice(0, 4)).trim().toUpperCase().slice(0, 12);
       const codCanon = inferirCodigoCanonicoDisciplina({
         nome,
@@ -1111,10 +1214,39 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
     }
 
     // 4) Configuração Temporal do Wizard (`escola_configuracao_grade` + `grade_base`)
-    const turnosNorm = turnosAtivos.map((t) => String(t).toLowerCase().trim());
+    const turnosNorm = turnosAtivos.map((t) => String(t).toLowerCase().trim()).filter(Boolean);
+    let turnosFinais = [...turnosNorm];
     const periodosObj = {};
+
+    if (!podeLimparBaseAno) {
+      const [[cfgAnt]] = await conn
+        .query(
+          "SELECT turnos, periodos FROM escola_configuracao_grade WHERE escola_id = ? AND ano_letivo = ? LIMIT 1",
+          [escolaId, anoLetivo]
+        )
+        .catch(() => [[]]);
+      if (cfgAnt) {
+        try {
+          const tAnt = typeof cfgAnt.turnos === "string" ? JSON.parse(cfgAnt.turnos) : cfgAnt.turnos;
+          if (Array.isArray(tAnt)) {
+            for (const ta of tAnt) {
+              const tl = String(ta || "").toLowerCase().trim();
+              if (tl && !turnosFinais.includes(tl)) turnosFinais.push(tl);
+            }
+          }
+          const pAnt = typeof cfgAnt.periodos === "string" ? JSON.parse(cfgAnt.periodos) : cfgAnt.periodos;
+          if (pAnt && typeof pAnt === "object") {
+            Object.assign(periodosObj, pAnt);
+          }
+        } catch {}
+      }
+    }
+
     for (const t of turnosNorm) {
-      periodosObj[t] = Math.min(Math.max(Number(periodosPorTurno[t]) || 5, 3), 12);
+      periodosObj[t] = Math.min(Math.max(Number(periodosPorTurno[t]) || 6, 3), 12);
+    }
+    for (const t of turnosFinais) {
+      if (!periodosObj[t]) periodosObj[t] = 6;
     }
 
     await conn.query(
@@ -1124,7 +1256,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
       [
         escolaId,
         anoLetivo,
-        JSON.stringify(turnosNorm),
+        JSON.stringify(turnosFinais),
         JSON.stringify([1, 2, 3, 4, 5]),
         JSON.stringify(periodosObj),
       ]
@@ -1190,17 +1322,45 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         );
         profId = insP.insertId;
         professoresCriados++;
+      } else if (/^PROF[_\s-]/i.test(nomeP) && turnoP) {
+        await conn
+          .query(
+            "UPDATE professores SET turno = ?, disciplina_id = COALESCE(?, disciplina_id), aulas = ? WHERE id = ? AND escola_id = ?",
+            [turnoP, discIdP, aulasP, profId, escolaId]
+          )
+          .catch(() => {});
       }
 
       if (discIdP && turnoP) {
-        await conn
+        const [[exVinc]] = await conn
           .query(
-            `INSERT INTO professor_vinculos (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
-             VALUES (?, ?, ?, ?, ?, ?, 0, 'ativo')
-             ON DUPLICATE KEY UPDATE aulas = GREATEST(aulas, VALUES(aulas)), status = 'ativo'`,
-            [profId, escolaId, anoLetivo, turnoP, discIdP, aulasP]
+            `SELECT id FROM professor_vinculos
+              WHERE escola_id = ?
+                AND professor_id = ?
+                AND ano_letivo = ?
+                AND LOWER(TRIM(turno)) = LOWER(TRIM(?))
+                AND disciplina_id = ?
+                AND COALESCE(semestre, 0) = 0
+              LIMIT 1`,
+            [escolaId, profId, anoLetivo, turnoP, discIdP]
           )
-          .catch(() => {});
+          .catch(() => [[]]);
+        if (exVinc?.id) {
+          await conn
+            .query(
+              "UPDATE professor_vinculos SET aulas = GREATEST(aulas, ?), turno = ?, status = 'ativo' WHERE id = ?",
+              [aulasP, turnoP, exVinc.id]
+            )
+            .catch(() => {});
+        } else {
+          await conn
+            .query(
+              `INSERT INTO professor_vinculos (professor_id, escola_id, ano_letivo, turno, disciplina_id, aulas, semestre, status)
+               VALUES (?, ?, ?, ?, ?, ?, 0, 'ativo')`,
+              [profId, escolaId, anoLetivo, turnoP, discIdP, aulasP]
+            )
+            .catch(() => {});
+        }
         const kPool = `${String(turnoP).trim().toLowerCase()}|${discIdP}`;
         if (!poolProfsPorTurnoDisc.has(kPool)) poolProfsPorTurnoDisc.set(kPool, []);
         const arr = poolProfsPorTurnoDisc.get(kPool);
@@ -1271,7 +1431,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
 
         // Cria ou localiza nova vaga numerada sem colidir com vaga já cheia (ex.: se PROF_MAT_2 já existir e estiver cheia, avança p/ PROF_MAT_3)
         let tentativasVaga = 0;
-        const sufixoTurno = turnosNorm.length > 1 ? `_${turnoLow.slice(0, 3).toUpperCase()}` : "";
+        const sufixoTurno = turnosFinais.length > 1 ? `_${turnoLow.slice(0, 3).toUpperCase()}` : "";
         while (!escolhido && tentativasVaga < 50) {
           tentativasVaga++;
           autoSeed++;
@@ -1352,6 +1512,19 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
           [escolaId]
         )
         .catch(() => {});
+
+      if (podeLimparBaseAno) {
+        await conn
+          .query(
+            `DELETE d FROM disciplinas d
+              WHERE d.escola_id = ?
+                AND NOT EXISTS (SELECT 1 FROM turma_cargas tc WHERE tc.escola_id = d.escola_id AND tc.disciplina_id = d.id)
+                AND NOT EXISTS (SELECT 1 FROM modulacao m WHERE m.escola_id = d.escola_id AND m.disciplina_id = d.id)
+                AND NOT EXISTS (SELECT 1 FROM professor_vinculos pv WHERE pv.escola_id = d.escola_id AND pv.disciplina_id = d.id)`,
+            [escolaId]
+          )
+          .catch(() => {});
+      }
     }
 
     await conn.commit();

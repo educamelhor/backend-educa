@@ -1199,7 +1199,8 @@ export async function validarLimiteTurmasStandalone(
   dbConn = pool,
   escolaId,
   qtdAdicional = 1,
-  anoLetivo = null
+  anoLetivo = null,
+  { substituirAno = false } = {}
 ) {
   const ctx = await obterContextoGovernancaEscola(dbConn, escolaId);
   if (!ctx || !ctx.isHorariosStandalone || ctx.temCortesia) {
@@ -1217,7 +1218,7 @@ export async function validarLimiteTurmasStandalone(
         [Number(escolaId)]
       );
 
-  const qtdAtual = Number(cntRow?.total || 0);
+  const qtdAtual = substituirAno ? 0 : Number(cntRow?.total || 0);
   const qtdProjetada = qtdAtual + Math.max(0, Number(qtdAdicional) || 0);
 
   if (ctx.liberadoPublicarExportar) {
