@@ -4896,6 +4896,164 @@ router.post("/:id/vinculos", verificarEscola, async (req, res) => {
 });
 
 // ────────────────────────────────────────────────
+// PUT: Editar vínculo específico de professor existente
+// Body: { turno, disciplina_id, etapa_id, aulas, semestre, ano_letivo }
+// Funciona tanto para escolas completas (Educa.Melhor) quanto para HORARIOS_STANDALONE
+// ────────────────────────────────────────────────
+router.put("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
+  const connVinc = await pool.getConnection();
+  try {
+    const profId = Number(req.params.id);
+    const rawVinculoId = String(req.params.vinculo_id || "").trim();
+    const vinculoId = rawVinculoId === "legado" ? 0 : Number(rawVinculoId);
+    const { escola_id } = req.user;
+    const {
+      turno,
+      disciplina_id,
+      etapa_id = null,
+      aulas = 0,
+      semestre = 0,
+      ano_letivo = null,
+      ano = null,
+    } = req.body || {};
+
+    const anoPadraoVinc = getAnoLetivoAtual();
+    const anoVincReq = normalizarAnoLetivoParam(ano_letivo || ano, anoPadraoVinc);
+    const turnoUpper = String(turno || "").trim().toUpperCase();
+    const turnoKey = turnoUpper.toLowerCase();
+    const discIdNum = Number(disciplina_id);
+    const aulasNum = Number(aulas);
+    const semVal = Number(semestre) || 0;
+
+    if (!profId || Number.isNaN(vinculoId) || vinculoId < 0) {
+      return res.status(400).json({ message: "Identificador de vínculo inválido." });
+    }
+    if (!turnoUpper || !discIdNum) {
+      return res.status(400).json({ message: "turno e disciplina_id são obrigatórios." });
+    }
+    if (Number.isNaN(aulasNum) || aulasNum < 0 || aulasNum > 40) {
+      return res.status(400).json({ message: "aulas deve ser entre 0 e 40." });
+    }
+    if (![0, 1, 2].includes(semVal)) {
+      return res.status(400).json({ message: "semestre inválido (use 0=Anual, 1=1º Sem ou 2=2º Sem)." });
+    }
+
+    // Verifica pertencimento multi-tenant do professor e da disciplina à escola autenticada
+    const [[[prof]], [[disc]]] = await Promise.all([
+      connVinc.query(`SELECT id FROM professores WHERE id = ? AND escola_id = ? LIMIT 1`, [profId, escola_id]),
+      connVinc.query(`SELECT id FROM disciplinas WHERE id = ? AND escola_id = ? LIMIT 1`, [discIdNum, escola_id]),
+    ]);
+    if (!prof) return res.status(404).json({ message: "Professor não encontrado nesta escola." });
+    if (!disc) return res.status(404).json({ message: "Disciplina não encontrada nesta escola." });
+
+    await connVinc.beginTransaction();
+
+    // Caso especial de registro legado sem linha prévia em professor_vinculos (vinculo_id === 0)
+    if (vinculoId === 0) {
+      const up = await upsertVinculoConsolidado(connVinc, {
+        escolaId: escola_id,
+        professorId: profId,
+        turno: turnoUpper,
+        disciplinaId: discIdNum,
+        etapaId: etapa_id ? Number(etapa_id) : null,
+        aulas: aulasNum,
+        semestre: semVal,
+        anoLetivo: anoVincReq,
+      });
+      await connVinc.commit();
+      if (anoVincReq <= anoPadraoVinc) {
+        await pool.query(
+          `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
+          [discIdNum, turnoUpper, aulasNum, profId, escola_id]
+        );
+      }
+      return res.json({ ok: true, id: up.id, message: "Vínculo atualizado com sucesso." });
+    }
+
+    const [[vincAtual]] = await connVinc.query(
+      `SELECT id, ano_letivo, turno, disciplina_id, etapa_id, aulas, COALESCE(semestre, 0) AS semestre
+         FROM professor_vinculos
+        WHERE id = ? AND professor_id = ? AND escola_id = ?
+        LIMIT 1
+        FOR UPDATE`,
+      [vinculoId, profId, escola_id]
+    );
+
+    if (!vincAtual) {
+      await connVinc.rollback();
+      return res.status(404).json({ message: "Vínculo não encontrado." });
+    }
+
+    const anoEfetivo = Number(vincAtual.ano_letivo) || anoVincReq;
+    const etapaVal =
+      etapa_id !== undefined && etapa_id !== null
+        ? Number(etapa_id) || null
+        : vincAtual.etapa_id ?? null;
+
+    // Impede colisão com outro vínculo já existente do mesmo professor no mesmo ano letivo
+    const [[conflito]] = await connVinc.query(
+      `SELECT id
+         FROM professor_vinculos
+        WHERE professor_id = ?
+          AND escola_id = ?
+          AND ano_letivo = ?
+          AND disciplina_id = ?
+          AND LOWER(TRIM(turno)) = ?
+          AND COALESCE(semestre, 0) = ?
+          AND (etapa_id <=> ?)
+          AND id <> ?
+        LIMIT 1`,
+      [profId, escola_id, anoEfetivo, discIdNum, turnoKey, semVal, etapaVal, vinculoId]
+    );
+
+    if (conflito) {
+      await connVinc.rollback();
+      return res.status(409).json({
+        message:
+          "Este professor já possui outro vínculo cadastrado com este mesmo Turno, Disciplina e Regime/Semestre.",
+      });
+    }
+
+    await connVinc.query(
+      `UPDATE professor_vinculos
+          SET turno = ?,
+              disciplina_id = ?,
+              etapa_id = ?,
+              aulas = ?,
+              semestre = ?,
+              status = 'ativo'
+        WHERE id = ? AND professor_id = ? AND escola_id = ?`,
+      [turnoUpper, discIdNum, etapaVal, aulasNum, semVal, vinculoId, profId, escola_id]
+    );
+
+    await connVinc.commit();
+
+    // Sincroniza colunas legadas somente no ano vigente/anterior (preserva 2026 intacto durante planejamento 2027)
+    if (anoEfetivo <= anoPadraoVinc) {
+      await pool.query(
+        `UPDATE professores SET disciplina_id = ?, turno = ?, aulas = ? WHERE id = ? AND escola_id = ?`,
+        [discIdNum, turnoUpper, aulasNum, profId, escola_id]
+      );
+    }
+
+    return res.json({ ok: true, id: vinculoId, message: "Vínculo atualizado com sucesso." });
+  } catch (err) {
+    try {
+      await connVinc.rollback();
+    } catch {}
+    if (err.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({
+        message: "Este professor já possui outro vínculo com este mesmo Turno, Disciplina e Regime/Semestre.",
+      });
+    }
+    console.error("Erro ao atualizar vínculo:", err);
+    return res.status(500).json({ message: "Erro ao atualizar vínculo." });
+  } finally {
+    connVinc.release();
+  }
+});
+
+// ────────────────────────────────────────────────
 // DELETE: Remover vínculo específico de professor
 // ────────────────────────────────────────────────
 router.delete("/:id/vinculos/:vinculo_id", verificarEscola, async (req, res) => {
