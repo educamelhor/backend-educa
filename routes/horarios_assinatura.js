@@ -846,6 +846,29 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
       );
     }
 
+    // 3) Governança Financeira: cancela automaticamente faturas PENDENTE anteriores substituídas por esta nova emissão
+    let faturasSubstituidas = 0;
+    try {
+      const [antigasPend] = await pool.query(
+        "SELECT id, gateway_charge_id FROM faturas_escola_saas WHERE escola_id = ? AND status = 'PENDENTE' AND id <> ?",
+        [escolaId, faturaId]
+      );
+      for (const ant of antigasPend || []) {
+        if (ant.gateway_charge_id) {
+          await asaasEducaService.cancelarCobranca(ant.gateway_charge_id).catch(() => {});
+        }
+        await pool
+          .query(
+            "UPDATE faturas_escola_saas SET status = 'CANCELADA' WHERE id = ? AND status = 'PENDENTE'",
+            [ant.id]
+          )
+          .catch(() => {});
+        faturasSubstituidas++;
+      }
+    } catch (cancelErr) {
+      console.warn("[HORARIOS_ASSINATURA][AUTO_CANCEL_OLD] Aviso:", cancelErr?.message);
+    }
+
     invalidarCacheEscolaHorarios(escolaId);
 
     const [[faturaCompleta]] = await pool.query(
@@ -873,11 +896,44 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
     return res.status(201).json({
       ok: true,
       fatura: faturaCompleta,
-      message: "Cobrança anual emitida com sucesso! Pague via PIX para liberação instantânea ou use Boleto/Cartão.",
+      faturas_anteriores_canceladas: faturasSubstituidas,
+      message:
+        faturasSubstituidas > 0
+          ? `Nova cobrança anual emitida com sucesso (${faturasSubstituidas} cobrança(s) pendente(s) anterior(es) cancelada(s) automaticamente)!`
+          : "Cobrança anual emitida com sucesso! Pague via PIX para liberação instantânea ou use Boleto/Cartão.",
     });
   } catch (err) {
     console.error("[HORARIOS_ASSINATURA][CHECKOUT] Erro:", err);
     return res.status(500).json({ ok: false, message: "Erro ao gerar cobrança da assinatura." });
+  }
+});
+
+horariosAssinaturaRouter.post("/faturas/:id/cancelar", exigirGestaoEscolar, async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const faturaId = Number(req.params.id || 0);
+  try {
+    const [[fatura]] = await pool.query(
+      "SELECT id, escola_id, status, gateway_charge_id FROM faturas_escola_saas WHERE id = ? AND escola_id = ? LIMIT 1",
+      [faturaId, escolaId]
+    );
+    if (!fatura) {
+      return res.status(404).json({ ok: false, message: "Fatura não localizada." });
+    }
+    if (fatura.status !== "PENDENTE") {
+      return res.status(400).json({
+        ok: false,
+        message: "Apenas faturas pendentes podem ser canceladas.",
+      });
+    }
+    if (fatura.gateway_charge_id) {
+      await asaasEducaService.cancelarCobranca(fatura.gateway_charge_id).catch(() => {});
+    }
+    await pool.query("UPDATE faturas_escola_saas SET status = 'CANCELADA' WHERE id = ?", [faturaId]);
+    invalidarCacheEscolaHorarios(escolaId);
+    return res.json({ ok: true, message: `Fatura #${faturaId} cancelada com sucesso.` });
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][CANCELAR_FATURA] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao cancelar fatura." });
   }
 });
 
