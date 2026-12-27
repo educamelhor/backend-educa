@@ -14,6 +14,11 @@ import pool from "../db.js";
 import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno, getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
 import { normalizarAnoLetivoParam } from "./onda1Fundacao2027Service.js";
 import {
+  deduplicarDemandaTurmaCargasRows,
+  deduplicarModulacaoTurnoRows,
+  reconciliarCargasEModulacaoAnuais,
+} from "../utils/reconciliarCargasAnuaisHelper.js";
+import {
   buildBlocosSimultaneosConsolidados,
   clusterizarPolosDeAgrupamento,
   fetchRestricoesInterTurnosPorCpf,
@@ -110,8 +115,8 @@ async function fetchDemanda(escolaId, turno, turmaIds, semestre = 1) {
 
   const semNum = toInt(semestre, 1) || 1;
   const placeholders = ids.map(() => "?").join(",");
-  const [rows] = await pool.query(
-    `SELECT tc.turma_id, tc.disciplina_id, d.nome AS disciplina_nome, SUM(tc.carga+0) AS carga
+  const [rawRows] = await pool.query(
+    `SELECT tc.id, tc.turma_id, tc.disciplina_id, tc.semestre, d.nome AS disciplina_nome, (tc.carga+0) AS carga, t.nome AS turma_nome
        FROM turma_cargas tc
        JOIN turmas t ON t.id = tc.turma_id
        JOIN disciplinas d ON d.id = tc.disciplina_id
@@ -119,17 +124,19 @@ async function fetchDemanda(escolaId, turno, turmaIds, semestre = 1) {
         AND LOWER(t.turno)=LOWER(?)
         AND tc.turma_id IN (${placeholders})
         AND (LOWER(COALESCE(t.regime, 'anual')) <> 'semestral' OR tc.semestre IS NULL OR tc.semestre = 0 OR tc.semestre = ?)
-      GROUP BY tc.turma_id, tc.disciplina_id, d.nome
-      ORDER BY t.nome, d.nome`,
+      ORDER BY t.nome, d.nome, tc.id ASC`,
     [escolaId, turno, ...ids, semNum]
   );
 
-  return rows.map((r) => ({
-    turma_id: toInt(r.turma_id),
-    disciplina_id: toInt(r.disciplina_id),
-    disciplina_nome: r.disciplina_nome,
-    carga: toInt(r.carga),
-  }));
+  const dedup = deduplicarDemandaTurmaCargasRows(rawRows, semNum);
+  return dedup
+    .filter((r) => toInt(r.carga) > 0)
+    .map((r) => ({
+      turma_id: toInt(r.turma_id),
+      disciplina_id: toInt(r.disciplina_id),
+      disciplina_nome: r.disciplina_nome,
+      carga: toInt(r.carga),
+    }));
 }
 
 // ---------------------- modulação --------------------
@@ -141,8 +148,8 @@ async function fetchModulacao(escolaId, turmaIds, semestre = 1) {
 
   const semNum = toInt(semestre, 1) || 1;
   const placeholders = ids.map(() => "?").join(",");
-  const [rows] = await pool.query(
-    `SELECT m.professor_id, m.turma_id, m.disciplina_id, m.aulas, m.semestre, p.nome AS professor_nome
+  const [rawRows] = await pool.query(
+    `SELECT m.id, m.professor_id, m.turma_id, m.disciplina_id, m.aulas, m.semestre, p.nome AS professor_nome
        FROM modulacao m
        JOIN professores p ON p.id = m.professor_id
        LEFT JOIN turmas t ON t.id = m.turma_id
@@ -180,10 +187,12 @@ async function fetchModulacao(escolaId, turmaIds, semestre = 1) {
                 AND pvs.semestre IN (1, 2)
             )
           )
-        )`,
+        )
+      ORDER BY m.id ASC`,
     [escolaId, ...ids, semNum, semNum]
   );
 
+  const rows = deduplicarModulacaoTurnoRows(rawRows, semNum);
   return rows.map((r) => ({
     professor_id: toInt(r.professor_id),
     turma_id: toInt(r.turma_id),
@@ -602,6 +611,7 @@ export async function buildSolverPayload({
   respeitarHorarioManual = true,
 }) {
   const turnoNorm = normTurno(turno);
+  await reconciliarCargasEModulacaoAnuais(pool, escolaId);
 
   // aceitamos anoRef (camel), ano_ref (snake), anoLetivo e ano_letivo para robustez
   const anoInput = anoRef ?? ano_ref ?? anoLetivo ?? ano_letivo;

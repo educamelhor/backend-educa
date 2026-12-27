@@ -10,6 +10,11 @@ import express from "express";
 import pool from "../db.js";
 import { resolverVigenciaLetiva, resolverHorariosReaisPorTurno } from "../utils/vigenciaHorariosHelper.js";
 import {
+  deduplicarDemandaTurmaCargasRows,
+  deduplicarModulacaoTurnoRows,
+  reconciliarCargasEModulacaoAnuais,
+} from "../utils/reconciliarCargasAnuaisHelper.js";
+import {
   buildBlocosSimultaneosConsolidados,
   calcularDescontoAulasUnidasPorProfessor,
   clusterizarPolosDeAgrupamento,
@@ -42,6 +47,7 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
     const vigencia = await resolverVigenciaLetiva(
       escola_id,
       req.query.semestre,
@@ -50,14 +56,20 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
-    // 1) DEMANDA: soma das cargas das disciplinas definidas em turma_cargas
-    //    para as turmas da escola, turno e semestre vigente.
-    const [demandaRows] = await pool.query(
+    // 1) DEMANDA: cargas deduplicadas por (turma_id, disciplina_id) em turma_cargas
+    //    (impede soma fantasma de semestre = 0 + semestre = 1 em turmas anuais).
+    const [rawDetalheTurmas] = await pool.query(
       `
       SELECT
-        tc.disciplina_id,
-        d.nome AS disciplina_nome,
-        SUM(tc.carga + 0) AS carga_necessaria
+        tc.id,
+        t.id       AS turma_id,
+        t.nome     AS turma_nome,
+        t.turno,
+        t.regime,
+        tc.semestre,
+        d.id       AS disciplina_id,
+        d.nome     AS disciplina_nome,
+        (tc.carga + 0) AS carga
       FROM turma_cargas tc
       JOIN turmas t       ON t.id = tc.turma_id
       JOIN disciplinas d  ON d.id = tc.disciplina_id
@@ -72,10 +84,28 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
           OR tc.semestre = 0
           OR tc.semestre = ?
         )
-      GROUP BY tc.disciplina_id, d.nome
-      ORDER BY d.nome
+      ORDER BY t.nome, d.nome, tc.id ASC
       `,
       [escola_id, escola_id, escola_id, turno, anoAtual, semestre]
+    );
+
+    const detalheTurmas = deduplicarDemandaTurmaCargasRows(rawDetalheTurmas, semestre).filter(
+      (r) => Number(r.carga) > 0
+    );
+
+    const demandaPorDiscMap = new Map();
+    for (const r of detalheTurmas) {
+      const did = Number(r.disciplina_id);
+      const prev = demandaPorDiscMap.get(did) || {
+        disciplina_id: did,
+        disciplina_nome: r.disciplina_nome,
+        carga_necessaria: 0,
+      };
+      prev.carga_necessaria += Number(r.carga) || 0;
+      demandaPorDiscMap.set(did, prev);
+    }
+    const demandaRows = Array.from(demandaPorDiscMap.values()).sort((a, b) =>
+      String(a.disciplina_nome || "").localeCompare(String(b.disciplina_nome || ""))
     );
 
     // 2) OFERTA: professores ATIVOS nesse turno, ano_letivo e semestre (por professor × disciplina),
@@ -190,37 +220,6 @@ router.get("/diagnostico", verificarEscola, async (req, res) => {
       };
     });
 
-    // 4) Detalhamento por turma (auditoria): quanto cada turma do turno exige por disciplina
-    const [detalheTurmas] = await pool.query(
-      `
-      SELECT
-        t.id       AS turma_id,
-        t.nome     AS turma_nome,
-        t.turno,
-        t.regime,
-        tc.semestre,
-        d.id       AS disciplina_id,
-        d.nome     AS disciplina_nome,
-        (tc.carga + 0) AS carga
-      FROM turma_cargas tc
-      JOIN turmas t       ON t.id = tc.turma_id
-      JOIN disciplinas d  ON d.id = tc.disciplina_id
-      WHERE tc.escola_id = ?
-        AND t.escola_id  = ?
-        AND d.escola_id  = ?
-        AND LOWER(t.turno) = LOWER(?)
-        AND t.ano   = ?
-        AND (
-          LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
-          OR tc.semestre IS NULL
-          OR tc.semestre = 0
-          OR tc.semestre = ?
-        )
-      ORDER BY t.nome, d.nome
-      `,
-      [escola_id, escola_id, escola_id, turno, anoAtual, semestre]
-    );
-
     return res.json({
       turno,
       semestre,
@@ -249,6 +248,7 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
     const vigencia = await resolverVigenciaLetiva(
       escola_id,
       req.query.semestre,
@@ -257,108 +257,11 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
     const semestre = vigencia.semestre_referencia;
     const anoAtual = vigencia.ano_letivo;
 
-    // 1) Carga modulada por professor neste turno e semestre vigente
-    //    (soma de modulacao.aulas para turmas do turno, respeitando anualidade/semestralidade)
-    const [modulados] = await pool.query(
-      `SELECT
-         m.professor_id,
-         p.nome              AS professor_nome,
-         GROUP_CONCAT(DISTINCT d.nome ORDER BY d.nome SEPARATOR ' / ') AS disciplina_nome,
-         COUNT(DISTINCT m.turma_id) AS turmas_count,
-         SUM(m.aulas)               AS aulas_moduladas
-       FROM modulacao m
-       JOIN turmas t       ON t.id = m.turma_id AND t.escola_id = m.escola_id
-       JOIN professores p  ON p.id = m.professor_id
-       JOIN disciplinas d  ON d.id = m.disciplina_id
-       WHERE m.escola_id = ?
-         AND LOWER(t.turno) = LOWER(?)
-         AND t.ano = ?
-         AND (
-           LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
-           OR m.semestre IS NULL
-           OR m.semestre = 0
-           OR m.semestre = ?
-           OR (
-             NOT EXISTS (
-               SELECT 1 FROM modulacao m2
-               WHERE m2.escola_id = m.escola_id
-                 AND m2.turma_id = m.turma_id
-                 AND m2.disciplina_id = m.disciplina_id
-                 AND m2.semestre = ?
-             )
-             AND EXISTS (
-               SELECT 1 FROM professor_vinculos pv0
-               WHERE pv0.professor_id = p.id
-                 AND pv0.disciplina_id = m.disciplina_id
-                 AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
-                 AND pv0.escola_id = p.escola_id
-                 AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
-                 AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM professor_vinculos pvs
-               WHERE pvs.professor_id = p.id
-                 AND pvs.disciplina_id = m.disciplina_id
-                 AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
-                 AND pvs.escola_id = p.escola_id
-                 AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
-                 AND pvs.semestre IN (1, 2)
-             )
-           )
-         )
-       GROUP BY m.professor_id, p.nome
-       ORDER BY p.nome`,
-      [escola_id, turno, anoAtual, semestre, semestre]
-    );
-
-    // 2) Slots utilizáveis ('livre' + 'evitar') por professor neste turno
-    const [dispRows] = await pool.query(
-      `SELECT
-         gd.professor_id,
-         SUM(CASE WHEN LOWER(COALESCE(jt.status, 'livre')) IN ('livre', 'evitar') THEN 1 ELSE 0 END) AS slots_livres,
-         SUM(CASE WHEN LOWER(COALESCE(jt.status, 'livre')) = 'livre' THEN 1 ELSE 0 END) AS slots_livres_puros,
-         SUM(CASE WHEN LOWER(COALESCE(jt.status, 'livre')) = 'evitar' THEN 1 ELSE 0 END) AS slots_evitar
-       FROM grade_disponibilidades gd,
-         JSON_TABLE(
-           gd.periodos,
-           '$[*]' COLUMNS (status VARCHAR(20) PATH '$.status')
-         ) AS jt
-       WHERE gd.escola_id = ?
-         AND gd.ano_letivo = ?
-         AND gd.turno = LOWER(?)
-       GROUP BY gd.professor_id`,
-      [escola_id, anoAtual, turno]
-    );
-
-    // 3) Professores que têm disponibilidade cadastrada (qualquer status)
-    const [comDisp] = await pool.query(
-      `SELECT DISTINCT professor_id
-       FROM grade_disponibilidades
-       WHERE escola_id = ? AND ano_letivo = ? AND turno = LOWER(?)`,
-      [escola_id, anoAtual, turno]
-    );
-    const idsComDisp = new Set(comDisp.map((r) => Number(r.professor_id)));
-
-    // Indexar slots por professor_id
-    const slotsMap = new Map();
-    const slotsDetalheMap = new Map();
-    for (const r of dispRows) {
-      const pid = Number(r.professor_id);
-      slotsMap.set(pid, Number(r.slots_livres) || 0);
-      slotsDetalheMap.set(pid, {
-        livres_puros: Number(r.slots_livres_puros) || 0,
-        evitar: Number(r.slots_evitar) || 0,
-      });
-    }
-
-    // 4) ETAPA 3: Carrega configuração da escola + agrupamentos + horários reais para:
-    //    (a) Descontar aulas em Turmas Unidas (1 professor lecionando 2+ turmas simultaneamente)
-    //    (b) Alertar restrições Inter-Turnos / Interjornada por CPF
-    //    (c) Auditar gargalos físicos de Salas Especiais / Quadras / Laboratórios
+    // 1) Configuração real do turno na escola (dias da semana e períodos por dia; default = 5 dias × 6 períodos = 30 slots)
     const turnoLower = String(turno || "").trim().toLowerCase();
     let regrasGerais = {};
     let diasSemanaCfg = [1, 2, 3, 4, 5];
-    let periodosDiaCfg = 5;
+    let periodosDiaCfg = 6;
     try {
       const [[cfgRow]] = await pool.query(
         `SELECT dias_semana, periodos FROM escola_configuracao_grade
@@ -377,24 +280,128 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
         }
       }
     } catch {
-      // segue com defaults
+      // segue com defaults (5 dias × 6 períodos)
     }
 
-    const [horariosInfo, [modParesRows], [turmasTurnoRows], [tcTurnoRows], agrupamentosAtivos] = await Promise.all([
+    // 2) Disponibilidades reais sobre a grade completa (diasSemanaCfg × 1..periodosDiaCfg):
+    //    Pela regra oficial do sistema (`routes/disponibilidades.js`), ausência de registro = "livre" por padrão!
+    const [dispRowsRaw] = await pool.query(
+      `SELECT professor_id, dia_semana AS dia, COALESCE(status, 'livre') AS status_padrao, periodos
+         FROM grade_disponibilidades
+        WHERE escola_id = ?
+          AND ano_letivo = ?
+          AND LOWER(turno) = LOWER(?)`,
+      [escola_id, anoAtual, turno]
+    );
+
+    const idsComDisp = new Set();
+    const dispGridPorProf = new Map(); // profId -> Map("dia|ordem" -> status)
+    for (const r of dispRowsRaw || []) {
+      const pid = Number(r.professor_id);
+      if (!pid) continue;
+      idsComDisp.add(pid);
+      if (!dispGridPorProf.has(pid)) dispGridPorProf.set(pid, new Map());
+      const pGrid = dispGridPorProf.get(pid);
+      let arr = [];
+      try {
+        if (typeof r.periodos === "string") arr = JSON.parse(r.periodos || "[]");
+        else if (Buffer.isBuffer(r.periodos)) arr = JSON.parse(r.periodos.toString("utf8") || "[]");
+        else if (Array.isArray(r.periodos)) arr = r.periodos;
+      } catch {
+        arr = [];
+      }
+      const stPadrao = String(r.status_padrao || "livre").toLowerCase();
+      for (const it of arr) {
+        const ord = Number(it?.ordem);
+        if (!Number.isFinite(ord) || ord <= 0) continue;
+        const st = String(it?.status || stPadrao || "livre").toLowerCase();
+        pGrid.set(`${Number(r.dia)}|${ord}`, st);
+      }
+    }
+
+    const totalSlotsPadraoSemana = diasSemanaCfg.length * periodosDiaCfg;
+    const calcularSlotsProfNaGrade = (pid) => {
+      const pGrid = dispGridPorProf.get(pid);
+      if (!pGrid) {
+        return {
+          slots_livres: totalSlotsPadraoSemana,
+          livres_puros: totalSlotsPadraoSemana,
+          evitar: 0,
+          usa_padrao_total_livre: true,
+        };
+      }
+      let livresPuros = 0;
+      let evitar = 0;
+      for (const d of diasSemanaCfg) {
+        for (let ord = 1; ord <= periodosDiaCfg; ord++) {
+          const st = pGrid.get(`${Number(d)}|${ord}`) || "livre";
+          if (st === "livre") livresPuros++;
+          else if (st === "evitar") evitar++;
+        }
+      }
+      return {
+        slots_livres: livresPuros + evitar,
+        livres_puros: livresPuros,
+        evitar,
+        usa_padrao_total_livre: false,
+      };
+    };
+
+    // 3) Carrega modulação, turmas, cargas reais deduplicadas e agrupamentos do turno/ano
+    const [horariosInfo, [modParesRawRows], [turmasTurnoRows], [tcTurnoRawRows], agrupamentosAtivos] = await Promise.all([
       resolverHorariosReaisPorTurno(escola_id, anoAtual, pool).catch(() => ({ horarios_por_turno: {} })),
       pool.query(
-        `SELECT m.professor_id, m.turma_id, m.disciplina_id, m.aulas
+        `SELECT m.id, m.professor_id, m.turma_id, m.disciplina_id, m.aulas, m.semestre,
+                p.nome AS professor_nome, d.nome AS disciplina_nome
            FROM modulacao m
            JOIN turmas t ON t.id = m.turma_id AND t.escola_id = m.escola_id
-          WHERE m.escola_id = ? AND LOWER(t.turno) = LOWER(?) AND t.ano = ?`,
-        [escola_id, turno, anoAtual]
+           JOIN professores p ON p.id = m.professor_id
+           JOIN disciplinas d ON d.id = m.disciplina_id
+          WHERE m.escola_id = ?
+            AND LOWER(t.turno) = LOWER(?)
+            AND t.ano = ?
+            AND (
+              LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
+              OR m.semestre IS NULL
+              OR m.semestre = 0
+              OR m.semestre = ?
+              OR (
+                NOT EXISTS (
+                  SELECT 1 FROM modulacao m2
+                  WHERE m2.escola_id = m.escola_id
+                    AND m2.turma_id = m.turma_id
+                    AND m2.disciplina_id = m.disciplina_id
+                    AND m2.semestre = ?
+                )
+                AND EXISTS (
+                  SELECT 1 FROM professor_vinculos pv0
+                  WHERE pv0.professor_id = p.id
+                    AND pv0.disciplina_id = m.disciplina_id
+                    AND LOWER(pv0.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
+                    AND pv0.escola_id = p.escola_id
+                    AND pv0.ano_letivo = CAST(t.ano AS UNSIGNED)
+                    AND (pv0.semestre = 0 OR pv0.semestre IS NULL)
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM professor_vinculos pvs
+                  WHERE pvs.professor_id = p.id
+                    AND pvs.disciplina_id = m.disciplina_id
+                    AND LOWER(pvs.turno) COLLATE utf8mb4_unicode_ci = LOWER(t.turno) COLLATE utf8mb4_unicode_ci
+                    AND pvs.escola_id = p.escola_id
+                    AND pvs.ano_letivo = CAST(t.ano AS UNSIGNED)
+                    AND pvs.semestre IN (1, 2)
+                )
+              )
+            )
+          ORDER BY m.id ASC`,
+        [escola_id, turno, anoAtual, semestre, semestre]
       ).catch(() => [[]]),
       pool.query(
         `SELECT id, nome, turno, regime FROM turmas WHERE escola_id = ? AND LOWER(turno) = LOWER(?) AND ano = ?`,
         [escola_id, turno, anoAtual]
       ).catch(() => [[]]),
       pool.query(
-        `SELECT tc.turma_id, tc.disciplina_id, (tc.carga + 0) AS carga
+        `SELECT tc.id, tc.turma_id, tc.disciplina_id, tc.semestre, (tc.carga + 0) AS carga
            FROM turma_cargas tc
            JOIN turmas t ON t.id = tc.turma_id AND t.escola_id = tc.escola_id
           WHERE tc.escola_id = ?
@@ -405,11 +412,15 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
               OR tc.semestre IS NULL
               OR tc.semestre = 0
               OR tc.semestre = ?
-            )`,
+            )
+          ORDER BY tc.id ASC`,
         [escola_id, turno, anoAtual, semestre]
       ).catch(() => [[]]),
       fetchAgrupamentos(escola_id, turnoLower, [], semestre, anoAtual).catch(() => []),
     ]);
+
+    const tcTurnoRows = deduplicarDemandaTurmaCargasRows(tcTurnoRawRows, semestre);
+    const modParesRows = deduplicarModulacaoTurnoRows(modParesRawRows, semestre);
 
     const demandaParesMap = new Map();
     for (const r of tcTurnoRows || []) {
@@ -429,6 +440,34 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       }
     }
     const demandaPares = Array.from(demandaParesMap.values());
+
+    // Reconstrói `modulados` usando a carga autoritativa de `demandaParesMap` (100% alinhado com solverPayloadService)
+    const moduladosPorProfInit = new Map();
+    for (const m of modParesRows || []) {
+      const pid = Number(m.professor_id);
+      const tid = Number(m.turma_id);
+      const did = Number(m.disciplina_id);
+      if (!pid || !tid || !did) continue;
+      const cargaEfetiva = Number(demandaParesMap.get(`${tid}-${did}`)?.carga ?? m.aulas) || 0;
+      const prev = moduladosPorProfInit.get(pid) || {
+        professor_id: pid,
+        professor_nome: m.professor_nome || `Professor ${pid}`,
+        discsSet: new Set(),
+        turmasSet: new Set(),
+        aulas_moduladas: 0,
+      };
+      if (m.disciplina_nome) prev.discsSet.add(m.disciplina_nome);
+      prev.turmasSet.add(tid);
+      prev.aulas_moduladas += cargaEfetiva;
+      moduladosPorProfInit.set(pid, prev);
+    }
+    const modulados = Array.from(moduladosPorProfInit.values()).map((x) => ({
+      professor_id: x.professor_id,
+      professor_nome: x.professor_nome,
+      disciplina_nome: Array.from(x.discsSet).sort().join(" / ") || "—",
+      turmas_count: x.turmasSet.size,
+      aulas_moduladas: x.aulas_moduladas,
+    }));
 
     const clusterPolos = clusterizarPolosDeAgrupamento({
       agrupamentos: agrupamentosAtivos || [],
@@ -553,25 +592,9 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
       const aulasFisicas = Math.max(0, aulasMod - descontoUnidas);
       const multiTurnoInfo = resumoMultiturnoMap.get(pid) || null;
 
-      if (!idsComDisp.has(pid)) {
-        semDisponibilidade.push({
-          professor_id: pid,
-          professor_nome: prof.professor_nome,
-          disciplina_nome: prof.disciplina_nome,
-          turmas_count: Number(prof.turmas_count),
-          aulas_moduladas: aulasMod,
-          aulas_fisicas: aulasFisicas,
-          desconto_turmas_unidas: descontoUnidas,
-          multiturno: multiTurnoInfo,
-          slots_livres: null,
-          deficit_slots: null,
-          severidade: "SEM_DISPONIBILIDADE",
-        });
-        continue;
-      }
-
-      const slotsLivres = slotsMap.get(pid) ?? 0;
-      const detalhe = slotsDetalheMap.get(pid) || { livres_puros: slotsLivres, evitar: 0 };
+      // Ausência de restrições gravadas em `grade_disponibilidades` = 100% da grade semanal livre por padrão!
+      const dispCalc = calcularSlotsProfNaGrade(pid);
+      const slotsLivres = dispCalc.slots_livres;
       const deficitSlots = slotsLivres - aulasFisicas; // negativo = conflito real de slots físicos
 
       const entry = {
@@ -584,8 +607,9 @@ router.get("/diagnostico/disponibilidade", verificarEscola, async (req, res) => 
         desconto_turmas_unidas: descontoUnidas,
         multiturno: multiTurnoInfo,
         slots_livres: slotsLivres,
-        slots_livres_puros: detalhe.livres_puros,
-        slots_evitar: detalhe.evitar,
+        slots_livres_puros: dispCalc.livres_puros,
+        slots_evitar: dispCalc.evitar,
+        usa_disponibilidade_padrao_livre: dispCalc.usa_padrao_total_livre,
         deficit_slots: deficitSlots,
         severidade: deficitSlots < 0
           ? (Math.abs(deficitSlots) >= 5 ? "CRITICO" : "ATENCAO")
@@ -652,6 +676,7 @@ router.get("/diagnostico/turmas-descobertas", verificarEscola, async (req, res) 
       return res.status(400).json({ message: "Parâmetro 'turno' é obrigatório." });
     }
 
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
     const vigencia = await resolverVigenciaLetiva(
       escola_id,
       req.query.semestre,

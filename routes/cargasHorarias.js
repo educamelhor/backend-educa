@@ -9,8 +9,17 @@
 
 import express from "express";
 import pool from "../db.js";
+import {
+  deduplicarDemandaTurmaCargasRows,
+  reconciliarCargasEModulacaoAnuais,
+} from "../utils/reconciliarCargasAnuaisHelper.js";
 
 const router = express.Router();
+
+// Higieniza na subida do servidor eventuais duplicidades legadas (semestre=0 vs semestre=1) em turmas anuais
+(async () => {
+  await reconciliarCargasEModulacaoAnuais(pool, null, { force: true });
+})();
 
 // ----------------------------------------------------------------------------
 // Middleware: garante presença de req.user.escola_id (escola do login)
@@ -54,10 +63,12 @@ router.get("/", verificarEscola, async (req, res) => {
       return res.status(400).json({ message: "turma_id é obrigatório" });
     }
 
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
+
     const regime = await getRegimeTurma(turma_id, escola_id);
     const semestre = regime === 'semestral' ? semestreParam : 1;
 
-    const [rows] = await pool.query(
+    const [rawRows] = await pool.query(
       `SELECT
          tc.id,
          tc.escola_id,
@@ -70,11 +81,12 @@ router.get("/", verificarEscola, async (req, res) => {
        JOIN disciplinas d ON d.id = tc.disciplina_id
       WHERE tc.turma_id = ?
         AND tc.escola_id = ?
-        AND tc.semestre = ?
+        AND ${regime === 'semestral' ? 'tc.semestre = ?' : '(tc.semestre IN (0, 1) OR tc.semestre IS NULL)'}
       ORDER BY d.nome`,
-      [turma_id, escola_id, semestre]
+      regime === 'semestral' ? [turma_id, escola_id, semestre] : [turma_id, escola_id]
     );
 
+    const rows = deduplicarDemandaTurmaCargasRows(rawRows, semestre);
     const total = rows.reduce((acc, r) => acc + (Number(r.carga) || 0), 0);
     return res.status(200).json({ itens: rows, totalCarga: total, semestre, regime });
   } catch (err) {
@@ -104,11 +116,18 @@ router.post("/definir", verificarEscola, async (req, res) => {
 
     await conn.beginTransaction();
 
-    // Exclui apenas o semestre selecionado (preserva o outro semestre intacto)
-    await conn.query(
-      "DELETE FROM turma_cargas WHERE turma_id = ? AND escola_id = ? AND semestre = ?",
-      [turma_id, escola_id, semestre]
-    );
+    // Para turmas anuais, limpa também eventuais registros legados com semestre = 0 ou NULL (ex.: Setup Rápido BNCC)
+    if (regime === 'semestral') {
+      await conn.query(
+        "DELETE FROM turma_cargas WHERE turma_id = ? AND escola_id = ? AND semestre = ?",
+        [turma_id, escola_id, semestre]
+      );
+    } else {
+      await conn.query(
+        "DELETE FROM turma_cargas WHERE turma_id = ? AND escola_id = ? AND (semestre IN (0, 1) OR semestre IS NULL)",
+        [turma_id, escola_id]
+      );
+    }
 
     if (itens.length > 0) {
       // Normaliza itens: aceita array de números/strings OU objetos { disciplina_id, carga }
@@ -179,7 +198,47 @@ router.post("/definir", verificarEscola, async (req, res) => {
       [turma_id, escola_id, semestre]
     );
 
+    // Sincroniza `modulacao.aulas` das disciplinas mantidas e remove modulações de disciplinas retiradas da matriz desta turma
+    await conn
+      .query(
+        `UPDATE modulacao m
+           JOIN turma_cargas tc
+             ON tc.escola_id = m.escola_id
+            AND tc.turma_id = m.turma_id
+            AND tc.disciplina_id = m.disciplina_id
+            AND tc.semestre = ?
+            SET m.aulas = (tc.carga + 0)
+          WHERE m.escola_id = ?
+            AND m.turma_id = ?
+            AND ${regime === 'semestral' ? 'm.semestre = ?' : '(m.semestre IN (0, 1) OR m.semestre IS NULL)'}`,
+        regime === 'semestral'
+          ? [semestre, escola_id, turma_id, semestre]
+          : [semestre, escola_id, turma_id]
+      )
+      .catch(() => {});
+
+    await conn
+      .query(
+        `DELETE m
+           FROM modulacao m
+          WHERE m.escola_id = ?
+            AND m.turma_id = ?
+            AND ${regime === 'semestral' ? 'm.semestre = ?' : '(m.semestre IN (0, 1) OR m.semestre IS NULL)'}
+            AND NOT EXISTS (
+              SELECT 1 FROM turma_cargas tc
+               WHERE tc.escola_id = m.escola_id
+                 AND tc.turma_id = m.turma_id
+                 AND tc.disciplina_id = m.disciplina_id
+                 AND tc.semestre = ?
+            )`,
+        regime === 'semestral'
+          ? [escola_id, turma_id, semestre, semestre]
+          : [escola_id, turma_id, semestre]
+      )
+      .catch(() => {});
+
     await conn.commit();
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id, { force: true });
 
     const total = rows.reduce((acc, r) => acc + (Number(r.carga) || 0), 0);
     return res.status(200).json({ ok: true, itens: rows, totalCarga: total, semestre, regime });
@@ -258,12 +317,25 @@ router.post("/definir-lote", verificarEscola, async (req, res) => {
           if (turmasDoSem.length === 0) continue;
           const semNum = Number(sem);
 
-          // Remove cargas anteriores apenas do semestre selecionado
+          // Remove cargas anteriores do semestre selecionado (em turmas anuais limpa também eventuais fantasmas semestre = 0 ou NULL)
           const phT = turmasDoSem.map(() => "?").join(",");
-          await conn.query(
-            `DELETE FROM turma_cargas WHERE turma_id IN (${phT}) AND escola_id = ? AND semestre = ?`,
-            [...turmasDoSem, escola_id, semNum]
-          );
+          const idsAnuaisNoGrupo = turmasDoSem.filter((tid) => (regimeMap[tid] ?? 'anual') !== 'semestral');
+          const idsSemestraisNoGrupo = turmasDoSem.filter((tid) => (regimeMap[tid] ?? 'anual') === 'semestral');
+
+          if (idsAnuaisNoGrupo.length > 0) {
+            const phAnuais = idsAnuaisNoGrupo.map(() => "?").join(",");
+            await conn.query(
+              `DELETE FROM turma_cargas WHERE turma_id IN (${phAnuais}) AND escola_id = ? AND (semestre IN (0, 1) OR semestre IS NULL)`,
+              [...idsAnuaisNoGrupo, escola_id]
+            );
+          }
+          if (idsSemestraisNoGrupo.length > 0) {
+            const phSem = idsSemestraisNoGrupo.map(() => "?").join(",");
+            await conn.query(
+              `DELETE FROM turma_cargas WHERE turma_id IN (${phSem}) AND escola_id = ? AND semestre = ?`,
+              [...idsSemestraisNoGrupo, escola_id, semNum]
+            );
+          }
 
           const valores = [];
           for (const turma_id of turmasDoSem) {
@@ -279,11 +351,49 @@ router.post("/definir-lote", verificarEscola, async (req, res) => {
               [valores]
             );
           }
+
+          // Sincroniza `modulacao.aulas` das turmas do lote com as novas cargas definidas e limpa disciplinas removidas da matriz
+          await conn
+            .query(
+              `UPDATE modulacao m
+                 JOIN turmas t ON t.id = m.turma_id AND t.escola_id = m.escola_id
+                 JOIN turma_cargas tc
+                   ON tc.escola_id = m.escola_id
+                  AND tc.turma_id = m.turma_id
+                  AND tc.disciplina_id = m.disciplina_id
+                  AND tc.semestre = ?
+                  SET m.aulas = (tc.carga + 0)
+                WHERE m.escola_id = ?
+                  AND m.turma_id IN (${phT})
+                  AND (LOWER(COALESCE(t.regime, 'anual')) <> 'semestral' OR m.semestre = ?)`,
+              [semNum, escola_id, ...turmasDoSem, semNum]
+            )
+            .catch(() => {});
+
+          await conn
+            .query(
+              `DELETE m
+                 FROM modulacao m
+                 JOIN turmas t ON t.id = m.turma_id AND t.escola_id = m.escola_id
+                WHERE m.escola_id = ?
+                  AND m.turma_id IN (${phT})
+                  AND (LOWER(COALESCE(t.regime, 'anual')) <> 'semestral' OR m.semestre = ?)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM turma_cargas tc
+                     WHERE tc.escola_id = m.escola_id
+                       AND tc.turma_id = m.turma_id
+                       AND tc.disciplina_id = m.disciplina_id
+                       AND tc.semestre = ?
+                  )`,
+              [escola_id, ...turmasDoSem, semNum, semNum]
+            )
+            .catch(() => {});
         }
       }
     }
 
     await conn.commit();
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id, { force: true });
     return res.status(200).json({
       ok: true,
       turmas_atualizadas: turma_ids.length,

@@ -12,6 +12,11 @@
 
 import pool from "../db.js";
 import { resolverVigenciaLetiva, getAnoLetivoAtual } from "../utils/vigenciaHorariosHelper.js";
+import {
+  deduplicarDemandaTurmaCargasRows,
+  deduplicarModulacaoTurnoRows,
+  reconciliarCargasEModulacaoAnuais,
+} from "../utils/reconciliarCargasAnuaisHelper.js";
 
 // ============================================================================
 // Auto-migration idempotente:
@@ -123,6 +128,21 @@ export const salvarModulacao = async (req, res) => {
 
       if (!professor_id || !disciplina_id) continue;
 
+      if (turma_id != null) {
+        await pool
+          .query(
+            `DELETE m FROM modulacao m
+               JOIN turmas t ON t.id = m.turma_id AND t.escola_id = m.escola_id
+              WHERE m.escola_id = ?
+                AND m.turma_id = ?
+                AND m.disciplina_id = ?
+                AND LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
+                AND (m.semestre = 0 OR m.semestre IS NULL)`,
+            [escola_id, turma_id, disciplina_id]
+          )
+          .catch(() => {});
+      }
+
       const [resIns] = await pool.query(
         `INSERT INTO modulacao (escola_id, professor_id, turma_id, disciplina_id, aulas, semestre)
          VALUES (?, ?, ?, ?, ?, ?)
@@ -164,6 +184,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
   }
 
   try {
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
     const vigencia = await resolverVigenciaLetiva(escola_id, semestre, ano);
     const semFiltro = vigencia.semestre_referencia;
 
@@ -286,7 +307,7 @@ export const listarModulacaoPorTurno = async (req, res, escolaIdFromRoute) => {
         [escola_id, Number(vigencia.ano_letivo), Number(getAnoLetivoAtual()), semFiltro]
       );
 
-      alocacoes = [...resultComTurma, ...resultSemTurma];
+      alocacoes = [...deduplicarModulacaoTurnoRows(resultComTurma, semFiltro), ...resultSemTurma];
     }
 
     return res.json({ turmas, alocacoes, semestre: semFiltro, vigencia });
@@ -338,6 +359,24 @@ export const upsertModulacao = async (req, res, escolaIdFromRoute) => {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+
+      // Limpa eventuais fantasmas `semestre = 0 / NULL` em turmas anuais antes do UPSERT com `semestre = 1`
+      const turmaIdsNoLote = [...new Set(registros.map((r) => r.turma_id).filter((id) => id != null))];
+      if (turmaIdsNoLote.length > 0) {
+        const phTurmas = turmaIdsNoLote.map(() => "?").join(",");
+        await conn
+          .query(
+            `DELETE m
+               FROM modulacao m
+               JOIN turmas t ON t.id = m.turma_id AND t.escola_id = m.escola_id
+              WHERE m.escola_id = ?
+                AND m.turma_id IN (${phTurmas})
+                AND LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
+                AND (m.semestre = 0 OR m.semestre IS NULL)`,
+            [escola_id, ...turmaIdsNoLote]
+          )
+          .catch(() => {});
+      }
 
       const CHUNK_SIZE = 500;
       const baseSql = `
@@ -408,11 +447,13 @@ export const getCargaPorTurma = async (req, res, escolaIdFromRoute) => {
   if (!turno)     return res.status(400).json({ erro: "turno é obrigatório." });
 
   try {
+    await reconciliarCargasEModulacaoAnuais(pool, escola_id);
     const vigencia = await resolverVigenciaLetiva(escola_id, semestre, ano);
     const semFiltro = vigencia.semestre_referencia;
 
-    const [rows] = await pool.query(
+    const [rawRows] = await pool.query(
       `SELECT
+         tc.id,
          tc.turma_id,
          tc.disciplina_id,
          tc.semestre,
@@ -422,7 +463,7 @@ export const getCargaPorTurma = async (req, res, escolaIdFromRoute) => {
        JOIN disciplinas d ON d.id = tc.disciplina_id
        JOIN turmas      t ON t.id  = tc.turma_id
        WHERE tc.escola_id = ?
-         AND t.turno      = ?
+         AND LOWER(t.turno) = LOWER(?)
          AND t.ano        = ?
          AND (
            LOWER(COALESCE(t.regime, 'anual')) <> 'semestral'
@@ -432,6 +473,8 @@ export const getCargaPorTurma = async (req, res, escolaIdFromRoute) => {
          )`,
       [escola_id, turno, vigencia.ano_letivo, semFiltro]
     );
+
+    const rows = deduplicarDemandaTurmaCargasRows(rawRows, semFiltro);
 
     // Monta mapa { turma_id: { disciplina_id: carga } }
     const resultado = {};

@@ -1189,18 +1189,14 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
             discIdPorCodigo[d.codigo_canonico] || discIdPorNome[String(d.nome || "").trim().toUpperCase()];
           if (!discId) continue;
 
-          const [[exCarga]] = await conn.query(
-            "SELECT id FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND disciplina_id = ? LIMIT 1",
+          await conn.query(
+            "DELETE FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND disciplina_id = ? AND (semestre IN (0, 1) OR semestre IS NULL)",
             [escolaId, turmaId, discId]
           );
-          if (exCarga) {
-            await conn.query("UPDATE turma_cargas SET carga = ? WHERE id = ?", [carga, exCarga.id]);
-          } else {
-            await conn.query(
-              "INSERT INTO turma_cargas (escola_id, turma_id, disciplina_id, semestre, carga) VALUES (?, ?, ?, 0, ?)",
-              [escolaId, turmaId, discId, carga]
-            );
-          }
+          await conn.query(
+            "INSERT INTO turma_cargas (escola_id, turma_id, disciplina_id, semestre, carga) VALUES (?, ?, ?, 1, ?)",
+            [escolaId, turmaId, discId, carga]
+          );
           cargasAplicadas++;
           demandasTurmaDisc.push({
             turmaId,
@@ -1461,8 +1457,8 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
           await conn
             .query(
               `INSERT INTO modulacao (escola_id, professor_id, turma_id, disciplina_id, aulas, semestre)
-               VALUES (?, ?, ?, ?, ?, 0)
-               ON DUPLICATE KEY UPDATE aulas = VALUES(aulas)`,
+               VALUES (?, ?, ?, ?, ?, 1)
+               ON DUPLICATE KEY UPDATE aulas = VALUES(aulas), semestre = 1`,
               [escolaId, escolhido.profId, dem.turmaId, dem.discId, dem.carga]
             )
             .then(() => {
