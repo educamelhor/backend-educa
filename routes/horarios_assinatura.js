@@ -610,6 +610,7 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
     return res.json({
       ok: true,
       escola: escolaRow || null,
+      diretor_email: req.user?.email || null,
       qtd_turmas_ativas: qtdTurmas,
       modo_contratacao: ctx?.modo_contratacao || "ERP_COMPLETO",
       status_assinatura: ctx?.status_assinatura || "TRIAL",

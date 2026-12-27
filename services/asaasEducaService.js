@@ -76,14 +76,32 @@ class AsaasEducaService {
       throw new Error("CPF/CNPJ do escritório contábil inválido para emissão de cobrança.");
     }
 
-    // 1) Busca cliente existente por CPF/CNPJ
+    // 1) Busca cliente existente por CPF/CNPJ (e sincroniza e-mail/nome informados no checkout para evitar envio a caixa antiga cheia)
     const searchRes = await fetch(
       `${this.baseUrl}/customers?cpfCnpj=${encodeURIComponent(cleanDoc)}`,
       { headers: this.getHeaders() }
     );
     const searchData = await searchRes.json().catch(() => ({}));
     if (Array.isArray(searchData?.data) && searchData.data.length > 0) {
-      return searchData.data[0].id;
+      const cliExistente = searchData.data[0];
+      const emailLimpo = String(email || "").trim().toLowerCase();
+      if (
+        emailLimpo &&
+        emailLimpo.includes("@") &&
+        String(cliExistente.email || "").trim().toLowerCase() !== emailLimpo
+      ) {
+        await fetch(`${this.baseUrl}/customers/${cliExistente.id}`, {
+          method: "PUT",
+          headers: this.getHeaders(),
+          body: JSON.stringify({
+            name: String(nome || cliExistente.name || "Instituição de Ensino").slice(0, 120),
+            email: emailLimpo,
+            cpfCnpj: cleanDoc,
+            ...(cleanPhone.length >= 10 ? { mobilePhone: cleanPhone } : {}),
+          }),
+        }).catch(() => {});
+      }
+      return cliExistente.id;
     }
 
     // 2) Cria novo cliente sacado (Escritório Contábil / Contador Privado)
