@@ -25,6 +25,7 @@ export const TIPOS_DOCUMENTO_PDAF = Object.freeze([
   "NOTA_FISCAL",
   "COMPROVANTE",
   "EXTRATO_RENDIMENTO",
+  "ATA_PRIORIDADE",
 ]);
 
 const EXT_TO_MIME = Object.freeze({

@@ -619,11 +619,12 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         escola_id               INT NOT NULL,
         exercicio               INT NOT NULL,
         trimestre               TINYINT NOT NULL DEFAULT 1,
+        portaria_id             INT UNSIGNED DEFAULT NULL,
         despesa_id              INT UNSIGNED DEFAULT NULL,
         grupo_rateio_uid        VARCHAR(64) DEFAULT NULL,
         recurso_proprio_id      INT UNSIGNED DEFAULT NULL,
         rendimento_mes          TINYINT DEFAULT NULL,
-        tipo_doc                ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO') NOT NULL,
+        tipo_doc                ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO', 'ATA_PRIORIDADE') NOT NULL,
         nome_original           VARCHAR(255) NOT NULL,
         mime_type               VARCHAR(120) NOT NULL,
         tamanho_bytes           INT UNSIGNED NOT NULL DEFAULT 0,
@@ -636,6 +637,7 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         criado_em               DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (id),
         INDEX idx_fin_pdaf_doc_escola_ano (escola_id, exercicio, trimestre),
+        INDEX idx_fin_pdaf_doc_portaria (escola_id, portaria_id),
         INDEX idx_fin_pdaf_doc_despesa (despesa_id),
         INDEX idx_fin_pdaf_doc_rateio (grupo_rateio_uid),
         INDEX idx_fin_pdaf_doc_hash (escola_id, sha256_hash),
@@ -667,15 +669,25 @@ export async function ensureFinanceiroTables(dbConn = pool) {
       "rendimento_mes",
       "TINYINT DEFAULT NULL AFTER recurso_proprio_id"
     );
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_documentos",
+      "portaria_id",
+      "INT UNSIGNED DEFAULT NULL AFTER trimestre"
+    );
     try {
       const [colsTipoDoc] = await dbConn.query(
         "SHOW COLUMNS FROM financeiro_pdaf_documentos LIKE 'tipo_doc'"
       );
       const colType = String(colsTipoDoc?.[0]?.Type || "");
-      if (colType && !colType.includes("EXTRATO_RENDIMENTO")) {
+      if (
+        colType &&
+        (!colType.includes("EXTRATO_RENDIMENTO") ||
+          !colType.includes("ATA_PRIORIDADE"))
+      ) {
         await dbConn.query(`
           ALTER TABLE financeiro_pdaf_documentos
-            MODIFY COLUMN tipo_doc ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO') NOT NULL
+            MODIFY COLUMN tipo_doc ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO', 'ATA_PRIORIDADE') NOT NULL
         `);
       }
     } catch {
@@ -684,6 +696,13 @@ export async function ensureFinanceiroTables(dbConn = pool) {
     try {
       await dbConn.query(
         "CREATE INDEX idx_fin_pdaf_doc_rend_mes ON financeiro_pdaf_documentos (escola_id, exercicio, rendimento_mes)"
+      );
+    } catch {
+      // Índice já existente
+    }
+    try {
+      await dbConn.query(
+        "CREATE INDEX idx_fin_pdaf_doc_portaria ON financeiro_pdaf_documentos (escola_id, portaria_id)"
       );
     } catch {
       // Índice já existente
@@ -1493,6 +1512,12 @@ export function calcularExercicioCompletoPdaf({
         data_credito_efetiva: resolverDataCreditoEfetivaPortaria(p),
         credito_confirmado: Boolean(p.data_pagamento_credito),
         eh_reprogramado: Boolean(p.eh_reprogramado),
+        eh_origem_2024: Boolean(
+          p.eh_origem_2024 ||
+            (p.eh_reprogramado && !p.eh_transporte_anual) ||
+            (p.data_portaria &&
+              String(p.data_portaria).slice(0, 10) < `${ANO_MARCO_ZERO_PDAF}-01-01`)
+        ),
         eh_recurso_proprio_sistema: String(p.numero_portaria || "").startsWith("REC-PROPRIOS/"),
         trimestre_entrada: triEntrada,
         origem_credito: origemCredito,
@@ -1508,6 +1533,9 @@ export function calcularExercicioCompletoPdaf({
         saldo_custeio: centsToDecimal(saldoCustCents),
         saldo_capital: centsToDecimal(saldoCapCents),
         saldo_total: centsToDecimal(saldoTotCents),
+        ata_documentos: Array.isArray(p.ata_documentos) ? p.ata_documentos : [],
+        tem_ata_prioridade:
+          Array.isArray(p.ata_documentos) && p.ata_documentos.length > 0,
       };
 
       if (p.tipo === "EMENDA") {
@@ -1601,6 +1629,19 @@ export function calcularExercicioCompletoPdaf({
           nivel: "AVISO",
           codigo: "PORTARIA_SEM_DATA_CREDITO",
           mensagem: `Informe a Data do Crédito na Conta da Portaria ${l.numero_portaria} (atualmente usando a data da portaria como referência provisória).`,
+        });
+      }
+      if (
+        !l.eh_origem_2024 &&
+        !l.eh_recurso_proprio_sistema &&
+        !l.tem_ata_prioridade
+      ) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "PORTARIA_SEM_ATA_PRIORIDADE",
+          mensagem: `A ${
+            l.tipo === "EMENDA" ? "Emenda Parlamentar" : "Portaria"
+          } ${l.numero_portaria} está sem a Ata de Prioridades assinada pelo corpo diretivo anexada.`,
         });
       }
     }
@@ -2036,6 +2077,7 @@ export function calcularExercicioCompletoPdaf({
         saldo_custeio: centsToDecimal(cCust - sCust),
         saldo_capital: centsToDecimal(cCap - sCap),
         saldo_total: centsToDecimal((cCust + cCap) - (sCust + sCap)),
+        ata_documentos: Array.isArray(p.ata_documentos) ? p.ata_documentos : [],
         despesas: despEmenda,
       };
     });
@@ -2084,6 +2126,7 @@ export function resolverCadeiaMultiAnualPdaf({
         exercicio_origem: Number(p.exercicio || ano),
         eh_transporte_anual: false,
         eh_reprogramado: ano === ANO_MARCO_ZERO_PDAF ? Boolean(p.eh_reprogramado) : false,
+        eh_origem_2024: ano === ANO_MARCO_ZERO_PDAF ? Boolean(p.eh_reprogramado) : false,
       }));
 
     const idsTransportados = new Set(portariasTransportadas.map((pt) => Number(pt.id)));
@@ -2218,6 +2261,7 @@ export function resolverCadeiaMultiAnualPdaf({
           exercicio_origem: Number(base.exercicio_origem || base.exercicio || ano),
           eh_reprogramado: true,
           eh_transporte_anual: true,
+          eh_origem_2024: Boolean(base.eh_origem_2024),
           ano_transporte_origem: ano,
           trimestre_entrada: 1,
           credito_custeio: Number(l.saldo_custeio || 0),
@@ -2324,11 +2368,12 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     db.query("SELECT DISTINCT exercicio FROM financeiro_pdaf_despesas WHERE escola_id = ?", [escolaId]),
     db.query(
       `SELECT
-         id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
+         id, escola_id, exercicio, trimestre, portaria_id, despesa_id, grupo_rateio_uid, recurso_proprio_id,
          rendimento_mes, tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json,
          DATE_FORMAT(criado_em, '%Y-%m-%d %H:%i:%s') AS criado_em
        FROM financeiro_pdaf_documentos
-       WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
+       WHERE escola_id = ?
+         AND (exercicio BETWEEN ? AND ? OR tipo_doc = 'ATA_PRIORIDADE')
        ORDER BY id ASC`,
       [escolaId, anoInicial, exercicio]
     ),
@@ -2426,8 +2471,25 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   const docsPorDespesaId = new Map();
   const docsPorRateioUid = new Map();
   const docsPorRecursoProprioId = new Map();
+  const atasPorPortariaId = new Map();
   const extratosRendimentoPorAno = {};
   for (const doc of docsRows || []) {
+    if (doc.tipo_doc === "ATA_PRIORIDADE" && Number(doc.portaria_id) > 0) {
+      const pidDoc = Number(doc.portaria_id);
+      const listaAta = atasPorPortariaId.get(pidDoc) || [];
+      listaAta.push({
+        id: Number(doc.id),
+        portaria_id: pidDoc,
+        tipo_doc: "ATA_PRIORIDADE",
+        nome_original: doc.nome_original,
+        mime_type: doc.mime_type,
+        tamanho_bytes: Number(doc.tamanho_bytes || 0),
+        criado_em: doc.criado_em || null,
+      });
+      atasPorPortariaId.set(pidDoc, listaAta);
+      continue;
+    }
+
     if (
       doc.tipo_doc === "EXTRATO_RENDIMENTO" &&
       Number(doc.rendimento_mes) >= 1 &&
@@ -2492,6 +2554,10 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       listaD.push(itemLimpo);
       docsPorDespesaId.set(did, listaD);
     }
+  }
+
+  for (const p of portariasHistoricas) {
+    p.ata_documentos = atasPorPortariaId.get(Number(p.id)) || [];
   }
 
   const recursosPropriosHistoricos = (recursosPropriosRows || []).map((rp) => {
@@ -3298,8 +3364,136 @@ router.put("/pdaf/uex", async (req, res) => {
   }
 });
 
-// 3) POST /api/financeiro/pdaf/portarias — Cadastrar Portaria Ordinária ou Emenda
-router.post("/pdaf/portarias", async (req, res) => {
+// ── Helpers de Upload da Ata de Prioridades das Portarias / Emendas ──
+const uploadAtaPortaria = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 15 * 1024 * 1024, // 15 MB por arquivo
+    files: 10,
+  },
+});
+
+function parseOptionalMultipartAta(req, res, next) {
+  if (!req.is("multipart/form-data")) return next();
+  uploadAtaPortaria.array("ata_files", 10)(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      const msg =
+        err.code === "LIMIT_FILE_SIZE"
+          ? "Um dos arquivos da Ata de Prioridades excede o limite de 15 MB."
+          : err.code === "LIMIT_FILE_COUNT"
+          ? "Envie no máximo 10 arquivos/páginas por Ata de Prioridades."
+          : `Falha no envio da Ata de Prioridades: ${err.message}`;
+      return res.status(400).json({ ok: false, message: msg });
+    }
+    return res.status(400).json({
+      ok: false,
+      message: err?.message || "Erro ao processar o arquivo da Ata de Prioridades.",
+    });
+  });
+}
+
+function parseBoolFlagForm(raw) {
+  if (raw === true || raw === 1) return 1;
+  const s = String(raw ?? "").trim().toLowerCase();
+  return s === "true" || s === "1" ? 1 : 0;
+}
+
+const MIMES_ATA_ACEITOS = new Set([
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+
+function validarArquivosAtaPrioridade(files = []) {
+  const validados = [];
+  for (const f of files || []) {
+    const info = resolverMimeEExtensaoPdaf(f);
+    if (!info.ok || !MIMES_ATA_ACEITOS.has(info.mimeType)) {
+      return {
+        ok: false,
+        message: `O arquivo "${
+          info.nomeOriginal || f?.originalname || "anexo"
+        }" não é suportado para Ata de Prioridades. Envie em formato PDF ou Imagem (JPG, PNG, WEBP).`,
+      };
+    }
+    validados.push({ file: f, info });
+  }
+  return { ok: true, validados };
+}
+
+async function salvarAnexosAtaPortaria({
+  db,
+  escolaId,
+  portariaId,
+  exercicio,
+  trimestre,
+  validados = [],
+  usuario,
+}) {
+  if (!validados.length) return [];
+  const salvosStorage = [];
+  const inseridos = [];
+  try {
+    for (const { file, info } of validados) {
+      const sha256 = crypto.createHash("sha256").update(file.buffer).digest("hex");
+      const salvo = await salvarArquivoPdafStorage({
+        buffer: file.buffer,
+        mimeType: info.mimeType,
+        originalName: info.nomeOriginal,
+        escolaId,
+        exercicio,
+        trimestre,
+        tipoDoc: "ATA_PRIORIDADE",
+      });
+      salvosStorage.push({
+        storage_provider: salvo.storageProvider,
+        storage_key: salvo.storageKey,
+      });
+
+      const [ins] = await db.query(
+        `INSERT INTO financeiro_pdaf_documentos (
+           escola_id, exercicio, trimestre, portaria_id, tipo_doc,
+           nome_original, mime_type, tamanho_bytes, sha256_hash,
+           storage_provider, storage_key, criado_por
+         ) VALUES (?, ?, ?, ?, 'ATA_PRIORIDADE', ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          escolaId,
+          exercicio,
+          trimestre,
+          portariaId,
+          salvo.nomeOriginal.slice(0, 255),
+          salvo.mimeType,
+          salvo.tamanhoBytes,
+          sha256,
+          salvo.storageProvider,
+          salvo.storageKey,
+          usuario,
+        ]
+      );
+      inseridos.push({
+        id: Number(ins.insertId),
+        nome_original: salvo.nomeOriginal,
+        mime_type: salvo.mimeType,
+        tamanho_bytes: salvo.tamanhoBytes,
+      });
+    }
+    return inseridos;
+  } catch (err) {
+    for (const s of salvosStorage) {
+      try {
+        await removerArquivoPdafStorage(s);
+      } catch {
+        // ignore rollback failure
+      }
+    }
+    throw err;
+  }
+}
+
+// 3) POST /api/financeiro/pdaf/portarias — Cadastrar Portaria Ordinária ou Emenda (com Ata opcional)
+router.post("/pdaf/portarias", parseOptionalMultipartAta, async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
   if (!escolaId) {
@@ -3311,9 +3505,17 @@ router.post("/pdaf/portarias", async (req, res) => {
   const tipo = String(body.tipo || "ORDINARIO").toUpperCase().trim();
   const numeroPortaria = String(body.numero_portaria || "").trim().toUpperCase();
   const dataPortaria = normalizarDataIso(body.data_portaria, true);
-  const ehReprogramado = Boolean(body.eh_reprogramado) ? 1 : 0;
+  const ehReprogramado = parseBoolFlagForm(body.eh_reprogramado);
   const custeioCents = toCents(body.credito_custeio);
   const capitalCents = toCents(body.credito_capital);
+  const checkAta = validarArquivosAtaPrioridade(req.files || []);
+  if (!checkAta.ok) {
+    return res.status(422).json({
+      ok: false,
+      code: "FORMATO_ATA_INVALIDO",
+      message: checkAta.message,
+    });
+  }
 
   if (!TIPOS_PORTARIA_VALIDOS.has(tipo)) {
     return res.status(400).json({ ok: false, message: "Tipo de portaria inválido (use ORDINARIO ou EMENDA)." });
@@ -3366,6 +3568,7 @@ router.post("/pdaf/portarias", async (req, res) => {
       });
     }
 
+    const usuarioLabel = getUsuarioLabel(req);
     const [result] = await db.query(
       `INSERT INTO financeiro_pdaf_portarias (
          escola_id, exercicio, tipo, numero_portaria, titulo_portaria,
@@ -3390,13 +3593,27 @@ router.post("/pdaf/portarias", async (req, res) => {
         dataCreditoIso,
         body.destinacao_oficio ? String(body.destinacao_oficio).trim() : null,
         body.observacoes ? String(body.observacoes).trim() : null,
-        getUsuarioLabel(req),
+        usuarioLabel,
       ]
     );
+
+    let atasSalvas = [];
+    if (checkAta.validados.length > 0) {
+      atasSalvas = await salvarAnexosAtaPortaria({
+        db,
+        escolaId,
+        portariaId: Number(result.insertId),
+        exercicio,
+        trimestre: trimestreEntrada,
+        validados: checkAta.validados,
+        usuario: usuarioLabel,
+      });
+    }
 
     return res.status(201).json({
       ok: true,
       id: result.insertId,
+      ata_documentos: atasSalvas,
       message: `Portaria ${numeroPortaria} registrada com sucesso (crédito em ${formatarDataCurtaBR(dataCreditoIso)} • liberada no ${trimestreEntrada}º Trimestre).`,
     });
   } catch (err) {
@@ -3411,8 +3628,8 @@ router.post("/pdaf/portarias", async (req, res) => {
   }
 });
 
-// 4) PUT /api/financeiro/pdaf/portarias/:id — Editar Portaria
-router.put("/pdaf/portarias/:id", async (req, res) => {
+// 4) PUT /api/financeiro/pdaf/portarias/:id — Editar Portaria (com Ata opcional)
+router.put("/pdaf/portarias/:id", parseOptionalMultipartAta, async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
   const id = Number(req.params.id);
@@ -3424,9 +3641,17 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
   const tipo = String(body.tipo || "ORDINARIO").toUpperCase().trim();
   const numeroPortaria = String(body.numero_portaria || "").trim().toUpperCase();
   const dataPortaria = normalizarDataIso(body.data_portaria, true);
-  const ehReprogramado = Boolean(body.eh_reprogramado) ? 1 : 0;
+  const ehReprogramado = parseBoolFlagForm(body.eh_reprogramado);
   const custeioCents = toCents(body.credito_custeio);
   const capitalCents = toCents(body.credito_capital);
+  const checkAta = validarArquivosAtaPrioridade(req.files || []);
+  if (!checkAta.ok) {
+    return res.status(422).json({
+      ok: false,
+      code: "FORMATO_ATA_INVALIDO",
+      message: checkAta.message,
+    });
+  }
 
   if (!TIPOS_PORTARIA_VALIDOS.has(tipo) || !numeroPortaria) {
     return res.status(400).json({ ok: false, message: "Informe número e tipo válidos da Portaria." });
@@ -3552,6 +3777,73 @@ router.put("/pdaf/portarias/:id", async (req, res) => {
       ]
     );
 
+    // Remoção explícita de arquivos antigos da Ata marcados pelo usuário no modal
+    let idsRemoverAta = [];
+    if (body.remover_ata_ids) {
+      try {
+        const parsedIds =
+          typeof body.remover_ata_ids === "string" &&
+          body.remover_ata_ids.trim().startsWith("[")
+            ? JSON.parse(body.remover_ata_ids)
+            : Array.isArray(body.remover_ata_ids)
+            ? body.remover_ata_ids
+            : String(body.remover_ata_ids).split(",");
+        idsRemoverAta = parsedIds
+          .map((n) => Number(String(n).trim()))
+          .filter((n) => Number.isInteger(n) && n > 0);
+      } catch {
+        idsRemoverAta = [];
+      }
+    }
+
+    if (idsRemoverAta.length > 0) {
+      const ph = idsRemoverAta.map(() => "?").join(", ");
+      const [docsRemover] = await db.query(
+        `SELECT id, storage_provider, storage_key
+           FROM financeiro_pdaf_documentos
+          WHERE escola_id = ?
+            AND portaria_id = ?
+            AND tipo_doc = 'ATA_PRIORIDADE'
+            AND id IN (${ph})`,
+        [escolaId, id, ...idsRemoverAta]
+      );
+      if ((docsRemover || []).length > 0) {
+        await db.query(
+          `DELETE FROM financeiro_pdaf_documentos
+            WHERE escola_id = ?
+              AND portaria_id = ?
+              AND tipo_doc = 'ATA_PRIORIDADE'
+              AND id IN (${ph})`,
+          [escolaId, id, ...idsRemoverAta]
+        );
+        for (const dr of docsRemover) {
+          try {
+            const [[usoRest]] = await db.query(
+              "SELECT COUNT(*) AS total FROM financeiro_pdaf_documentos WHERE storage_key = ?",
+              [dr.storage_key]
+            );
+            if (Number(usoRest?.total || 0) === 0) {
+              await removerArquivoPdafStorage(dr);
+            }
+          } catch {
+            // best-effort cleanup
+          }
+        }
+      }
+    }
+
+    if (checkAta.validados.length > 0) {
+      await salvarAnexosAtaPortaria({
+        db,
+        escolaId,
+        portariaId: id,
+        exercicio: Number(atual.exercicio),
+        trimestre: trimestreEntrada,
+        validados: checkAta.validados,
+        usuario: getUsuarioLabel(req),
+      });
+    }
+
     return res.json({ ok: true, message: "Portaria atualizada com sucesso." });
   } catch (err) {
     if (err?.code === "ER_DUP_ENTRY") {
@@ -3611,11 +3903,118 @@ router.delete("/pdaf/portarias/:id", async (req, res) => {
       });
     }
 
+    const [atasVinculadas] = await db.query(
+      `SELECT id, storage_provider, storage_key
+         FROM financeiro_pdaf_documentos
+        WHERE escola_id = ? AND portaria_id = ? AND tipo_doc = 'ATA_PRIORIDADE'`,
+      [escolaId, id]
+    );
+    if ((atasVinculadas || []).length > 0) {
+      await db.query(
+        "DELETE FROM financeiro_pdaf_documentos WHERE escola_id = ? AND portaria_id = ? AND tipo_doc = 'ATA_PRIORIDADE'",
+        [escolaId, id]
+      );
+      for (const dr of atasVinculadas) {
+        try {
+          const [[usoRest]] = await db.query(
+            "SELECT COUNT(*) AS total FROM financeiro_pdaf_documentos WHERE storage_key = ?",
+            [dr.storage_key]
+          );
+          if (Number(usoRest?.total || 0) === 0) {
+            await removerArquivoPdafStorage(dr);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     await db.query("DELETE FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ?", [id, escolaId]);
     return res.json({ ok: true, message: "Portaria removida com sucesso." });
   } catch (err) {
     console.error("[FINANCEIRO][DELETE /pdaf/portarias/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao remover portaria." });
+  }
+});
+
+// 5.1) POST /api/financeiro/pdaf/portarias/:id/ata — Anexar Ata de Prioridades diretamente a uma Portaria existente
+router.post("/pdaf/portarias/:id/ata", parseOptionalMultipartAta, async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = getEscolaId(req);
+  const id = Number(req.params.id);
+  if (!escolaId || !id) {
+    return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
+  }
+
+  const arquivos = Array.isArray(req.files) ? req.files : [];
+  if (arquivos.length === 0) {
+    return res.status(400).json({
+      ok: false,
+      message: "Selecione ao menos um arquivo (PDF ou Imagem) da Ata de Prioridades.",
+    });
+  }
+
+  const checkAta = validarArquivosAtaPrioridade(arquivos);
+  if (!checkAta.ok) {
+    return res.status(422).json({
+      ok: false,
+      code: "FORMATO_ATA_INVALIDO",
+      message: checkAta.message,
+    });
+  }
+
+  try {
+    await ensureFinanceiroTables(db);
+    const [[port]] = await db.query(
+      "SELECT id, exercicio, trimestre_entrada, numero_portaria FROM financeiro_pdaf_portarias WHERE id = ? AND escola_id = ? LIMIT 1",
+      [id, escolaId]
+    );
+    if (!port) {
+      return res.status(404).json({ ok: false, message: "Portaria não encontrada." });
+    }
+
+    const anoContexto = req.body?.exercicio_contexto
+      ? parseExercicio(req.body.exercicio_contexto)
+      : Number(port.exercicio);
+    const triContexto = [1, 2, 3, 4].includes(Number(req.body?.trimestre_contexto))
+      ? Number(req.body.trimestre_contexto)
+      : Number(port.trimestre_entrada || 1);
+
+    const statusBloq = await verificarTrimestreBloqueado(
+      db,
+      escolaId,
+      anoContexto,
+      triContexto
+    );
+    if (statusBloq) {
+      return res.status(409).json({
+        ok: false,
+        message: `Não é possível anexar Ata enquanto o ${triContexto}º Trimestre/${anoContexto} estiver bloqueado (${statusBloq}).`,
+      });
+    }
+
+    const inseridos = await salvarAnexosAtaPortaria({
+      db,
+      escolaId,
+      portariaId: id,
+      exercicio: Number(port.exercicio),
+      trimestre: Number(port.trimestre_entrada || 1),
+      validados: checkAta.validados,
+      usuario: getUsuarioLabel(req),
+    });
+
+    return res.status(201).json({
+      ok: true,
+      portaria_id: id,
+      ata_documentos: inseridos,
+      message: `Ata de Prioridades vinculada com sucesso à Portaria ${port.numero_portaria}.`,
+    });
+  } catch (err) {
+    console.error("[FINANCEIRO][POST /pdaf/portarias/:id/ata]", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao salvar a Ata de Prioridades da Portaria.",
+    });
   }
 });
 
@@ -4054,6 +4453,7 @@ const LABEL_TIPO_DOC = Object.freeze({
   NOTA_FISCAL: "Nota Fiscal",
   COMPROVANTE: "Comprovante de Pagamento",
   EXTRATO_RENDIMENTO: "Extrato Mensal de Rendimentos",
+  ATA_PRIORIDADE: "Ata de Prioridades da Portaria",
 });
 
 /**
@@ -4066,7 +4466,7 @@ async function hidratarHashesDocumentosLegados(db, escolaId, cnpjEscola = "") {
          FROM financeiro_pdaf_documentos
         WHERE escola_id = ?
           AND sha256_hash IS NULL
-          AND tipo_doc <> 'EXTRATO_RENDIMENTO'
+          AND tipo_doc NOT IN ('EXTRATO_RENDIMENTO', 'ATA_PRIORIDADE')
         ORDER BY id DESC
         LIMIT 30`,
       [escolaId]
@@ -4140,7 +4540,7 @@ async function verificarDuplicidadesDossieEscola({
               tipo_doc, nome_original, sha256_hash, identificador_doc
          FROM financeiro_pdaf_documentos
         WHERE escola_id = ?
-          AND tipo_doc <> 'EXTRATO_RENDIMENTO'`,
+          AND tipo_doc NOT IN ('EXTRATO_RENDIMENTO', 'ATA_PRIORIDADE')`,
       [escolaId]
     ),
     db.query(
@@ -5990,7 +6390,13 @@ export async function responderDossieMescladoPdaf(db, res, escolaId, idsRaw) {
   }
 
   const { buffer, paginas, avisos } = await mesclarArquivosDossiePdaf(arquivos);
-  const rotulo = { OS_ORCAMENTOS: "OS_Orcamentos", NOTA_FISCAL: "Notas_Fiscais", COMPROVANTE: "Comprovantes" }[rows[0].tipo_doc] || "Dossie";
+  const rotulo =
+    {
+      OS_ORCAMENTOS: "OS_Orcamentos",
+      NOTA_FISCAL: "Notas_Fiscais",
+      COMPROVANTE: "Comprovantes",
+      ATA_PRIORIDADE: "Ata_Prioridades",
+    }[rows[0].tipo_doc] || "Dossie";
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `inline; filename="${rotulo}_mesclado_${rows.length}_arquivos.pdf"`);
   res.setHeader("X-Dossie-Paginas", String(paginas));

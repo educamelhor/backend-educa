@@ -461,10 +461,11 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         escolaIds
       ),
       db.query(
-        `SELECT id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
+        `SELECT id, escola_id, exercicio, trimestre, portaria_id, despesa_id, grupo_rateio_uid, recurso_proprio_id,
                 rendimento_mes, tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json
            FROM financeiro_pdaf_documentos
-          WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})
+          WHERE (exercicio BETWEEN ? AND ? OR tipo_doc = 'ATA_PRIORIDADE')
+            AND escola_id IN (${placeholders})
           ORDER BY id ASC`,
         [anoInicial, exercicio, ...escolaIds]
       ),
@@ -541,8 +542,23 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     const docsPorDesp = new Map();
     const docsPorGrupo = new Map();
     const docsPorRp = new Map();
+    const atasPorPortaria = new Map();
     const extratosRendPorEscola = new Map();
     for (const doc of docsRows || []) {
+      if (doc.tipo_doc === "ATA_PRIORIDADE" && Number(doc.portaria_id) > 0) {
+        const pidDoc = Number(doc.portaria_id);
+        if (!atasPorPortaria.has(pidDoc)) atasPorPortaria.set(pidDoc, []);
+        atasPorPortaria.get(pidDoc).push({
+          id: Number(doc.id),
+          portaria_id: pidDoc,
+          tipo_doc: "ATA_PRIORIDADE",
+          nome_original: doc.nome_original,
+          mime_type: doc.mime_type,
+          tamanho_bytes: Number(doc.tamanho_bytes || 0),
+        });
+        continue;
+      }
+
       if (
         doc.tipo_doc === "EXTRATO_RENDIMENTO" &&
         Number(doc.rendimento_mes) >= 1 &&
@@ -603,6 +619,12 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
         const k = Number(doc.despesa_id);
         if (!docsPorDesp.has(k)) docsPorDesp.set(k, []);
         docsPorDesp.get(k).push(itemDoc);
+      }
+    }
+
+    for (const listaPort of portariasMap.values()) {
+      for (const p of listaPort) {
+        p.ata_documentos = atasPorPortaria.get(Number(p.id)) || [];
       }
     }
 
@@ -1473,9 +1495,63 @@ router.get("/uniag/escolas/:escolaId/pdaf", exigirCargoRegional("chefe_uniag"), 
 );
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 3.1) UNIAG — Abrir / Baixar Documento do Dossiê Comprobatório da Escola (OS, NF, CP)
+// 3.1) UNIAG — Abrir / Baixar Documento do Dossiê Comprobatório da Escola (OS, NF, CP, Extrato, Ata)
 // Valida estritamente se a escola pertence à jurisdição da Regional logada (Zero-Trust)
 // ══════════════════════════════════════════════════════════════════════════════
+// Helper: permite à UNIAG abrir Ata de Prioridades de portaria cujo saldo foi transportado
+// para um trimestre/exercício posterior que já foi regularmente encaminhado à UNIAG.
+async function validarECustodiarDocumentoUniag(db, req, escolaId, docRow) {
+  const permDireta = await validarAcessoTrimestreParaGestorAtual(
+    db,
+    req,
+    escolaId,
+    docRow.exercicio,
+    docRow.trimestre
+  );
+  if (permDireta.ok) {
+    await assumirCustodiaAnaliseAutomaticaUniag(
+      db,
+      req,
+      escolaId,
+      docRow.exercicio,
+      docRow.trimestre
+    );
+    return { ok: true };
+  }
+
+  if (docRow.tipo_doc === "ATA_PRIORIDADE") {
+    const [prestPosteriores] = await db.query(
+      `SELECT exercicio, trimestre
+         FROM financeiro_pdaf_prestacoes
+        WHERE escola_id = ?
+          AND (exercicio > ? OR (exercicio = ? AND trimestre >= ?))
+        ORDER BY exercicio ASC, trimestre ASC`,
+      [escolaId, docRow.exercicio, docRow.exercicio, docRow.trimestre]
+    );
+    for (const pr of prestPosteriores || []) {
+      const permPost = await validarAcessoTrimestreParaGestorAtual(
+        db,
+        req,
+        escolaId,
+        pr.exercicio,
+        pr.trimestre
+      );
+      if (permPost.ok) {
+        await assumirCustodiaAnaliseAutomaticaUniag(
+          db,
+          req,
+          escolaId,
+          pr.exercicio,
+          pr.trimestre
+        );
+        return { ok: true };
+      }
+    }
+  }
+
+  return permDireta;
+}
+
 router.get(
   "/uniag/escolas/:escolaId/documentos/:docId/abrir",
   exigirCargoRegional("chefe_uniag"),
@@ -1503,7 +1579,7 @@ router.get(
       }
 
       const [[docRow]] = await db.query(
-        `SELECT id, escola_id, exercicio, trimestre, nome_original, mime_type, storage_provider, storage_key
+        `SELECT id, escola_id, exercicio, trimestre, tipo_doc, nome_original, mime_type, storage_provider, storage_key
            FROM financeiro_pdaf_documentos
           WHERE id = ? AND escola_id = ?
           LIMIT 1`,
@@ -1513,12 +1589,11 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
-      const permAbrir = await validarAcessoTrimestreParaGestorAtual(
+      const permAbrir = await validarECustodiarDocumentoUniag(
         db,
         req,
         escolaId,
-        docRow.exercicio,
-        docRow.trimestre
+        docRow
       );
       if (!permAbrir.ok) {
         return res.status(permAbrir.statusHttp).json({
@@ -1527,7 +1602,6 @@ router.get(
         });
       }
 
-      await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
       const acesso = await gerarAcessoDocumentoPdaf(docRow, 900);
       return res.json(acesso);
     } catch (err) {
@@ -1565,18 +1639,17 @@ router.get(
       if (idsNum.length > 0) {
         const phDocs = idsNum.map(() => "?").join(", ");
         const [docsMeta] = await db.query(
-          `SELECT DISTINCT exercicio, trimestre
+          `SELECT DISTINCT exercicio, trimestre, tipo_doc
              FROM financeiro_pdaf_documentos
             WHERE escola_id = ? AND id IN (${phDocs})`,
           [escolaId, ...idsNum]
         );
         for (const dm of docsMeta || []) {
-          const permDm = await validarAcessoTrimestreParaGestorAtual(
+          const permDm = await validarECustodiarDocumentoUniag(
             db,
             req,
             escolaId,
-            dm.exercicio,
-            dm.trimestre
+            dm
           );
           if (!permDm.ok) {
             return res.status(permDm.statusHttp).json({
@@ -1584,16 +1657,6 @@ router.get(
               message: permDm.message,
             });
           }
-        }
-        const primeiroDoc = docsMeta?.[0] || null;
-        if (primeiroDoc) {
-          await assumirCustodiaAnaliseAutomaticaUniag(
-            db,
-            req,
-            escolaId,
-            primeiroDoc.exercicio,
-            primeiroDoc.trimestre
-          );
         }
       }
       return await responderDossieMescladoPdaf(db, res, escolaId, req.query.ids);
@@ -1631,7 +1694,7 @@ router.get(
       }
 
       const [[docRow]] = await db.query(
-        `SELECT id, escola_id, exercicio, trimestre, nome_original, mime_type, storage_provider, storage_key
+        `SELECT id, escola_id, exercicio, trimestre, tipo_doc, nome_original, mime_type, storage_provider, storage_key
            FROM financeiro_pdaf_documentos
           WHERE id = ? AND escola_id = ?
           LIMIT 1`,
@@ -1641,12 +1704,11 @@ router.get(
         return res.status(404).json({ ok: false, message: "Documento não localizado." });
       }
 
-      const permConteudo = await validarAcessoTrimestreParaGestorAtual(
+      const permConteudo = await validarECustodiarDocumentoUniag(
         db,
         req,
         escolaId,
-        docRow.exercicio,
-        docRow.trimestre
+        docRow
       );
       if (!permConteudo.ok) {
         return res.status(permConteudo.statusHttp).json({
@@ -1655,7 +1717,6 @@ router.get(
         });
       }
 
-      await assumirCustodiaAnaliseAutomaticaUniag(db, req, escolaId, docRow.exercicio, docRow.trimestre);
       const buffer = await lerBufferDocumentoPdaf(docRow);
       const safeName = String(docRow.nome_original || "documento.pdf").replace(/[^\x20-\x7E]/g, "_");
       res.setHeader("Content-Type", docRow.mime_type || "application/pdf");
