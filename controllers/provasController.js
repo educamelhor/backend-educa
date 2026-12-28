@@ -332,9 +332,13 @@ export async function reordenarProva(req, res) {
   const { id } = req.params;
   const { ordem } = req.body; // [{id: itemId, ordem: N}, ...]
   if (!Array.isArray(ordem)) return res.status(400).json({ message: 'Payload inválido.' });
+
+  let conn = null;
+  let inTransaction = false;
   try {
-    const conn = await pool.getConnection();
+    conn = await pool.getConnection();
     await conn.beginTransaction();
+    inTransaction = true;
     for (const item of ordem) {
       await conn.query(
         'UPDATE prova_questoes SET ordem = ? WHERE id = ? AND prova_id = ?',
@@ -342,11 +346,16 @@ export async function reordenarProva(req, res) {
       );
     }
     await conn.commit();
-    conn.release();
-    res.json({ message: 'Reordenado.' });
+    inTransaction = false;
+    return res.json({ message: 'Reordenado.' });
   } catch (err) {
+    if (conn && inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error('reordenarProva:', err);
-    res.status(500).json({ message: 'Erro ao reordenar.' });
+    return res.status(500).json({ message: 'Erro ao reordenar.' });
+  } finally {
+    if (conn) conn.release();
   }
 }
 
@@ -360,6 +369,7 @@ export async function sincronizarQuestoesProva(req, res) {
   }
 
   let conn = null;
+  let inTransaction = false;
   try {
     const [[prova]] = await pool.query(
       `SELECT p.id FROM provas p WHERE p.id = ? AND ${escolaFilter(escola_id)}`,
@@ -369,6 +379,7 @@ export async function sincronizarQuestoesProva(req, res) {
 
     conn = await pool.getConnection();
     await conn.beginTransaction();
+    inTransaction = true;
 
     const [atuais] = await conn.query(
       'SELECT questao_id FROM prova_questoes WHERE prova_id = ?',
@@ -394,7 +405,7 @@ export async function sincronizarQuestoesProva(req, res) {
           'UPDATE questoes SET vezes_utilizada = COALESCE(vezes_utilizada, 0) + 1 WHERE id = ?',
           [qid]
         );
-        conn.query(
+        await conn.query(
           `INSERT IGNORE INTO questoes_historico (questao_id, usuario_id, acao, prova_id, criado_em)
            VALUES (?, ?, 'usou_em_prova', ?, NOW())`,
           [qid, professor_id || null, id]
@@ -403,15 +414,15 @@ export async function sincronizarQuestoesProva(req, res) {
     }
 
     await conn.commit();
-    conn.release();
-    conn = null;
-    res.json({ ok: true, itens: inseridos });
+    inTransaction = false;
+    return res.json({ ok: true, itens: inseridos });
   } catch (err) {
-    if (conn) {
-      await conn.rollback().catch(() => {});
-      conn.release();
+    if (conn && inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
     }
     console.error('sincronizarQuestoesProva:', err);
-    res.status(500).json({ message: 'Erro ao sincronizar questões da prova.', detail: err.message });
+    return res.status(500).json({ message: 'Erro ao sincronizar questões da prova.', detail: err.message });
+  } finally {
+    if (conn) conn.release();
   }
 }

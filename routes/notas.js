@@ -1021,7 +1021,6 @@ router.put(
       const obsLimpa = observacao ? String(observacao).trim().slice(0, 255) : null;
 
       if (!turmaId || !alunoId || !disciplinaId || bimNum < 1 || bimNum > 4) {
-        conn.release();
         return res.status(400).json({ ok: false, error: "Parâmetros inválidos para salvar ajuste do Conselho." });
       }
 
@@ -1030,7 +1029,6 @@ router.put(
         [turmaId, escola_id]
       );
       if (!turmaRow) {
-        conn.release();
         return res.status(404).json({ ok: false, error: "Turma não encontrada nesta escola." });
       }
 
@@ -1039,7 +1037,6 @@ router.put(
         [alunoId, escola_id]
       );
       if (!alunoRow) {
-        conn.release();
         return res.status(404).json({ ok: false, error: "Estudante não encontrado nesta escola." });
       }
 
@@ -1051,7 +1048,6 @@ router.put(
         [disciplinaId, escola_id]
       );
       if (!discRow) {
-        conn.release();
         return res.status(404).json({ ok: false, error: "Disciplina não encontrada nesta escola." });
       }
 
@@ -1065,7 +1061,6 @@ router.put(
       });
 
       if (!estBloq.bloqueado) {
-        conn.release();
         return res.status(403).json({
           ok: false,
           codigo: "DIARIO_ABERTO",
@@ -1134,7 +1129,6 @@ router.put(
       if (estBloq.plano && itensPlano.length > 0) {
         modoEfetivo = "DIARIO_SINCRONIZADO";
         if (!notas_diario || typeof notas_diario !== "object") {
-          conn.release();
           return res.status(400).json({
             ok: false,
             error: "Informe as notas das colunas avaliativas do diário.",
@@ -1169,7 +1163,6 @@ router.put(
           const opIdx = parseInt(parts[1], 10);
           if (Number.isNaN(itemIdx) || Number.isNaN(opIdx)) continue;
           if (itemIdx < 0 || itemIdx >= itensPlano.length) {
-            conn.release();
             return res.status(400).json({ ok: false, error: `Coluna de avaliação inválida (${itemIdx}).` });
           }
 
@@ -1185,14 +1178,12 @@ router.put(
 
           let numVal = parseFloat(String(rawVal).replace(",", "."));
           if (Number.isNaN(numVal) || numVal < 0) {
-            conn.release();
             return res.status(400).json({
               ok: false,
               error: `Valor inválido na atividade "${itemDef.atividade}".`,
             });
           }
           if (numVal > maxOcorrencia + 0.01) {
-            conn.release();
             return res.status(400).json({
               ok: false,
               error: `A nota informada em "${itemDef.atividade}" excede o máximo permitido (${maxOcorrencia
@@ -1221,7 +1212,6 @@ router.put(
         }
 
         if (keysNovas.size === 0) {
-          conn.release();
           return res.status(400).json({
             ok: false,
             error: "Preencha ao menos uma coluna de avaliação antes de salvar.",
@@ -1263,12 +1253,10 @@ router.put(
       } else {
         // Fallback: modo DIRETO_BOLETIM (sem plano/itens avaliativos)
         if (nota_direta === "" || nota_direta === null || nota_direta === undefined) {
-          conn.release();
           return res.status(400).json({ ok: false, error: "Informe a nota final entre 0,0 e 10,0." });
         }
         const parsed = parseFloat(String(nota_direta).replace(",", "."));
         if (Number.isNaN(parsed) || parsed < 0 || parsed > 10) {
-          conn.release();
           return res.status(400).json({
             ok: false,
             error: "A nota final deve estar entre 0,0 e 10,0.",
@@ -1342,7 +1330,6 @@ router.put(
 
       await conn.commit();
       inTx = false;
-      conn.release();
 
       const notaExibicao = Math.round((notaFinal + Number.EPSILON) * 10) / 10;
 
@@ -1365,9 +1352,10 @@ router.put(
           await conn.rollback();
         } catch {}
       }
-      conn.release();
       console.error("[conselho-celula][PUT] Erro:", err);
       return res.status(500).json({ ok: false, error: "Erro interno ao salvar ajuste de nota do Conselho." });
+    } finally {
+      conn.release();
     }
   }
 );

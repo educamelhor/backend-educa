@@ -867,8 +867,10 @@ router.put("/:id", async (req, res) => {
     let totalArquivosReabertos = 0;
 
     const conn = await pool.getConnection();
+    let inTransaction = false;
     try {
       await conn.beginTransaction();
+      inTransaction = true;
 
       // 1) Se estava com notas exportadas e o gestor confirmou reabertura, estornar/restaurar notas antigas no Diário ANTES de gravar a nova disciplina
       if (atual.status === "notas_importadas" && confirmarReabertura && estornarDiario) {
@@ -942,8 +944,11 @@ router.put("/:id", async (req, res) => {
       }
 
       await conn.commit();
+      inTransaction = false;
     } catch (txErr) {
-      await conn.rollback();
+      if (inTransaction) {
+        try { await conn.rollback(); } catch (_) {}
+      }
       throw txErr;
     } finally {
       conn.release();
@@ -1018,8 +1023,10 @@ router.put("/:id", async (req, res) => {
 // ─── DELETE /api/gabarito-avaliacoes/:id ──────────────────────────────────────
 router.delete("/:id", async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
     const { escola_id } = req.user;
     const { id } = req.params;
     const confirmarEstorno =
@@ -1033,7 +1040,8 @@ router.delete("/:id", async (req, res) => {
       [id, escola_id]
     );
     if (existing.length === 0) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
     const av = existing[0];
@@ -1062,7 +1070,7 @@ router.delete("/:id", async (req, res) => {
     // Governança: se as notas já foram exportadas ao Diário, bloquear exclusão direta sem confirmação explícita de estorno
     if (av.status === "notas_importadas" && !confirmarEstorno) {
       await conn.rollback();
-      conn.release();
+      inTransaction = false;
       return res.status(409).json({
         error: "Exclusão bloqueada: as notas desta avaliação já foram exportadas para o Diário dos Professores.",
         codigo: "EXCLUSAO_BLOQUEADA_NOTAS_EXPORTADAS",
@@ -1118,7 +1126,7 @@ router.delete("/:id", async (req, res) => {
     );
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     // 6. Limpeza assíncrona não-bloqueante dos objetos no DigitalOcean Spaces
     if (arquivosDoLote.length > 0) {
@@ -1142,10 +1150,13 @@ router.delete("/:id", async (req, res) => {
       estorno_diario: resumoEstorno,
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("Erro ao excluir avaliação:", err);
     res.status(500).json({ error: `Erro ao excluir avaliação: ${err?.message || "falha interna"}` });
+  } finally {
+    conn.release();
   }
 });
 
@@ -1228,8 +1239,10 @@ router.get("/:id/status-importacao", async (req, res) => {
 // - Nota é escalada: (nota_gabarito / nota_max_gabarito) × nota_total_item_PAP
 router.post("/:id/importar-notas", async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
 
     const { escola_id } = req.user;
     const { id } = req.params;
@@ -1240,7 +1253,8 @@ router.post("/:id/importar-notas", async (req, res) => {
       [id, escola_id]
     );
     if (avRows.length === 0) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
     const av = avRows[0];
@@ -1248,14 +1262,16 @@ router.post("/:id/importar-notas", async (req, res) => {
 
     // ── 2. Validar tipo ────────────────────────────────────────────────────
     if (av.tipo !== "prova_padronizada") {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Apenas avaliações do tipo 'Prova Padronizada' podem ter notas importadas para o diário." });
     }
 
     // ── 3. Enriquecer disciplinas_config — nome SEMPRE da tabela disciplinas ─
     const discConfigRaw = safeJson(av.disciplinas_config);
     if (!Array.isArray(discConfigRaw) || discConfigRaw.length === 0) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Esta avaliação não possui disciplinas configuradas." });
     }
 
@@ -1277,7 +1293,8 @@ router.post("/:id/importar-notas", async (req, res) => {
         discRow = dBasic || null;
       }
       if (!discRow) {
-        await conn.rollback(); conn.release();
+        await conn.rollback();
+        inTransaction = false;
         return res.status(400).json({ error: `Disciplina ID ${dc.disciplina_id} não encontrada na tabela de disciplinas. Verifique o cadastro com o secretário.` });
       }
       discConfig.push({
@@ -1294,7 +1311,8 @@ router.post("/:id/importar-notas", async (req, res) => {
     // ── 4. Converter bimestre ──────────────────────────────────────────────
     const bimestreNum = parseBimestre(av.bimestre);
     if (!bimestreNum) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: `Bimestre inválido: "${av.bimestre}".` });
     }
 
@@ -1315,13 +1333,15 @@ router.post("/:id/importar-notas", async (req, res) => {
       [id, escola_id]
     );
     if (lotes.length === 0) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Nenhum lote encontrado para esta avaliação." });
     }
     const lotesNaoFinalizados = lotes.filter(l => l.status !== "finalizado");
     if (lotesNaoFinalizados.length > 0) {
       const turmasNomes = lotesNaoFinalizados.map(l => l.turma_nome).join(", ");
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: `Os seguintes lotes ainda não foram finalizados: ${turmasNomes}. Finalize a correção antes de importar.` });
     }
 
@@ -1331,7 +1351,8 @@ router.post("/:id/importar-notas", async (req, res) => {
       [id, escola_id]
     );
     if (respostas.length === 0) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Nenhuma resposta de aluno encontrada para esta avaliação." });
     }
 
@@ -1499,7 +1520,7 @@ router.post("/:id/importar-notas", async (req, res) => {
     );
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     console.log(`[importar-notas] Avaliação #${id}: ${alunosProcessados.length} alunos, ${totalInseridos} inseridas, ${totalAtualizados} atualizadas, ${avisos.length} avisos, ${erros.length} erros`);
 
@@ -1540,10 +1561,13 @@ router.post("/:id/importar-notas", async (req, res) => {
       },
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("Erro ao importar notas para o diário:", err);
     res.status(500).json({ error: "Erro ao importar notas para o diário. A operação foi revertida." });
+  } finally {
+    conn.release();
   }
 });
 
@@ -1879,8 +1903,10 @@ router.put("/:id/cancelar-questao", async (req, res) => {
   }
 
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
 
     const { escola_id } = req.user;
     const userId = req.user.id || req.user.userId;
@@ -1890,11 +1916,13 @@ router.put("/:id/cancelar-questao", async (req, res) => {
     // Validações
     const numQ = Number(numero);
     if (!numQ || numQ < 1) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Número da questão inválido." });
     }
     if (!["bonificar", "desconsiderar"].includes(modo)) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: "Modo deve ser 'bonificar' ou 'desconsiderar'." });
     }
 
@@ -1904,11 +1932,13 @@ router.put("/:id/cancelar-questao", async (req, res) => {
       [id, escola_id]
     );
     if (!av) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
     if (numQ > av.num_questoes) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(400).json({ error: `Questão ${numQ} não existe (avaliação tem ${av.num_questoes} questões).` });
     }
 
@@ -1941,7 +1971,7 @@ router.put("/:id/cancelar-questao", async (req, res) => {
     const resultado = await recalcularRespostasEmLote(conn, id, escola_id);
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     console.log(
       `[cancelar-questao] Avaliação #${id}: questão ${numQ} (${modo}). ` +
@@ -1956,10 +1986,13 @@ router.put("/:id/cancelar-questao", async (req, res) => {
       num_questoes_efetivas: resultado.numQuestoesEfetivas,
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("Erro ao cancelar questão:", err);
     res.status(500).json({ error: "Erro ao cancelar questão. A operação foi revertida." });
+  } finally {
+    conn.release();
   }
 });
 
@@ -2018,8 +2051,10 @@ router.delete("/:id/cancelar-questao/:numero", async (req, res) => {
   }
 
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
 
     const { escola_id } = req.user;
     const { id, numero } = req.params;
@@ -2030,7 +2065,8 @@ router.delete("/:id/cancelar-questao/:numero", async (req, res) => {
       [id, escola_id]
     );
     if (!av) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(404).json({ error: "Avaliação não encontrada." });
     }
 
@@ -2038,7 +2074,8 @@ router.delete("/:id/cancelar-questao/:numero", async (req, res) => {
     const novaLista = canceladas.filter(c => c.numero !== numQ);
 
     if (novaLista.length === canceladas.length) {
-      await conn.rollback(); conn.release();
+      await conn.rollback();
+      inTransaction = false;
       return res.status(404).json({ error: `Questão ${numQ} não está cancelada.` });
     }
 
@@ -2052,7 +2089,7 @@ router.delete("/:id/cancelar-questao/:numero", async (req, res) => {
     const resultado = await recalcularRespostasEmLote(conn, id, escola_id);
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     console.log(
       `[cancelar-questao] Avaliação #${id}: cancelamento da questão ${numQ} REVERTIDO. ` +
@@ -2067,10 +2104,13 @@ router.delete("/:id/cancelar-questao/:numero", async (req, res) => {
       num_questoes_efetivas: resultado.numQuestoesEfetivas,
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("Erro ao reverter cancelamento:", err);
     res.status(500).json({ error: "Erro ao reverter cancelamento. A operação foi revertida." });
+  } finally {
+    conn.release();
   }
 });
 

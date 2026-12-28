@@ -1028,6 +1028,7 @@ router.get('/diarios', async (req, res) => {
 // ============================================================================
 router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await ensureDiarioBloqueioSchema();
     const { escola_id } = req.user;
@@ -1038,7 +1039,6 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
     const trId = Number(turma_id);
 
     if (!plId || !trId || !['abrir', 'fechar'].includes(acao)) {
-      conn.release();
       return res.status(400).json({ ok: false, error: 'Parâmetros inválidos.' });
     }
 
@@ -1047,7 +1047,6 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
       [plId, escola_id]
     );
     if (!planoRow) {
-      conn.release();
       return res.status(404).json({ ok: false, error: 'Plano de avaliação não encontrado nesta escola.' });
     }
 
@@ -1056,7 +1055,6 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
       [trId, escola_id]
     );
     if (!turmaRow) {
-      conn.release();
       return res.status(404).json({ ok: false, error: 'Turma não encontrada nesta escola.' });
     }
 
@@ -1064,6 +1062,7 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
     const bimNum = extrairBimestreNumero(planoRow.bimestre);
 
     await conn.beginTransaction();
+    inTransaction = true;
 
     if (acao === 'fechar') {
       await conn.query(
@@ -1125,7 +1124,7 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
     }
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     return res.json({
       ok: true,
@@ -1137,10 +1136,13 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
           : `Edição bloqueada para ${planoRow.disciplina} (${turmaRow.nome}).`,
     });
   } catch (err) {
-    try { await conn.rollback(); } catch {}
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch {}
+    }
     console.error('[relatorios] toggle-status:', err);
     return res.status(500).json({ ok: false, error: 'Erro ao alterar status do diário.' });
+  } finally {
+    conn.release();
   }
 });
 
@@ -1149,6 +1151,7 @@ router.post('/diarios/toggle-status', exigirDiretorOuViceDiario, async (req, res
 // ============================================================================
 router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await ensureDiarioBloqueioSchema();
     const { escola_id } = req.user;
@@ -1164,7 +1167,6 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
         : bloquear === 1 || bloquear === '1' || acao === 'bloquear' || acao === 'fechar';
 
     if (!bimNum || !trId) {
-      conn.release();
       return res.status(400).json({
         ok: false,
         error: 'Selecione o Bimestre e a Turma para bloquear ou desbloquear a edição.',
@@ -1176,7 +1178,6 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
       [trId, escola_id]
     );
     if (!turmaRow) {
-      conn.release();
       return res.status(404).json({ ok: false, error: 'Turma não encontrada nesta escola.' });
     }
 
@@ -1197,6 +1198,7 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
     const planoIds = planosTurma.map((p) => Number(p.plano_id));
 
     await conn.beginTransaction();
+    inTransaction = true;
 
     // 1. Registra o estado mestre da turma no bimestre
     await conn.query(
@@ -1256,7 +1258,7 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
     }
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     return res.json({
       ok: true,
@@ -1267,10 +1269,13 @@ router.post('/diarios/toggle-turma', exigirDiretorOuViceDiario, async (req, res)
         : `Edição liberada em todos os diários da turma ${turmaRow.nome} (${bimNum}º Bimestre).`,
     });
   } catch (err) {
-    try { await conn.rollback(); } catch {}
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch {}
+    }
     console.error('[relatorios] toggle-turma:', err);
     return res.status(500).json({ ok: false, error: 'Erro ao alterar bloqueio da turma.' });
+  } finally {
+    conn.release();
   }
 });
 

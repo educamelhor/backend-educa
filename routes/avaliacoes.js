@@ -528,8 +528,10 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
   }
 
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
 
     // Buscar solicitacao escopada à escola
     const [[sol]] = await conn.query(
@@ -538,12 +540,12 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
     );
     if (!sol) {
       await conn.rollback();
-      conn.release();
+      inTransaction = false;
       return res.status(404).json({ ok: false, error: "Solicitacao nao encontrada." });
     }
     if (sol.status !== "PENDENTE") {
       await conn.rollback();
-      conn.release();
+      inTransaction = false;
       return res.status(409).json({ ok: false, error: `Solicitacao ja foi respondida (${sol.status}).` });
     }
 
@@ -556,7 +558,7 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
       });
       if (estBloq.bloqueado_pela_direcao) {
         await conn.rollback();
-        conn.release();
+        inTransaction = false;
         return res.status(403).json({
           ok: false,
           error: "Este diário foi bloqueado pela Direção. Somente o Diretor ou Vice-Diretor pode desbloqueá-lo em Secretaria > Diários.",
@@ -581,7 +583,7 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
     }
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     return res.json({
       ok: true,
@@ -590,10 +592,13 @@ router.patch("/solicitacoes-reabertura/:solicitacaoId", async (req, res) => {
         : "Solicitacao negada. O professor sera notificado.",
     });
   } catch (err) {
-    await conn.rollback();
-    conn.release();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("Erro ao responder solicitacao de reabertura:", err);
     return res.status(500).json({ ok: false, error: "Erro interno." });
+  } finally {
+    conn.release();
   }
 });
 
@@ -682,6 +687,7 @@ router.get("/:id", async (req, res) => {
 router.delete("/:id", async (req, res) => {
   const { id } = req.params;
   const conn = await pool.getConnection();
+  let inTransaction = false;
 
   try {
     // 1) Verificar se o plano existe na escola
@@ -742,13 +748,17 @@ router.delete("/:id", async (req, res) => {
     // 3) Excluir plano (itens_avaliacao serão deletados por ON DELETE CASCADE se configurado, 
     // mas forçaremos o delete para segurança)
     await conn.beginTransaction();
+    inTransaction = true;
     await conn.query("DELETE FROM itens_avaliacao WHERE plano_id = ?", [id]);
     await conn.query("DELETE FROM planos_avaliacao WHERE id = ?", [id]);
     await conn.commit();
+    inTransaction = false;
 
     return res.json({ success: true, message: "Plano excluído com sucesso." });
   } catch (err) {
-    if (conn) await conn.rollback();
+    if (conn && inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error("[DELETE /avaliacoes/:id]", err);
     return res.status(500).json({ success: false, message: "Erro interno ao excluir plano." });
   } finally {
@@ -771,8 +781,10 @@ router.delete("/:id", async (req, res) => {
  */
 router.post("/", async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     await conn.beginTransaction();
+    inTransaction = true;
     const { escola_id, usuario_id } = req.user;
     const {
       disciplina,
@@ -903,6 +915,7 @@ router.post("/", async (req, res) => {
             });
             if (estBloq.fechado) {
               await conn.rollback();
+              inTransaction = false;
               return res.status(403).json({
                 ok: false,
                 error: estBloq.bloqueado_pela_direcao
@@ -1024,7 +1037,7 @@ router.post("/", async (req, res) => {
           );
           if (count_notas > 0) {
             await conn.rollback();
-            conn.release();
+            inTransaction = false;
             return res.status(409).json({
               ok: false,
               error: `Não é possível remover a atividade "${itemRemover.atividade}" pois ela já possui ${count_notas} nota(s) lançada(s).`,
@@ -1236,9 +1249,12 @@ router.post("/", async (req, res) => {
     }
 
     await conn.commit();
+    inTransaction = false;
     return res.json({ success: true, plano_ids: planoIds });
   } catch (error) {
-    await conn.rollback();
+    if (inTransaction) {
+      try { await conn.rollback(); } catch (_) {}
+    }
     console.error('[avaliacoes POST] Erro ao salvar plano:', {
       message: error.message,
       code: error.code,
@@ -1504,8 +1520,10 @@ router.post("/:id/salvar-notas", async (req, res) => {
     // 5) Executar exclusão e upsert dentro de transação atômica
     if (idsParaDeletar.length > 0 || values.length > 0) {
       const conn = await pool.getConnection();
+      let inTransaction = false;
       try {
         await conn.beginTransaction();
+        inTransaction = true;
 
         if (idsParaDeletar.length > 0) {
           await conn.query(
@@ -1524,8 +1542,11 @@ router.post("/:id/salvar-notas", async (req, res) => {
         }
 
         await conn.commit();
+        inTransaction = false;
       } catch (dbErr) {
-        await conn.rollback();
+        if (inTransaction) {
+          try { await conn.rollback(); } catch (_) {}
+        }
         throw dbErr;
       } finally {
         conn.release();
@@ -1697,6 +1718,7 @@ router.get("/:id/status-diario", async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 router.post("/:id/exportar-boletim", async (req, res) => {
   const conn = await pool.getConnection();
+  let inTransaction = false;
   try {
     const { escola_id } = req.user;
     const userId = req.user?.id || req.user?.usuario_id;
@@ -1704,7 +1726,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     const { turma_id, fechar_diario } = req.body;
 
     if (!turma_id) {
-      conn.release();
       return res.status(400).json({ error: "turma_id é obrigatório." });
     }
 
@@ -1714,7 +1735,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
       [planoId, escola_id]
     );
     if (!plano) {
-      conn.release();
       return res.status(404).json({ error: "Plano não encontrado." });
     }
 
@@ -1734,7 +1754,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
       bimestrePlano: plano.bimestre,
     });
     if (estadoBloqueio.fechado) {
-      conn.release();
       return res.status(403).json({
         error: estadoBloqueio.bloqueado_pela_direcao
           ? "Edição bloqueada pela Direção para esta turma/disciplina."
@@ -1761,7 +1780,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
       discObj = resolverDisciplina(plano.disciplina, allDiscs);
     }
     if (!discObj) {
-      conn.release();
       return res.status(400).json({ error: `Disciplina '${plano.disciplina}' não encontrada.` });
     }
     const disciplinaId = discObj.id;
@@ -1769,7 +1787,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     // 4) Resolver bimestre numérico
     const bimestreNum = parseBimestre(plano.bimestre);
     if (!bimestreNum) {
-      conn.release();
       return res.status(400).json({ error: `Bimestre '${plano.bimestre}' inválido.` });
     }
 
@@ -1784,11 +1801,8 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     );
 
     if (rowsNotas.length === 0) {
-      conn.release();
       return res.status(400).json({ error: "Nenhuma nota encontrada no diário para exportar." });
     }
-
-    let inTransaction = false;
 
     const notasPorAluno = {};
     for (const r of rowsNotas) {
@@ -1873,7 +1887,6 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     }
 
     if (totais.length === 0) {
-      conn.release();
       return res.status(400).json({ error: "Nenhuma nota encontrada no diário para exportar." });
     }
 
@@ -1912,7 +1925,7 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     }
 
     await conn.commit();
-    conn.release();
+    inTransaction = false;
 
     return res.json({
       ok: true,
@@ -1933,9 +1946,10 @@ router.post("/:id/exportar-boletim", async (req, res) => {
     if (inTransaction) {
       try { await conn.rollback(); } catch (_) {}
     }
-    conn.release();
     console.error("Erro ao exportar notas para boletim:", err);
     return res.status(500).json({ error: "Erro ao exportar notas para o boletim.", detalhe: err.message });
+  } finally {
+    conn.release();
   }
 });
 
