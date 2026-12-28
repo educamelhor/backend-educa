@@ -462,7 +462,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       ),
       db.query(
         `SELECT id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
-                tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json
+                rendimento_mes, tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json
            FROM financeiro_pdaf_documentos
           WHERE exercicio BETWEEN ? AND ? AND escola_id IN (${placeholders})
           ORDER BY id ASC`,
@@ -541,7 +541,33 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     const docsPorDesp = new Map();
     const docsPorGrupo = new Map();
     const docsPorRp = new Map();
+    const extratosRendPorEscola = new Map();
     for (const doc of docsRows || []) {
+      if (
+        doc.tipo_doc === "EXTRATO_RENDIMENTO" &&
+        Number(doc.rendimento_mes) >= 1 &&
+        Number(doc.rendimento_mes) <= 12
+      ) {
+        const eidDoc = Number(doc.escola_id);
+        const anoDoc = Number(doc.exercicio);
+        const mesDoc = Number(doc.rendimento_mes);
+        if (!extratosRendPorEscola.has(eidDoc)) {
+          extratosRendPorEscola.set(eidDoc, {});
+        }
+        const porAno = extratosRendPorEscola.get(eidDoc);
+        if (!porAno[anoDoc]) porAno[anoDoc] = {};
+        porAno[anoDoc][mesDoc] = {
+          id: Number(doc.id),
+          mes: mesDoc,
+          exercicio: anoDoc,
+          trimestre: Number(doc.trimestre || Math.ceil(mesDoc / 3)),
+          nome_original: doc.nome_original,
+          mime_type: doc.mime_type,
+          tamanho_bytes: Number(doc.tamanho_bytes || 0),
+        };
+        continue;
+      }
+
       let extracaoResumo = null;
       if (doc.metadados_extracao_json) {
         try {
@@ -646,6 +672,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
 
     const portariasHistoricas = portariasMap.get(eid) || [];
     const rendimentosPorAno = rendMapPorEscola.get(eid) || {};
+    const extratosRendimentoPorAno = extratosRendPorEscola.get(eid) || {};
     const despesasHistoricas = despesasMap.get(eid) || [];
     const recursosPropriosHistoricos = recursosPropriosMap.get(eid) || [];
     const prestacoesMap = prestacoesMapPorEscola.get(eid) || {};
@@ -655,6 +682,7 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
       uex,
       portariasHistoricas,
       rendimentosPorAno,
+      extratosRendimentoPorAno,
       despesasHistoricas,
       recursosPropriosHistoricos,
       prestacoesMapAlvo: prestacoesMap,

@@ -30,6 +30,7 @@ import {
 import { getEscolaLogos } from "../utils/logoHelper.js";
 import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
 import { mesclarArquivosDossiePdaf } from "../services/pdafMergeService.js";
+import { extrairRendimentoExtratoPdfBuffer } from "../services/pdafExtratoRendimentoExtractor.js";
 import { registrarHistoricoPrestacao } from "../services/creUniagService.js";
 
 const router = express.Router();
@@ -620,7 +621,9 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         trimestre               TINYINT NOT NULL DEFAULT 1,
         despesa_id              INT UNSIGNED DEFAULT NULL,
         grupo_rateio_uid        VARCHAR(64) DEFAULT NULL,
-        tipo_doc                ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE') NOT NULL,
+        recurso_proprio_id      INT UNSIGNED DEFAULT NULL,
+        rendimento_mes          TINYINT DEFAULT NULL,
+        tipo_doc                ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO') NOT NULL,
         nome_original           VARCHAR(255) NOT NULL,
         mime_type               VARCHAR(120) NOT NULL,
         tamanho_bytes           INT UNSIGNED NOT NULL DEFAULT 0,
@@ -635,7 +638,8 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         INDEX idx_fin_pdaf_doc_escola_ano (escola_id, exercicio, trimestre),
         INDEX idx_fin_pdaf_doc_despesa (despesa_id),
         INDEX idx_fin_pdaf_doc_rateio (grupo_rateio_uid),
-        INDEX idx_fin_pdaf_doc_hash (escola_id, sha256_hash)
+        INDEX idx_fin_pdaf_doc_hash (escola_id, sha256_hash),
+        INDEX idx_fin_pdaf_doc_rend_mes (escola_id, exercicio, rendimento_mes)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
@@ -657,6 +661,33 @@ export async function ensureFinanceiroTables(dbConn = pool) {
       "recurso_proprio_id",
       "INT UNSIGNED DEFAULT NULL AFTER grupo_rateio_uid"
     );
+    await safeAddColumn(
+      dbConn,
+      "financeiro_pdaf_documentos",
+      "rendimento_mes",
+      "TINYINT DEFAULT NULL AFTER recurso_proprio_id"
+    );
+    try {
+      const [colsTipoDoc] = await dbConn.query(
+        "SHOW COLUMNS FROM financeiro_pdaf_documentos LIKE 'tipo_doc'"
+      );
+      const colType = String(colsTipoDoc?.[0]?.Type || "");
+      if (colType && !colType.includes("EXTRATO_RENDIMENTO")) {
+        await dbConn.query(`
+          ALTER TABLE financeiro_pdaf_documentos
+            MODIFY COLUMN tipo_doc ENUM('OS_ORCAMENTOS', 'NOTA_FISCAL', 'COMPROVANTE', 'EXTRATO_RENDIMENTO') NOT NULL
+        `);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      await dbConn.query(
+        "CREATE INDEX idx_fin_pdaf_doc_rend_mes ON financeiro_pdaf_documentos (escola_id, exercicio, rendimento_mes)"
+      );
+    } catch {
+      // Índice já existente
+    }
 
     // 8) Ressarcimentos / Recomposições à Conta da UEx com Recursos Próprios
     await dbConn.query(`
@@ -1246,6 +1277,7 @@ export function calcularExercicioCompletoPdaf({
   uex,
   portarias = [],
   rendimentosMap = {},
+  extratosRendimentoMap = {},
   despesas = [],
   recursosProprios = [],
   prestacoesMap = {},
@@ -1596,6 +1628,21 @@ export function calcularExercicioCompletoPdaf({
       }
     }
 
+    for (const mesRef of [m1, m2, m3]) {
+      if (rendNorm[mesRef].valorCents > 0 && !extratosRendimentoMap?.[mesRef]) {
+        pendencias.push({
+          nivel: "AVISO",
+          codigo: "RENDIMENTO_SEM_EXTRATO",
+          mensagem: `O rendimento de ${centsToDecimal(
+            rendNorm[mesRef].valorCents
+          ).toLocaleString("pt-BR", {
+            style: "currency",
+            currency: "BRL",
+          })} em ${String(mesRef).padStart(2, "0")}/${exercicio} está sem o extrato mensal em PDF do BRB anexado.`,
+        });
+      }
+    }
+
     const mapaCreditoPortarias = new Map(
       portariasOrd.map((p) => [Number(p.id), p])
     );
@@ -1789,24 +1836,33 @@ export function calcularExercicioCompletoPdaf({
         saldo_anterior_custeio: centsToDecimal(baseAnteriorCustCents),
         saldo_anterior_capital: centsToDecimal(baseAnteriorCapCents),
         eh_reprogramado_base: tri === 1,
+        extratos_anexados_count: [m1, m2, m3].filter((m) =>
+          Boolean(extratosRendimentoMap?.[m])
+        ).length,
+        extratos_completos:
+          [m1, m2, m3].filter((m) => Boolean(extratosRendimentoMap?.[m]))
+            .length === 3,
         meses: [
           {
             mes: m1,
             label: `${String(m1).padStart(2, "0")}/${exercicio}`,
             valor: centsToDecimal(rendNorm[m1].valorCents),
             natureza: rendNorm[m1].natureza,
+            extrato: extratosRendimentoMap?.[m1] || null,
           },
           {
             mes: m2,
             label: `${String(m2).padStart(2, "0")}/${exercicio}`,
             valor: centsToDecimal(rendNorm[m2].valorCents),
             natureza: rendNorm[m2].natureza,
+            extrato: extratosRendimentoMap?.[m2] || null,
           },
           {
             mes: m3,
             label: `${String(m3).padStart(2, "0")}/${exercicio}`,
             valor: centsToDecimal(rendNorm[m3].valorCents),
             natureza: rendNorm[m3].natureza,
+            extrato: extratosRendimentoMap?.[m3] || null,
           },
         ],
         total_trimestre_custeio: centsToDecimal(somaMesesCustCents),
@@ -2004,6 +2060,7 @@ export function resolverCadeiaMultiAnualPdaf({
   uex,
   portariasHistoricas = [],
   rendimentosPorAno = {},
+  extratosRendimentoPorAno = {},
   despesasHistoricas = [],
   recursosPropriosHistoricos = [],
   prestacoesMapAlvo = {},
@@ -2066,6 +2123,7 @@ export function resolverCadeiaMultiAnualPdaf({
       uex,
       portarias: portariasEfetivas,
       rendimentosMap: rendMapEfetivo,
+      extratosRendimentoMap: extratosRendimentoPorAno[ano] || {},
       despesas: despesasAno,
       recursosProprios: recursosPropriosAno,
       prestacoesMap: ano === anoAlvo ? prestacoesMapAlvo : {},
@@ -2267,7 +2325,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     db.query(
       `SELECT
          id, escola_id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
-         tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json,
+         rendimento_mes, tipo_doc, nome_original, mime_type, tamanho_bytes, metadados_extracao_json,
          DATE_FORMAT(criado_em, '%Y-%m-%d %H:%i:%s') AS criado_em
        FROM financeiro_pdaf_documentos
        WHERE escola_id = ? AND exercicio BETWEEN ? AND ?
@@ -2368,7 +2426,48 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   const docsPorDespesaId = new Map();
   const docsPorRateioUid = new Map();
   const docsPorRecursoProprioId = new Map();
+  const extratosRendimentoPorAno = {};
   for (const doc of docsRows || []) {
+    if (
+      doc.tipo_doc === "EXTRATO_RENDIMENTO" &&
+      Number(doc.rendimento_mes) >= 1 &&
+      Number(doc.rendimento_mes) <= 12
+    ) {
+      let metaExtrato = null;
+      if (doc.metadados_extracao_json) {
+        try {
+          metaExtrato =
+            typeof doc.metadados_extracao_json === "string"
+              ? JSON.parse(doc.metadados_extracao_json)
+              : doc.metadados_extracao_json;
+        } catch {
+          metaExtrato = null;
+        }
+      }
+      const anoExt = Number(doc.exercicio);
+      const mesExt = Number(doc.rendimento_mes);
+      if (!extratosRendimentoPorAno[anoExt]) {
+        extratosRendimentoPorAno[anoExt] = {};
+      }
+      extratosRendimentoPorAno[anoExt][mesExt] = {
+        id: Number(doc.id),
+        mes: mesExt,
+        exercicio: anoExt,
+        trimestre: Number(doc.trimestre || Math.ceil(mesExt / 3)),
+        nome_original: doc.nome_original,
+        mime_type: doc.mime_type,
+        tamanho_bytes: Number(doc.tamanho_bytes || 0),
+        criado_em: doc.criado_em || null,
+        valor_extraido:
+          metaExtrato?.valor !== undefined && metaExtrato?.valor !== null
+            ? Number(metaExtrato.valor || 0)
+            : null,
+        data_credito_iso: metaExtrato?.data_credito_iso || null,
+        qtd_lancamentos: Number(metaExtrato?.qtd_lancamentos || 0),
+      };
+      continue;
+    }
+
     const itemLimpo = {
       id: Number(doc.id),
       tipo_doc: doc.tipo_doc,
@@ -2615,6 +2714,11 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       anosSet.add(Number(r.exercicio));
     }
   }
+  for (const r of rendRows || []) {
+    if (r?.exercicio && Number(r.exercicio) >= ANO_MARCO_ZERO_PDAF) {
+      anosSet.add(Number(r.exercicio));
+    }
+  }
   const exerciciosDisponiveis = Array.from(anosSet).sort((a, b) => b - a);
 
   const resolvido = resolverCadeiaMultiAnualPdaf({
@@ -2622,6 +2726,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     uex,
     portariasHistoricas,
     rendimentosPorAno,
+    extratosRendimentoPorAno,
     despesasHistoricas,
     recursosPropriosHistoricos,
     prestacoesMapAlvo: prestacoesMap,
@@ -3622,10 +3727,333 @@ router.put("/pdaf/rendimentos", async (req, res) => {
   }
 });
 
+// ══════════════════════════════════════════════════════════════════════════════
+// UPLOAD E EXTRAÇÃO AUTOMÁTICA DE EXTRATOS MENSAIS DE RENDIMENTOS (PDF BRB PDAF)
+// - Aceita 1, 2 ou 3 PDFs do trimestre (ou mais) de uma só vez.
+// - Identifica automaticamente Mês, Exercício, Trimestre e CARGA RENTABILIDADE.
+// - Persiste cada PDF no storage seguro (S3/Local) vinculado ao respectivo mês
+//   e preenche financeiro_pdaf_rendimentos preservando a escolha Custeio/Capital.
+// ══════════════════════════════════════════════════════════════════════════════
+const uploadExtratosRendimentos = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 15 * 1024 * 1024, // 15 MB por arquivo PDF
+    files: 12,
+  },
+});
+
+router.post(
+  "/pdaf/rendimentos/extratos",
+  (req, res, next) => {
+    uploadExtratosRendimentos.array("extratos", 12)(req, res, (err) => {
+      if (!err) return next();
+      if (err instanceof multer.MulterError) {
+        const msg =
+          err.code === "LIMIT_FILE_SIZE"
+            ? "Um dos arquivos PDF excede o limite máximo de 15 MB."
+            : err.code === "LIMIT_FILE_COUNT"
+            ? "Selecione no máximo 12 arquivos PDF por envio."
+            : `Falha no envio dos extratos: ${err.message}`;
+        return res.status(400).json({ ok: false, message: msg });
+      }
+      return res.status(400).json({
+        ok: false,
+        message: err?.message || "Erro ao processar o upload dos extratos em PDF.",
+      });
+    });
+  },
+  async (req, res) => {
+    const db = req.db || pool;
+    const escolaId = getEscolaId(req);
+    if (!escolaId) {
+      return res.status(400).json({ ok: false, message: "Escola não identificada." });
+    }
+
+    const arquivos = Array.isArray(req.files) ? req.files : [];
+    if (arquivos.length === 0) {
+      return res.status(400).json({
+        ok: false,
+        message: "Selecione ao menos um extrato mensal em PDF para importar.",
+      });
+    }
+
+    const exercicioCtx = req.body?.exercicio ? parseExercicio(req.body.exercicio) : null;
+    const trimestreCtx = [1, 2, 3, 4].includes(Number(req.body?.trimestre))
+      ? Number(req.body.trimestre)
+      : null;
+
+    const novosArquivosStorage = [];
+
+    try {
+      await ensureFinanceiroTables(db);
+      const usuario = getUsuarioLabel(req);
+
+      // 1) Validação estrita de formato PDF + extração determinística de cada arquivo
+      const lotesExtraidos = [];
+      const competenciasNoEnvio = new Map(); // "YYYY_MM" -> nomeArquivo
+
+      for (const file of arquivos) {
+        const metaMime = resolverMimeEExtensaoPdaf(file);
+        const nomeOriginal = metaMime.nomeOriginal || String(file.originalname || "extrato.pdf").trim();
+
+        if (!metaMime.ok || metaMime.mimeType !== "application/pdf") {
+          return res.status(422).json({
+            ok: false,
+            code: "APENAS_PDF_EXTRATO",
+            message: `O arquivo "${nomeOriginal}" não é um PDF válido. Envie exclusivamente o extrato oficial em PDF (.pdf) exportado do portal BRB PDAF.`,
+          });
+        }
+
+        const extraido = await extrairRendimentoExtratoPdfBuffer(
+          file.buffer,
+          nomeOriginal
+        );
+        if (!extraido.ok || !Array.isArray(extraido.meses) || extraido.meses.length === 0) {
+          return res.status(422).json({
+            ok: false,
+            code: extraido.code || "FALHA_LEITURA_EXTRATO",
+            message:
+              extraido.message ||
+              `Não foi possível identificar o mês e os lançamentos do extrato "${nomeOriginal}".`,
+          });
+        }
+
+        for (const m of extraido.meses) {
+          if (Number(m.ano) < ANO_MARCO_ZERO_PDAF) {
+            return res.status(422).json({
+              ok: false,
+              code: "EXTRATO_ANTERIOR_MARCO_ZERO",
+              message: `O extrato "${nomeOriginal}" refere-se a ${m.label} (anterior ao Marco Zero de ${ANO_MARCO_ZERO_PDAF}). Saldos oriundos de 2024 devem ser informados na aba "0. Saldo Reprogramado 2024".`,
+            });
+          }
+          const chaveComp = `${m.ano}_${String(m.mes).padStart(2, "0")}`;
+          if (competenciasNoEnvio.has(chaveComp)) {
+            const arqAnterior = competenciasNoEnvio.get(chaveComp);
+            return res.status(422).json({
+              ok: false,
+              code: "EXTRATO_MES_DUPLICADO_NO_ENVIO",
+              message: `Foram selecionados dois arquivos referentes ao mesmo mês (${m.label}): "${arqAnterior}" e "${nomeOriginal}". Envie apenas um extrato em PDF para cada mês.`,
+            });
+          }
+          competenciasNoEnvio.set(chaveComp, nomeOriginal);
+        }
+
+        lotesExtraidos.push({
+          file,
+          nomeOriginal,
+          sha256: extraido.sha256,
+          paginas: extraido.paginas,
+          meses: extraido.meses,
+        });
+      }
+
+      // 2) Verifica bloqueio de edição (próprio ou em cascata) em todos os trimestres tocados
+      const trimestresChecados = new Set();
+      for (const lote of lotesExtraidos) {
+        for (const m of lote.meses) {
+          const chaveTri = `${m.ano}_${m.trimestre}`;
+          if (trimestresChecados.has(chaveTri)) continue;
+          trimestresChecados.add(chaveTri);
+
+          const statusBloq = await verificarTrimestreBloqueado(
+            db,
+            escolaId,
+            m.ano,
+            m.trimestre
+          );
+          if (statusBloq) {
+            return res.status(409).json({
+              ok: false,
+              code: "TRIMESTRE_BLOQUEADO",
+              message: `Não é possível registrar o extrato de ${m.label} porque o ${m.trimestre}º Trimestre/${m.ano} está bloqueado (${statusBloq}).`,
+            });
+          }
+        }
+      }
+
+      // 3) Persiste os PDFs no Storage privado (DigitalOcean Spaces S3 / Local)
+      for (const lote of lotesExtraidos) {
+        const mRef = lote.meses[0];
+        const salvo = await salvarArquivoPdafStorage({
+          buffer: lote.file.buffer,
+          mimeType: "application/pdf",
+          originalName: lote.nomeOriginal,
+          escolaId,
+          exercicio: mRef.ano,
+          trimestre: mRef.trimestre,
+          tipoDoc: "EXTRATO_RENDIMENTO",
+        });
+        lote.storageInfo = salvo;
+        novosArquivosStorage.push({
+          storage_provider: salvo.storageProvider,
+          storage_key: salvo.storageKey,
+        });
+      }
+
+      // 4) Gravação no banco: preserva natureza existente (Custeio/Capital), atualiza valor
+      //    e substitui eventual extrato anterior do mesmo mês
+      const docsAntigosParaLimpar = [];
+      const importados = [];
+
+      for (const lote of lotesExtraidos) {
+        for (const m of lote.meses) {
+          const [[rendAtual]] = await db.query(
+            `SELECT natureza
+               FROM financeiro_pdaf_rendimentos
+              WHERE escola_id = ? AND exercicio = ? AND mes = ?
+              LIMIT 1`,
+            [escolaId, m.ano, m.mes]
+          );
+          const naturezaPreservada =
+            String(rendAtual?.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL"
+              ? "CAPITAL"
+              : "CUSTEIO";
+
+          await db.query(
+            `INSERT INTO financeiro_pdaf_rendimentos (
+               escola_id, exercicio, mes, valor, natureza, atualizado_por
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               valor = VALUES(valor),
+               natureza = VALUES(natureza),
+               atualizado_por = VALUES(atualizado_por)`,
+            [
+              escolaId,
+              m.ano,
+              m.mes,
+              centsToDecimal(m.valorCents),
+              naturezaPreservada,
+              usuario,
+            ]
+          );
+
+          const [antigosMes] = await db.query(
+            `SELECT id, storage_provider, storage_key
+               FROM financeiro_pdaf_documentos
+              WHERE escola_id = ?
+                AND exercicio = ?
+                AND tipo_doc = 'EXTRATO_RENDIMENTO'
+                AND rendimento_mes = ?`,
+            [escolaId, m.ano, m.mes]
+          );
+          if ((antigosMes || []).length > 0) {
+            await db.query(
+              `DELETE FROM financeiro_pdaf_documentos
+                WHERE escola_id = ?
+                  AND exercicio = ?
+                  AND tipo_doc = 'EXTRATO_RENDIMENTO'
+                  AND rendimento_mes = ?`,
+              [escolaId, m.ano, m.mes]
+            );
+            docsAntigosParaLimpar.push(...antigosMes);
+          }
+
+          const metadadosJson = JSON.stringify({
+            origem: "EXTRATO_BRB_PDAF",
+            ano: m.ano,
+            mes: m.mes,
+            trimestre: m.trimestre,
+            label: m.label,
+            valor: m.valor,
+            qtd_lancamentos: m.qtdLancamentosRentabilidade,
+            data_credito_iso: m.dataCreditoIso,
+            lancamentos: m.lancamentosRentabilidade,
+            paginas: lote.paginas,
+          });
+
+          const [insDoc] = await db.query(
+            `INSERT INTO financeiro_pdaf_documentos (
+               escola_id, exercicio, trimestre, tipo_doc, rendimento_mes,
+               nome_original, mime_type, tamanho_bytes, sha256_hash,
+               storage_provider, storage_key, metadados_extracao_json, criado_por
+             ) VALUES (?, ?, ?, 'EXTRATO_RENDIMENTO', ?, ?, 'application/pdf', ?, ?, ?, ?, ?, ?)`,
+            [
+              escolaId,
+              m.ano,
+              m.trimestre,
+              m.mes,
+              lote.nomeOriginal.slice(0, 255),
+              lote.storageInfo.tamanhoBytes,
+              lote.sha256,
+              lote.storageInfo.storageProvider,
+              lote.storageInfo.storageKey,
+              metadadosJson,
+              usuario,
+            ]
+          );
+
+          const foraTrimestreSelecionado =
+            (exercicioCtx !== null && Number(m.ano) !== Number(exercicioCtx)) ||
+            (trimestreCtx !== null && Number(m.trimestre) !== Number(trimestreCtx));
+
+          importados.push({
+            documento_id: Number(insDoc.insertId),
+            nome_arquivo: lote.nomeOriginal,
+            ano: m.ano,
+            mes: m.mes,
+            mes_nome: m.mes_nome,
+            trimestre: m.trimestre,
+            label: m.label,
+            valor: m.valor,
+            natureza: naturezaPreservada,
+            qtd_lancamentos: m.qtdLancamentosRentabilidade,
+            data_credito_iso: m.dataCreditoIso,
+            fora_trimestre_selecionado: foraTrimestreSelecionado,
+          });
+        }
+      }
+
+      // 5) Limpeza segura de arquivos antigos substituídos (apenas se storage_key não for compartilhada)
+      for (const ant of docsAntigosParaLimpar) {
+        try {
+          const [[usoRestante]] = await db.query(
+            "SELECT COUNT(*) AS total FROM financeiro_pdaf_documentos WHERE storage_key = ?",
+            [ant.storage_key]
+          );
+          if (Number(usoRestante?.total || 0) === 0) {
+            await removerArquivoPdafStorage(ant);
+          }
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+
+      importados.sort((a, b) => a.ano - b.ano || a.mes - b.mes);
+
+      return res.json({
+        ok: true,
+        total_arquivos: arquivos.length,
+        total_meses: importados.length,
+        importados,
+        message:
+          importados.length === 1
+            ? `Extrato de ${importados[0].label} importado e preenchido automaticamente.`
+            : `${importados.length} extratos mensais importados e preenchidos automaticamente.`,
+      });
+    } catch (err) {
+      for (const arqNovo of novosArquivosStorage) {
+        try {
+          await removerArquivoPdafStorage(arqNovo);
+        } catch {
+          // ignore rollback error
+        }
+      }
+      console.error("[FINANCEIRO][POST /pdaf/rendimentos/extratos]", err);
+      return res.status(500).json({
+        ok: false,
+        message:
+          err?.message ||
+          "Erro inesperado ao importar e processar os extratos mensais de rendimentos.",
+      });
+    }
+  }
+);
+
 const LABEL_TIPO_DOC = Object.freeze({
   OS_ORCAMENTOS: "Ordem de Serviço / Orçamentos",
   NOTA_FISCAL: "Nota Fiscal",
   COMPROVANTE: "Comprovante de Pagamento",
+  EXTRATO_RENDIMENTO: "Extrato Mensal de Rendimentos",
 });
 
 /**
@@ -3636,7 +4064,9 @@ async function hidratarHashesDocumentosLegados(db, escolaId, cnpjEscola = "") {
     const [pendentes] = await db.query(
       `SELECT id, tipo_doc, nome_original, mime_type, storage_provider, storage_key
          FROM financeiro_pdaf_documentos
-        WHERE escola_id = ? AND sha256_hash IS NULL
+        WHERE escola_id = ?
+          AND sha256_hash IS NULL
+          AND tipo_doc <> 'EXTRATO_RENDIMENTO'
         ORDER BY id DESC
         LIMIT 30`,
       [escolaId]
@@ -3709,7 +4139,8 @@ async function verificarDuplicidadesDossieEscola({
       `SELECT id, exercicio, trimestre, despesa_id, grupo_rateio_uid, recurso_proprio_id,
               tipo_doc, nome_original, sha256_hash, identificador_doc
          FROM financeiro_pdaf_documentos
-        WHERE escola_id = ?`,
+        WHERE escola_id = ?
+          AND tipo_doc <> 'EXTRATO_RENDIMENTO'`,
       [escolaId]
     ),
     db.query(
@@ -5656,7 +6087,7 @@ router.delete("/pdaf/documentos/:docId", async (req, res) => {
   try {
     await ensureFinanceiroTables(db);
     const [[docRow]] = await db.query(
-      `SELECT id, escola_id, exercicio, trimestre, storage_provider, storage_key
+      `SELECT id, escola_id, exercicio, trimestre, tipo_doc, rendimento_mes, storage_provider, storage_key
          FROM financeiro_pdaf_documentos
         WHERE id = ? AND escola_id = ?
         LIMIT 1`,
@@ -5675,7 +6106,28 @@ router.delete("/pdaf/documentos/:docId", async (req, res) => {
     }
 
     await db.query("DELETE FROM financeiro_pdaf_documentos WHERE id = ? AND escola_id = ?", [docId, escolaId]);
-    await removerArquivoPdafStorage(docRow);
+
+    if (
+      docRow.tipo_doc === "EXTRATO_RENDIMENTO" &&
+      String(req.query?.zerar_valor || "") === "1" &&
+      Number(docRow.rendimento_mes) >= 1 &&
+      Number(docRow.rendimento_mes) <= 12
+    ) {
+      await db.query(
+        `UPDATE financeiro_pdaf_rendimentos
+            SET valor = 0, atualizado_por = ?
+          WHERE escola_id = ? AND exercicio = ? AND mes = ?`,
+        [getUsuarioLabel(req), escolaId, docRow.exercicio, Number(docRow.rendimento_mes)]
+      );
+    }
+
+    const [[usoRestante]] = await db.query(
+      "SELECT COUNT(*) AS total FROM financeiro_pdaf_documentos WHERE storage_key = ?",
+      [docRow.storage_key]
+    );
+    if (Number(usoRestante?.total || 0) === 0) {
+      await removerArquivoPdafStorage(docRow);
+    }
 
     return res.json({ ok: true, message: "Documento removido com sucesso." });
   } catch (err) {
