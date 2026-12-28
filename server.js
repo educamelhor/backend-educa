@@ -134,8 +134,8 @@ import secretariaRelatoriosRouter from "./routes/secretaria-relatorios.js";
 import secretariaRelatoriosPdfRouter from "./routes/secretaria-relatorios-pdf.js";
 import pedagogicoRelatoriosRouter from "./routes/pedagogico_relatorios.js";
 import agendaPedagogicaRouter from "./routes/agendaPedagogica.js";
-import appPaisRouterModule, { mountToApp as mountAppPaisToApp } from "./routes/app_pais.js";
-import appPaisLoginRouter from "./routes/app_pais_login.js"; // ✅ Router público pre-auth — workaround Express 5 + Docker
+import appPaisRouterModule from "./routes/app_pais.js";
+import appPaisLoginRouter from "./routes/app_pais_login.js"; // ✅ Educa Mobile — Rotas públicas pré-login e telemetria
 import appAlunoProjetosRouter, { mountAppAlunoProjetosToApp } from "./routes/app_aluno_projetos.js"; // ✅ Educa Mobile — Projetos do Novo Ensino Médio (APP_PAIS_JWT_SECRET)
 import bnccCascadeRouter from "./routes/bncc_cascade.js"; // ✅ import estático — sem feature flag
 import bibliotecaRouter from "./routes/biblioteca.js"; // ✅ Módulo BIBLIOTECA
@@ -1826,29 +1826,14 @@ async function bootstrap() {
   );
 
 
-  // ─── APP_PAIS PUBLIC LOGIN (router dedicado — sem auth) ─────────────────────
-  // Workaround definitivo para bug Express 5 + Docker/DO:
-  // app.use("/api/app-pais", appPaisRouterModule) não roteia POSTs corretamente.
-  // Solução: router separado (mesmo padrão de appAlunoAuthRouter) montado ANTES
-  // de qualquer middleware autenticado.
-  // Rotas: /solicitar-codigo, /verificar-codigo, /salvar-email, /salvar-telefone,
-  //        /credencial/contexto, /credencial/pre-cadastro, /credencial/solicitar
+  // ─── EDUCA MOBILE: APP PAIS & ALUNOS (Pré-Login + Rotas Autenticadas) ───────
+  // 1) appPaisLoginRouter: rotas públicas pré-autenticação e telemetria
   app.use("/api/app-pais", appPaisLoginRouter);
-  console.log("[APP_PAIS_LOGIN] router público montado em /api/app-pais ✅");
+  console.log("[APP_PAIS_LOGIN] router público montado em /api/app-pais ✅ stack:", appPaisLoginRouter.stack?.length);
 
-  // ─── APP_PAIS (rotas autenticadas) ──────────────────────────────────────────
-  // ORDEM CRÍTICA:
-  // 1) mountToApp ANTES de app.use(appPaisRouterModule).
-  //    - mountToApp registra rotas DIRETO no app (workaround Express 5 + Docker).
-  //    - O router tem o 1º GET /boletim corrompido (arquivo concatenado acidentalmente)
-  //      que causa 500 "Erro ao registrar token do dispositivo" se atingido primeiro.
-  //    - Montando mountToApp ANTES, o 2º handler /boletim (correto) ganha prioridade.
-  mountAppPaisToApp(app, "/api/app-pais");
-  console.log("[FF] FF_APP_PAIS: mountToApp registrado diretamente no app ✅ (priority fix /boletim)");
-
-  // 2) app.use como fallback (Express 5 não roteia POSTs pelo router em Docker)
+  // 2) appPaisRouterModule: rotas autenticadas consolidadas (Responsável & Estudante)
   app.use("/api/app-pais", appPaisRouterModule);
-  console.log("[FF] FF_APP_PAIS: router montado via app.use ✅ stack:", appPaisRouterModule.stack?.length);
+  console.log("[FF] FF_APP_PAIS: router autenticado montado em /api/app-pais ✅ stack:", appPaisRouterModule.stack?.length);
 
 
   // ─── APP ALUNO AUTH (router dedicado — sem auth middleware) ──────────────────

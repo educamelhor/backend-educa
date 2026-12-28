@@ -6,15 +6,13 @@ import express from "express";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import pool from "../db.js";
+import {
+  APP_PAIS_JWT_SECRET,
+  verificarJwtMobile,
+  normalizarCpf,
+} from "../utils/appMobileAuth.js";
 
 const router = express.Router();
-
-const APP_PAIS_JWT_SECRET =
-  process.env.APP_PAIS_JWT_SECRET || "DEV_ONLY__app_pais_jwt_secret_2025";
-
-function normalizarCpf(cpf) {
-  return String(cpf || "").replace(/\D/g, "").trim();
-}
 
 function maskPhone(tel) {
   const t = String(tel || "").replace(/\D/g, "");
@@ -288,7 +286,7 @@ router.get("/me", async (req, res) => {
 
     let payload;
     try {
-      payload = jwt.verify(token, APP_PAIS_JWT_SECRET);
+      payload = verificarJwtMobile(token);
     } catch (e) {
       return res.status(401).json({ message: "Token inválido ou expirado." });
     }
@@ -372,7 +370,7 @@ router.get("/carteirinha", async (req, res) => {
 
     let payload;
     try {
-      payload = jwt.verify(token, APP_PAIS_JWT_SECRET);
+      payload = verificarJwtMobile(token);
     } catch (e) {
       return res.status(401).json({ message: "Token inválido ou expirado." });
     }
