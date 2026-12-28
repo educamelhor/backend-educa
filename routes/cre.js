@@ -371,6 +371,8 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
   const despesasMap = new Map();
   const recursosPropriosMap = new Map();
   const prestacoesMapPorEscola = new Map();
+  // Declarado fora do bloco condicional: é lido no laço final de cálculo por escola
+  const extratosRendPorEscola = new Map();
 
   if (escolaIds.length > 0) {
     await ensureFinanceiroTables(db);
@@ -543,7 +545,6 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     const docsPorGrupo = new Map();
     const docsPorRp = new Map();
     const atasPorPortaria = new Map();
-    const extratosRendPorEscola = new Map();
     for (const doc of docsRows || []) {
       if (doc.tipo_doc === "ATA_PRIORIDADE" && Number(doc.portaria_id) > 0) {
         let metaAta = null;
