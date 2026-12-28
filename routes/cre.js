@@ -546,12 +546,32 @@ async function carregarMapaPdafEscolasRegional(db, escolasRows = [], exercicioRa
     const extratosRendPorEscola = new Map();
     for (const doc of docsRows || []) {
       if (doc.tipo_doc === "ATA_PRIORIDADE" && Number(doc.portaria_id) > 0) {
+        let metaAta = null;
+        if (doc.metadados_extracao_json) {
+          try {
+            metaAta =
+              typeof doc.metadados_extracao_json === "string"
+                ? JSON.parse(doc.metadados_extracao_json)
+                : doc.metadados_extracao_json;
+          } catch {
+            metaAta = null;
+          }
+        }
         const pidDoc = Number(doc.portaria_id);
         if (!atasPorPortaria.has(pidDoc)) atasPorPortaria.set(pidDoc, []);
         atasPorPortaria.get(pidDoc).push({
           id: Number(doc.id),
           portaria_id: pidDoc,
+          exercicio: Number(doc.exercicio),
+          trimestre: Number(doc.trimestre || 1),
           tipo_doc: "ATA_PRIORIDADE",
+          lote_uid: metaAta?.lote_uid || `DOC_${doc.id}`,
+          tipo_ata:
+            String(metaAta?.tipo_ata || "INICIAL").toUpperCase() ===
+            "SALDO_REMANESCENTE"
+              ? "SALDO_REMANESCENTE"
+              : "INICIAL",
+          descricao_ata: metaAta?.descricao_ata || null,
           nome_original: doc.nome_original,
           mime_type: doc.mime_type,
           tamanho_bytes: Number(doc.tamanho_bytes || 0),

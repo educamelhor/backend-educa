@@ -1499,6 +1499,48 @@ export function calcularExercicioCompletoPdaf({
         capital: saldoCapCents,
       });
 
+      const atasVigentesTri = (
+        Array.isArray(p.ata_documentos) ? p.ata_documentos : []
+      ).filter((a) => {
+        const anoAta = Number(a.exercicio || 0);
+        const triAta = Number(a.trimestre || 1);
+        if (!anoAta) return true;
+        return (
+          anoAta < Number(exercicio) ||
+          (anoAta === Number(exercicio) && triAta <= tri)
+        );
+      });
+
+      const mapaEventosAta = new Map();
+      for (const arqAta of atasVigentesTri) {
+        const chaveLote = String(arqAta.lote_uid || `DOC_${arqAta.id}`);
+        if (!mapaEventosAta.has(chaveLote)) {
+          const tp = String(arqAta.tipo_ata || "INICIAL").toUpperCase();
+          mapaEventosAta.set(chaveLote, {
+            lote_uid: chaveLote,
+            tipo_ata: tp,
+            tipo_label:
+              tp === "SALDO_REMANESCENTE"
+                ? "Saldo Remanescente / Reprogramação"
+                : "Aplicação Inicial",
+            descricao_ata: arqAta.descricao_ata || null,
+            exercicio: Number(arqAta.exercicio || exercicio),
+            trimestre: Number(arqAta.trimestre || triEntrada || 1),
+            bloqueado_edicao_doc: Boolean(arqAta.bloqueado_edicao_doc),
+            arquivos: [],
+          });
+        }
+        const ev = mapaEventosAta.get(chaveLote);
+        if (arqAta.bloqueado_edicao_doc) ev.bloqueado_edicao_doc = true;
+        ev.arquivos.push(arqAta);
+      }
+      const atasEventosTri = Array.from(mapaEventosAta.values()).map(
+        (ev, idxEv) => ({
+          ...ev,
+          ordem: idxEv + 1,
+        })
+      );
+
       const linha = {
         portaria_id: pid,
         exercicio_origem: Number(p.exercicio_origem || p.exercicio || exercicio),
@@ -1533,9 +1575,10 @@ export function calcularExercicioCompletoPdaf({
         saldo_custeio: centsToDecimal(saldoCustCents),
         saldo_capital: centsToDecimal(saldoCapCents),
         saldo_total: centsToDecimal(saldoTotCents),
-        ata_documentos: Array.isArray(p.ata_documentos) ? p.ata_documentos : [],
-        tem_ata_prioridade:
-          Array.isArray(p.ata_documentos) && p.ata_documentos.length > 0,
+        ata_documentos: atasVigentesTri,
+        atas_eventos: atasEventosTri,
+        atas_eventos_count: atasEventosTri.length,
+        tem_ata_prioridade: atasEventosTri.length > 0,
       };
 
       if (p.tipo === "EMENDA") {
@@ -2475,12 +2518,39 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   const extratosRendimentoPorAno = {};
   for (const doc of docsRows || []) {
     if (doc.tipo_doc === "ATA_PRIORIDADE" && Number(doc.portaria_id) > 0) {
+      let metaAta = null;
+      if (doc.metadados_extracao_json) {
+        try {
+          metaAta =
+            typeof doc.metadados_extracao_json === "string"
+              ? JSON.parse(doc.metadados_extracao_json)
+              : doc.metadados_extracao_json;
+        } catch {
+          metaAta = null;
+        }
+      }
       const pidDoc = Number(doc.portaria_id);
+      const anoDocAta = Number(doc.exercicio);
+      const triDocAta = Number(doc.trimestre || 1);
       const listaAta = atasPorPortariaId.get(pidDoc) || [];
       listaAta.push({
         id: Number(doc.id),
         portaria_id: pidDoc,
+        exercicio: anoDocAta,
+        trimestre: triDocAta,
         tipo_doc: "ATA_PRIORIDADE",
+        lote_uid: metaAta?.lote_uid || `DOC_${doc.id}`,
+        tipo_ata:
+          String(metaAta?.tipo_ata || "INICIAL").toUpperCase() ===
+          "SALDO_REMANESCENTE"
+            ? "SALDO_REMANESCENTE"
+            : "INICIAL",
+        descricao_ata: metaAta?.descricao_ata || null,
+        bloqueado_edicao_doc: estaTrimestreBloqueadoProprioOuCascata(
+          anoDocAta,
+          triDocAta,
+          prestRows
+        ),
         nome_original: doc.nome_original,
         mime_type: doc.mime_type,
         tamanho_bytes: Number(doc.tamanho_bytes || 0),
@@ -3430,9 +3500,27 @@ async function salvarAnexosAtaPortaria({
   exercicio,
   trimestre,
   validados = [],
+  tipoAta = "INICIAL",
+  descricaoAta = null,
   usuario,
 }) {
   if (!validados.length) return [];
+  const tipoAtaNorm =
+    String(tipoAta || "INICIAL").toUpperCase().trim() === "SALDO_REMANESCENTE"
+      ? "SALDO_REMANESCENTE"
+      : "INICIAL";
+  const descricaoLimpa = descricaoAta
+    ? String(descricaoAta).trim().slice(0, 240)
+    : null;
+  const loteUid = crypto.randomUUID();
+  const metadadosAtaJson = JSON.stringify({
+    lote_uid: loteUid,
+    tipo_ata: tipoAtaNorm,
+    descricao_ata: descricaoLimpa || null,
+    exercicio_ata: Number(exercicio),
+    trimestre_ata: Number(trimestre),
+  });
+
   const salvosStorage = [];
   const inseridos = [];
   try {
@@ -3456,8 +3544,8 @@ async function salvarAnexosAtaPortaria({
         `INSERT INTO financeiro_pdaf_documentos (
            escola_id, exercicio, trimestre, portaria_id, tipo_doc,
            nome_original, mime_type, tamanho_bytes, sha256_hash,
-           storage_provider, storage_key, criado_por
-         ) VALUES (?, ?, ?, ?, 'ATA_PRIORIDADE', ?, ?, ?, ?, ?, ?, ?)`,
+           storage_provider, storage_key, metadados_extracao_json, criado_por
+         ) VALUES (?, ?, ?, ?, 'ATA_PRIORIDADE', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           escolaId,
           exercicio,
@@ -3469,11 +3557,17 @@ async function salvarAnexosAtaPortaria({
           sha256,
           salvo.storageProvider,
           salvo.storageKey,
+          metadadosAtaJson,
           usuario,
         ]
       );
       inseridos.push({
         id: Number(ins.insertId),
+        lote_uid: loteUid,
+        tipo_ata: tipoAtaNorm,
+        descricao_ata: descricaoLimpa,
+        exercicio: Number(exercicio),
+        trimestre: Number(trimestre),
         nome_original: salvo.nomeOriginal,
         mime_type: salvo.mimeType,
         tamanho_bytes: salvo.tamanhoBytes,
@@ -3833,6 +3927,19 @@ router.put("/pdaf/portarias/:id", parseOptionalMultipartAta, async (req, res) =>
     }
 
     if (checkAta.validados.length > 0) {
+      const [[contAtaAtual]] = await db.query(
+        `SELECT COUNT(*) AS qtd
+           FROM financeiro_pdaf_documentos
+          WHERE escola_id = ? AND portaria_id = ? AND tipo_doc = 'ATA_PRIORIDADE'`,
+        [escolaId, id]
+      );
+      const tipoAtaPut =
+        body.tipo_ata
+          ? String(body.tipo_ata).toUpperCase().trim()
+          : Number(contAtaAtual?.qtd || 0) > 0
+          ? "SALDO_REMANESCENTE"
+          : "INICIAL";
+
       await salvarAnexosAtaPortaria({
         db,
         escolaId,
@@ -3840,6 +3947,8 @@ router.put("/pdaf/portarias/:id", parseOptionalMultipartAta, async (req, res) =>
         exercicio: Number(atual.exercicio),
         trimestre: trimestreEntrada,
         validados: checkAta.validados,
+        tipoAta: tipoAtaPut,
+        descricaoAta: body.descricao_ata || null,
         usuario: getUsuarioLabel(req),
       });
     }
@@ -3993,13 +4102,51 @@ router.post("/pdaf/portarias/:id/ata", parseOptionalMultipartAta, async (req, re
       });
     }
 
+    const [[contAtasExistentes]] = await db.query(
+      `SELECT COUNT(*) AS qtd
+         FROM financeiro_pdaf_documentos
+        WHERE escola_id = ? AND portaria_id = ? AND tipo_doc = 'ATA_PRIORIDADE'`,
+      [escolaId, id]
+    );
+    const jaPossuiAta = Number(contAtasExistentes?.qtd || 0) > 0;
+    const tipoAtaSolicitado = req.body?.tipo_ata
+      ? String(req.body.tipo_ata).toUpperCase().trim()
+      : jaPossuiAta
+      ? "SALDO_REMANESCENTE"
+      : "INICIAL";
+    const tipoAtaEfetivo =
+      tipoAtaSolicitado === "SALDO_REMANESCENTE"
+        ? "SALDO_REMANESCENTE"
+        : "INICIAL";
+
+    // Se for a 1ª Ata ("INICIAL") e o trimestre de origem da portaria estiver aberto,
+    // vincula ao trimestre de entrada da portaria (visível desde o 1º trimestre dela).
+    // Se for Ata de Saldo Remanescente (ou se o trimestre de origem já estiver fechado na UNIAG),
+    // vincula ao trimestre atual aberto (anoContexto / triContexto), sem violar o bloqueio passado!
+    let anoGravacaoAta = anoContexto;
+    let triGravacaoAta = triContexto;
+    if (!jaPossuiAta && tipoAtaEfetivo === "INICIAL") {
+      const bloqOrigem = await verificarTrimestreBloqueado(
+        db,
+        escolaId,
+        Number(port.exercicio),
+        Number(port.trimestre_entrada || 1)
+      );
+      if (!bloqOrigem) {
+        anoGravacaoAta = Number(port.exercicio);
+        triGravacaoAta = Number(port.trimestre_entrada || 1);
+      }
+    }
+
     const inseridos = await salvarAnexosAtaPortaria({
       db,
       escolaId,
       portariaId: id,
-      exercicio: Number(port.exercicio),
-      trimestre: Number(port.trimestre_entrada || 1),
+      exercicio: anoGravacaoAta,
+      trimestre: triGravacaoAta,
       validados: checkAta.validados,
+      tipoAta: tipoAtaEfetivo,
+      descricaoAta: req.body?.descricao_ata || null,
       usuario: getUsuarioLabel(req),
     });
 
@@ -4007,7 +4154,10 @@ router.post("/pdaf/portarias/:id/ata", parseOptionalMultipartAta, async (req, re
       ok: true,
       portaria_id: id,
       ata_documentos: inseridos,
-      message: `Ata de Prioridades vinculada com sucesso à Portaria ${port.numero_portaria}.`,
+      message:
+        tipoAtaEfetivo === "SALDO_REMANESCENTE"
+          ? `Nova Ata (Saldo Remanescente) vinculada à Portaria ${port.numero_portaria} no ${triGravacaoAta}º Trimestre/${anoGravacaoAta}.`
+          : `Ata de Prioridades vinculada com sucesso à Portaria ${port.numero_portaria}.`,
     });
   } catch (err) {
     console.error("[FINANCEIRO][POST /pdaf/portarias/:id/ata]", err);
