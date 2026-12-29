@@ -415,9 +415,90 @@ async function safeAddColumn(dbConn, table, column, definition) {
   }
 }
 
+let tablesEnsurePromise = null;
+
 export async function ensureFinanceiroTables(dbConn = pool) {
   if (tablesEnsured) return;
-  try {
+  if (tablesEnsurePromise) return tablesEnsurePromise;
+
+  tablesEnsurePromise = (async () => {
+    try {
+      const TABELAS_FINANCEIRO = [
+        "financeiro_uex_config",
+        "financeiro_pdaf_portarias",
+        "financeiro_pdaf_rendimentos",
+        "financeiro_pdaf_entradas",
+        "financeiro_pdaf_despesas",
+        "financeiro_pdaf_prestacoes",
+        "financeiro_pdaf_documentos",
+        "financeiro_pdaf_recursos_proprios",
+      ];
+      const [[colsMeta], [idxMeta]] = await Promise.all([
+        dbConn.query(
+          `SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE
+             FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME IN (${TABELAS_FINANCEIRO.map(() => "?").join(",")})`,
+          TABELAS_FINANCEIRO
+        ),
+        dbConn.query(
+          `SELECT DISTINCT INDEX_NAME
+             FROM INFORMATION_SCHEMA.STATISTICS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'financeiro_pdaf_documentos'
+              AND INDEX_NAME IN ('idx_fin_pdaf_doc_rend_mes', 'idx_fin_pdaf_doc_portaria')`
+        ),
+      ]);
+
+      const tabelasExistentes = new Set();
+      const colunasExistentes = new Set();
+      const tiposColuna = new Map();
+      for (const r of colsMeta || []) {
+        const t = String(r.TABLE_NAME || "");
+        const c = String(r.COLUMN_NAME || "");
+        tabelasExistentes.add(t);
+        colunasExistentes.add(`${t}.${c}`);
+        tiposColuna.set(`${t}.${c}`, String(r.COLUMN_TYPE || ""));
+      }
+      const indicesDocExistentes = new Set(
+        (idxMeta || []).map((r) => String(r.INDEX_NAME || ""))
+      );
+
+      const COLUNAS_OBRIGATORIAS = [
+        "financeiro_pdaf_rendimentos.natureza",
+        "financeiro_pdaf_rendimentos.valor_custeio",
+        "financeiro_pdaf_rendimentos.valor_capital",
+        "financeiro_pdaf_despesas.trimestre",
+        "financeiro_pdaf_despesas.portaria_id",
+        "financeiro_pdaf_despesas.documento_fiscal",
+        "financeiro_pdaf_despesas.grupo_rateio_uid",
+        "financeiro_pdaf_documentos.sha256_hash",
+        "financeiro_pdaf_documentos.identificador_doc",
+        "financeiro_pdaf_documentos.recurso_proprio_id",
+        "financeiro_pdaf_documentos.rendimento_mes",
+        "financeiro_pdaf_documentos.portaria_id",
+      ];
+      const enumPrestOk = String(
+        tiposColuna.get("financeiro_pdaf_prestacoes.status") || ""
+      ).includes("CONFERIDO_UNIAG");
+      const tipoDocStr = String(
+        tiposColuna.get("financeiro_pdaf_documentos.tipo_doc") || ""
+      );
+      const enumTipoDocOk =
+        tipoDocStr.includes("EXTRATO_RENDIMENTO") &&
+        tipoDocStr.includes("ATA_PRIORIDADE");
+
+      if (
+        TABELAS_FINANCEIRO.every((t) => tabelasExistentes.has(t)) &&
+        COLUNAS_OBRIGATORIAS.every((kc) => colunasExistentes.has(kc)) &&
+        enumPrestOk &&
+        enumTipoDocOk &&
+        indicesDocExistentes.has("idx_fin_pdaf_doc_rend_mes") &&
+        indicesDocExistentes.has("idx_fin_pdaf_doc_portaria")
+      ) {
+        tablesEnsured = true;
+        return;
+      }
     // 1) Cabeçalho da Unidade Executora (Caixa Escolar)
     await dbConn.query(`
       CREATE TABLE IF NOT EXISTS financeiro_uex_config (
@@ -693,19 +774,23 @@ export async function ensureFinanceiroTables(dbConn = pool) {
     } catch {
       // ignore
     }
-    try {
-      await dbConn.query(
-        "CREATE INDEX idx_fin_pdaf_doc_rend_mes ON financeiro_pdaf_documentos (escola_id, exercicio, rendimento_mes)"
-      );
-    } catch {
-      // Índice já existente
+    if (!indicesDocExistentes.has("idx_fin_pdaf_doc_rend_mes")) {
+      try {
+        await dbConn.query(
+          "CREATE INDEX idx_fin_pdaf_doc_rend_mes ON financeiro_pdaf_documentos (escola_id, exercicio, rendimento_mes)"
+        );
+      } catch {
+        // Índice já existente
+      }
     }
-    try {
-      await dbConn.query(
-        "CREATE INDEX idx_fin_pdaf_doc_portaria ON financeiro_pdaf_documentos (escola_id, portaria_id)"
-      );
-    } catch {
-      // Índice já existente
+    if (!indicesDocExistentes.has("idx_fin_pdaf_doc_portaria")) {
+      try {
+        await dbConn.query(
+          "CREATE INDEX idx_fin_pdaf_doc_portaria ON financeiro_pdaf_documentos (escola_id, portaria_id)"
+        );
+      } catch {
+        // Índice já existente
+      }
     }
 
     // 8) Ressarcimentos / Recomposições à Conta da UEx com Recursos Próprios
@@ -731,9 +816,14 @@ export async function ensureFinanceiroTables(dbConn = pool) {
     `);
 
     tablesEnsured = true;
-  } catch (err) {
-    console.error("[FINANCEIRO][ENSURE_TABLES] Erro:", err?.message || err);
-  }
+    } catch (err) {
+      console.error("[FINANCEIRO][ENSURE_TABLES] Erro:", err?.message || err);
+    } finally {
+      tablesEnsurePromise = null;
+    }
+  })();
+
+  return tablesEnsurePromise;
 }
 
 // ── Helpers Utilitários & Monetários ────────────────────────────────────────
@@ -1291,6 +1381,281 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
   return alertas;
 }
 
+/**
+ * Detecta incoerências cronológicas de rateio/esgotamento de portarias:
+ * quando uma compra rateada em data D1 (2+ fontes distintas, indicando que o saldo
+ * da portaria foi esgotado naquela data) é sucedida por outra compra em data posterior
+ * D2 > D1 utilizando a mesma portaria e a mesma natureza (Custeio ou Capital),
+ * sem que tenha havido recomposição intermediária via Recursos Próprios.
+ */
+export function detectarIncoerenciasCronologicasRateioPortaria({
+  despesasAno = [],
+  recursosPropriosAno = [],
+  mapaPortarias = new Map(),
+  linhasSaldoTrimestre = [],
+  trimestreAlvo = null,
+}) {
+  if (!Array.isArray(despesasAno) || despesasAno.length < 2) return [];
+
+  const saldoFimTriMap = new Map();
+  for (const l of Array.isArray(linhasSaldoTrimestre) ? linhasSaldoTrimestre : []) {
+    const pidL = Number(l?.portaria_id || 0);
+    if (!pidL) continue;
+    saldoFimTriMap.set(`${pidL}|CUSTEIO`, toCents(l.saldo_custeio));
+    saldoFimTriMap.set(`${pidL}|CAPITAL`, toCents(l.saldo_capital));
+  }
+
+  // Ordena linhas por id ASC antes de agrupar para preservar a ordem exata da cascata do rateio
+  // (1ª portaria esgotada -> ... -> última portaria complementar que cobriu o restante)
+  const linhasOrdenadas = [...despesasAno].sort(
+    (a, b) => Number(a?.id || 0) - Number(b?.id || 0)
+  );
+
+  // 1) Agrupa linhas em compras lógicas (grupo_rateio_uid ou linha individual)
+  const gruposMap = new Map();
+  for (const d of linhasOrdenadas) {
+    if (!d) continue;
+    const dataIso = String(d.data_pagamento || "").trim().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dataIso)) continue;
+    const chave = d.grupo_rateio_uid ? `G_${d.grupo_rateio_uid}` : `D_${d.id}`;
+    let g = gruposMap.get(chave);
+    if (!g) {
+      g = {
+        chave,
+        grupoRateioUid: d.grupo_rateio_uid || null,
+        despesaIdAncora: Number(d.id || 0),
+        compra: String(d.compra || "").trim() || "—",
+        fornecedor: String(d.fornecedor || "").trim() || "Fornecedor",
+        exercicio: Number(d.exercicio || 0),
+        trimestre: parseTrimestre(d.trimestre, dataIso),
+        dataIso,
+        ordemCompra: extrairOrdemNumericaCompra(d.compra),
+        fontesDistintas: new Set(),
+        ordemFontesPorNatureza: { CUSTEIO: [], CAPITAL: [] },
+        portariasEsgotadasRateio: new Set(), // `${pid}|${natureza}`
+        usoPortariaNatureza: new Map(), // `${pid}|${natureza}` -> cents
+      };
+      gruposMap.set(chave, g);
+    } else {
+      if (Number(d.id || 0) > 0 && (g.despesaIdAncora === 0 || Number(d.id) < g.despesaIdAncora)) {
+        g.despesaIdAncora = Number(d.id);
+      }
+      if (dataIso < g.dataIso) {
+        g.dataIso = dataIso;
+      }
+    }
+
+    const custCents = Math.max(0, toCents(d.valor_custeio));
+    const capCents = Math.max(0, toCents(d.valor_capital));
+    if (custCents + capCents <= 0) continue;
+
+    const ehRend = String(d.fonte_recurso || "").toUpperCase() === "RENDIMENTO";
+    const pid = !ehRend && d.portaria_id ? Number(d.portaria_id) : 0;
+    const chaveFonte = ehRend ? "RENDIMENTO" : pid > 0 ? `PORT_${pid}` : `FONTE_${d.fonte_recurso || ""}`;
+    g.fontesDistintas.add(chaveFonte);
+
+    if (custCents > 0 && !g.ordemFontesPorNatureza.CUSTEIO.includes(chaveFonte)) {
+      g.ordemFontesPorNatureza.CUSTEIO.push(chaveFonte);
+    }
+    if (capCents > 0 && !g.ordemFontesPorNatureza.CAPITAL.includes(chaveFonte)) {
+      g.ordemFontesPorNatureza.CAPITAL.push(chaveFonte);
+    }
+
+    if (pid > 0) {
+      if (custCents > 0) {
+        const kCust = `${pid}|CUSTEIO`;
+        g.usoPortariaNatureza.set(kCust, (g.usoPortariaNatureza.get(kCust) || 0) + custCents);
+      }
+      if (capCents > 0) {
+        const kCap = `${pid}|CAPITAL`;
+        g.usoPortariaNatureza.set(kCap, (g.usoPortariaNatureza.get(kCap) || 0) + capCents);
+      }
+    }
+  }
+
+  // Identifica, em cada compra rateada, quais portarias foram efetivamente ESGOTADAS no rateio
+  // (excluindo a última portaria complementar que apenas cobriu a diferença e manteve saldo)
+  for (const g of gruposMap.values()) {
+    for (const nat of ["CUSTEIO", "CAPITAL"]) {
+      const seq = g.ordemFontesPorNatureza[nat];
+      if (seq.length < 2) continue;
+
+      const primeira = seq[0];
+      const ultima = seq[seq.length - 1];
+      const pidPrim = primeira.startsWith("PORT_") ? Number(primeira.slice(5)) : 0;
+      const pidUlt = ultima.startsWith("PORT_") ? Number(ultima.slice(5)) : 0;
+      const kPrim = pidPrim > 0 ? `${pidPrim}|${nat}` : null;
+      const kUlt = pidUlt > 0 ? `${pidUlt}|${nat}` : null;
+
+      // Caso raro de digitação manual invertida (1ª fonte manteve saldo positivo no fim do tri e última zerou)
+      const ordemManualInvertida =
+        seq.length === 2 &&
+        kPrim &&
+        kUlt &&
+        saldoFimTriMap.has(kPrim) &&
+        saldoFimTriMap.has(kUlt) &&
+        saldoFimTriMap.get(kPrim) > 0 &&
+        saldoFimTriMap.get(kUlt) <= 0;
+
+      if (ordemManualInvertida) {
+        g.portariasEsgotadasRateio.add(kUlt);
+      } else {
+        for (let idxSeq = 0; idxSeq < seq.length - 1; idxSeq++) {
+          const fk = seq[idxSeq];
+          if (fk.startsWith("PORT_")) {
+            const pidEsg = Number(fk.slice(5));
+            if (pidEsg > 0) {
+              g.portariasEsgotadasRateio.add(`${pidEsg}|${nat}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const compras = Array.from(gruposMap.values()).sort((a, b) => {
+    if (a.dataIso !== b.dataIso) return a.dataIso.localeCompare(b.dataIso);
+    if (a.trimestre !== b.trimestre) return a.trimestre - b.trimestre;
+    if (a.ordemCompra !== b.ordemCompra) return a.ordemCompra - b.ordemCompra;
+    return a.despesaIdAncora - b.despesaIdAncora;
+  });
+
+  // 2) Indexa recomposições de Recursos Próprios por (portaria_id, natureza)
+  const rpsValidos = (Array.isArray(recursosPropriosAno) ? recursosPropriosAno : [])
+    .map((rp) => {
+      const destTipo = String(rp?.destino_tipo || "PORTARIA").toUpperCase().trim();
+      const pidRp = destTipo !== "RENDIMENTO" && rp?.portaria_id ? Number(rp.portaria_id) : 0;
+      const valCents = Math.max(0, toCents(rp?.valor));
+      const dataDep = String(rp?.data_deposito || "").trim().slice(0, 10);
+      const natRp = String(rp?.natureza || "CUSTEIO").toUpperCase().trim() === "CAPITAL" ? "CAPITAL" : "CUSTEIO";
+      return { pidRp, natRp, valCents, dataDep };
+    })
+    .filter((rp) => rp.pidRp > 0 && rp.valCents > 0 && /^\d{4}-\d{2}-\d{2}$/.test(rp.dataDep));
+
+  const houveRecomposicaoEntre = (pid, natureza, dataIniIso, dataFimIso) =>
+    rpsValidos.some(
+      (rp) =>
+        rp.pidRp === pid &&
+        rp.natRp === natureza &&
+        rp.dataDep > dataIniIso &&
+        rp.dataDep <= dataFimIso
+    );
+
+  const fmtBRL = (cents) =>
+    centsToDecimal(cents).toLocaleString("pt-BR", {
+      style: "currency",
+      currency: "BRL",
+    });
+
+  // 3) Verifica toda compra rateada (2+ fontes distintas) seguida por compra posterior na mesma (portaria, natureza)
+  const pendenciasCrono = [];
+  const chavesJaEmitidas = new Set();
+
+  for (let i = 0; i < compras.length; i++) {
+    const gRateada = compras[i];
+    if (gRateada.portariasEsgotadasRateio.size === 0) continue;
+
+    for (const chavePortNat of gRateada.portariasEsgotadasRateio) {
+      const valorRateadoCents = gRateada.usoPortariaNatureza.get(chavePortNat) || 0;
+      if (valorRateadoCents <= 0) continue;
+      const [pidStr, natureza] = chavePortNat.split("|");
+      const pid = Number(pidStr);
+      if (!pid) continue;
+
+      const posterioresConflitantes = [];
+      for (let j = i + 1; j < compras.length; j++) {
+        const gPost = compras[j];
+        if (gPost.chave === gRateada.chave) continue;
+        // Exige data estritamente posterior (D2 > D1) para caracterizar conflito cronológico inequívoco
+        if (gPost.dataIso <= gRateada.dataIso) continue;
+        const valPostCents = gPost.usoPortariaNatureza.get(chavePortNat) || 0;
+        if (valPostCents <= 0) continue;
+        if (houveRecomposicaoEntre(pid, natureza, gRateada.dataIso, gPost.dataIso)) {
+          continue;
+        }
+        posterioresConflitantes.push({
+          ...gPost,
+          valorNaPortariaCents: valPostCents,
+        });
+      }
+
+      if (posterioresConflitantes.length === 0) continue;
+
+      if (trimestreAlvo !== null) {
+        const envolveTriAlvo =
+          gRateada.trimestre === Number(trimestreAlvo) ||
+          posterioresConflitantes.some((p) => p.trimestre === Number(trimestreAlvo));
+        if (!envolveTriAlvo) continue;
+      }
+
+      const chaveDedup = `${chavePortNat}|${gRateada.chave}`;
+      if (chavesJaEmitidas.has(chaveDedup)) continue;
+      chavesJaEmitidas.add(chaveDedup);
+
+      const portRef = mapaPortarias.get(pid) || null;
+      const ehEmenda = String(portRef?.tipo || "").toUpperCase() === "EMENDA";
+      const numPort = portRef?.numero_portaria || `#${pid}`;
+      const rotuloPortaria = `${ehEmenda ? "Emenda" : "Portaria"} ${numPort}`;
+      const naturezaLabel = natureza === "CAPITAL" ? "Capital" : "Custeio";
+
+      const tagTriRateada =
+        trimestreAlvo !== null && gRateada.trimestre !== Number(trimestreAlvo)
+          ? ` do ${gRateada.trimestre}º Tri`
+          : "";
+
+      const descPosteriores = posterioresConflitantes
+        .map((p) => {
+          const tagTriPost =
+            trimestreAlvo !== null && p.trimestre !== Number(trimestreAlvo)
+              ? ` do ${p.trimestre}º Tri`
+              : "";
+          return `a Compra ${p.compra}${tagTriPost} (${formatarDataCurtaBR(p.dataIso)} — ${p.fornecedor} • ${fmtBRL(
+            p.valorNaPortariaCents
+          )})`;
+        })
+        .join("; ");
+
+      const refNoTri =
+        trimestreAlvo !== null && gRateada.trimestre !== Number(trimestreAlvo)
+          ? posterioresConflitantes.find((p) => p.trimestre === Number(trimestreAlvo)) || gRateada
+          : posterioresConflitantes[0] || gRateada;
+
+      pendenciasCrono.push({
+        nivel: "AVISO",
+        codigo: "RATEIO_PORTARIA_COM_USO_POSTERIOR",
+        compra: refNoTri.compra,
+        despesa_id: refNoTri.despesaIdAncora,
+        compra_rateada: gRateada.compra,
+        despesa_rateada_id: gRateada.despesaIdAncora,
+        trimestre_rateio: gRateada.trimestre,
+        exercicio_rateio: gRateada.exercicio,
+        data_rateio: gRateada.dataIso,
+        portaria_id: pid,
+        numero_portaria: numPort,
+        natureza,
+        compras_posteriores: posterioresConflitantes.map((p) => ({
+          despesa_id: p.despesaIdAncora,
+          compra: p.compra,
+          trimestre: p.trimestre,
+          exercicio: p.exercicio,
+          data_pagamento: p.dataIso,
+          fornecedor: p.fornecedor,
+          valor: centsToDecimal(p.valorNaPortariaCents),
+        })),
+        mensagem: `Incoerência cronológica na ${rotuloPortaria} (${naturezaLabel}): a Compra ${
+          gRateada.compra
+        }${tagTriRateada} (${formatarDataCurtaBR(
+          gRateada.dataIso
+        )} — ${gRateada.fornecedor}) foi rateada com outra fonte (indicando esgotamento do saldo nesta data), mas ${descPosteriores} ${
+          posterioresConflitantes.length > 1 ? "voltaram" : "voltou"
+        } a utilizar esta mesma portaria em data posterior.`,
+      });
+    }
+  }
+
+  return pendenciasCrono;
+}
+
 export function calcularExercicioCompletoPdaf({
   exercicio,
   uex,
@@ -1818,6 +2183,18 @@ export function calcularExercicioCompletoPdaf({
         despesa_id: al.despesa_id,
         mensagem: al.mensagem,
       });
+    }
+
+    // Auditoria cronológica de rateio/esgotamento de portaria com uso em data posterior
+    const alertasRateioCrono = detectarIncoerenciasCronologicasRateioPortaria({
+      despesasAno: despesas,
+      recursosPropriosAno: recursosProprios,
+      mapaPortarias: mapaCreditoPortarias,
+      linhasSaldoTrimestre: [...linhasOrdinario, ...linhasEmenda],
+      trimestreAlvo: tri,
+    });
+    for (const alCrono of alertasRateioCrono) {
+      pendencias.push(alCrono);
     }
 
     for (const rp of recursosPropriosTri) {
@@ -2441,16 +2818,20 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     ),
     db.query(
       `SELECT
+         id,
          portaria_id,
          fonte_recurso,
          exercicio,
          trimestre,
-         SUM(valor_custeio) AS total_custeio,
-         SUM(valor_capital) AS total_capital
+         compra,
+         DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento,
+         fornecedor,
+         valor_custeio,
+         valor_capital,
+         grupo_rateio_uid
        FROM financeiro_pdaf_despesas
        WHERE escola_id = ? AND exercicio > ?
-       GROUP BY portaria_id, fonte_recurso, exercicio, trimestre
-       ORDER BY exercicio ASC, trimestre ASC`,
+       ORDER BY exercicio ASC, trimestre ASC, data_pagamento ASC, id ASC`,
       [escolaId, exercicio]
     ),
   ]);
@@ -2917,12 +3298,36 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
   const comprometimentoAnosFuturos = {
     portarias: {},
     rendimento: { custeio_cents: 0, capital_cents: 0, referencia: null },
+    lancamentos: [],
   };
   for (const cf of consumoFuturoRows || []) {
-    const cCents = Math.max(0, toCents(cf.total_custeio));
-    const kCents = Math.max(0, toCents(cf.total_capital));
+    const cCents = Math.max(
+      0,
+      toCents(cf.valor_custeio !== undefined ? cf.valor_custeio : cf.total_custeio)
+    );
+    const kCents = Math.max(
+      0,
+      toCents(cf.valor_capital !== undefined ? cf.valor_capital : cf.total_capital)
+    );
     if (cCents + kCents <= 0) continue;
-    const refLabel = `${Number(cf.trimestre || 1)}º Tri/${Number(cf.exercicio)}`;
+    const triCf = parseTrimestre(cf.trimestre, cf.data_pagamento);
+    const anoCf = Number(cf.exercicio);
+    const refLabel = `${triCf}º Tri/${anoCf}`;
+    if (cf.id) {
+      comprometimentoAnosFuturos.lancamentos.push({
+        id: Number(cf.id),
+        exercicio: anoCf,
+        trimestre: triCf,
+        compra: String(cf.compra || "").trim() || "—",
+        data_pagamento: cf.data_pagamento || null,
+        fornecedor: cf.fornecedor || "",
+        portaria_id: cf.portaria_id ? Number(cf.portaria_id) : null,
+        fonte_recurso: cf.fonte_recurso || "ORDINARIO",
+        valor_custeio: centsToDecimal(cCents),
+        valor_capital: centsToDecimal(kCents),
+        grupo_rateio_uid: cf.grupo_rateio_uid || null,
+      });
+    }
     if (String(cf.fonte_recurso || "").toUpperCase() === "RENDIMENTO") {
       comprometimentoAnosFuturos.rendimento.custeio_cents += cCents;
       comprometimentoAnosFuturos.rendimento.capital_cents += kCents;
@@ -2958,6 +3363,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
       capital: centsToDecimal(comprometimentoAnosFuturos.rendimento.capital_cents),
       referencia: comprometimentoAnosFuturos.rendimento.referencia,
     },
+    lancamentos: comprometimentoAnosFuturos.lancamentos,
   };
 
   return {

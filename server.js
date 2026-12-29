@@ -711,7 +711,7 @@ if (!IS_PROD) {
   });
 }
 
-async function bootstrap() {
+async function runStartupMigrations() {
     // [2026-08-28] Novo campo Detalhes do Desfecho APH
     try {
       const [colsAPH2] = await pool.query("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'aph_atendimentos' AND COLUMN_NAME = 'desfecho_detalhes'");
@@ -1759,7 +1759,35 @@ async function bootstrap() {
     console.warn("[MIGRATION] Erro ao aplicar migration Nome Social em alunos (não crítico):", nsErr.message);
   }
 
+  // Garantias idempotentes de schema dos módulos (executadas em background pós-listen p/ nunca bloquear health check da DO)
+  try {
+    await ensureOnda1Schema2027(pool);
+  } catch (e) {
+    console.warn("[MIGRATION] Aviso ensureOnda1Schema2027:", e?.message || e);
+  }
+  try {
+    await ensureAdministrativoTables(pool);
+  } catch (e) {
+    console.warn("[MIGRATION] Aviso ensureAdministrativoTables:", e?.message || e);
+  }
+  try {
+    await ensureFinanceiroTables(pool);
+  } catch (e) {
+    console.warn("[MIGRATION] Aviso ensureFinanceiroTables:", e?.message || e);
+  }
+  try {
+    await ensureContabilidadeSchema(pool);
+  } catch (e) {
+    console.warn("[MIGRATION] Aviso ensureContabilidadeSchema:", e?.message || e);
+  }
+  try {
+    await ensureEscolaHorariosSchema(pool);
+  } catch (e) {
+    console.warn("[MIGRATION] Aviso ensureEscolaHorariosSchema:", e?.message || e);
+  }
+} // ✅ fecha runStartupMigrations()
 
+function registerAllRoutes() {
   // ============================================================================
   // Plataforma (CEO/Admin Global) — rotas públicas próprias (NÃO dependem de escola)
   // ============================================================================
@@ -2061,11 +2089,7 @@ async function bootstrap() {
   // Governança de módulos por perfil (Camada 2: Diretor configura para cada perfil)
   app.use("/api/direcao/modulos", autenticarToken, verificarEscola, direcaoModulosRouter);
 
-  // ✅ ONDA 1 (FUNDAÇÃO 2027): Identidade Canônica (BNCC/INEP), Vínculos Relacionais e Versionamento por Ano Letivo
-  await ensureOnda1Schema2027(pool);
-
   // ✅ MÓDULO ADMINISTRATIVO — Quadro de Servidores, Ocorrências, Cabeçalho SEEDF e Ponto
-  await ensureAdministrativoTables(pool);
   app.use(
     "/api/administrativo",
     autenticarToken,
@@ -2078,9 +2102,6 @@ async function bootstrap() {
   );
 
   // ✅ MÓDULO FINANCEIRO — Gestão de Recursos PDAF / PDDE por Escola, Contabilidade Multi-Unidade & Educa Horários SaaS
-  await ensureFinanceiroTables(pool);
-  await ensureContabilidadeSchema(pool);
-  await ensureEscolaHorariosSchema(pool);
   app.use(
     "/api/financeiro",
     autenticarToken,
@@ -2317,7 +2338,7 @@ async function bootstrap() {
   app.use((_req, res) =>
     res.status(404).json({ ok: false, message: "Rota não encontrada." })
   );
-} // ✅ fecha bootstrap()
+} // ✅ fecha registerAllRoutes()
 
 
 
@@ -2435,29 +2456,37 @@ function startBibliotecaAtrasosJob() {
 
 
 // ============================================================================
-// Boot
+// Boot (Listen imediato p/ Health Check Zero-Downtime na DigitalOcean App Platform)
 // ============================================================================
 const PORT = process.env.PORT || 3000;
 
-bootstrap()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log(`🚀 API rodando na porta ${PORT}`);
-      console.log("🔔 BACKEND BUILD ATIVO — verifique /__build-info");
+// 1) Monta 100% das rotas Express de forma síncrona antes de abrir a porta
+registerAllRoutes();
 
-      // PASSO 3.3 — Job de limpeza de pair_codes (produção)
+// 2) Abre a porta imediatamente: /ping, /health, /healthz e /api/health respondem < 5ms desde o segundo 0
+app.listen(PORT, () => {
+  console.log(`🚀 API rodando imediatamente na porta ${PORT} (health check pronto)`);
+  console.log("🔔 BACKEND BUILD ATIVO — verifique /__build-info");
+
+  if (process.env.NODE_ENV !== "production") {
+    console.log("🔔 PINGS/DEBUGS (DEV):");
+    console.log("    • /api/visitantes-ping");
+    console.log("    • /api/monitoramento/visitantes/ping-public");
+    console.log("    • /visitantes-ping-root");
+    console.log("    • /api/__overlay-debug");
+  }
+
+  // 3) Executa as migrações idempotentes e inicia jobs periódicos em background sem bloquear /health
+  runStartupMigrations()
+    .then(() => {
+      console.log("✅ [BOOT] Migrações idempotentes concluídas com sucesso.");
+    })
+    .catch((err) => {
+      console.error("⚠️ [BOOT] Erro não-fatal durante migrações de inicialização:", err?.message || err);
+    })
+    .finally(() => {
       startCapturePairCleanupJob();
-      
-      // Job Biblioteca
       startBibliotecaAtrasosJob();
-
-      if (process.env.NODE_ENV !== "production") {
-        console.log("🔔 PINGS/DEBUGS (DEV):");
-        console.log("    • /api/visitantes-ping");
-        console.log("    • /api/monitoramento/visitantes/ping-public");
-        console.log("    • /visitantes-ping-root");
-        console.log("    • /api/__overlay-debug");
-      }
 
       // ✅ BOOT-SYNC-PAPs em background (não bloqueia o listen)
       setTimeout(async () => {
@@ -2474,8 +2503,4 @@ bootstrap()
         }
       }, 60000);
     });
-  })
-  .catch((err) => {
-    console.error("❌ Erro crítico no bootstrap:", err);
-    process.exit(1);
-  });
+});
