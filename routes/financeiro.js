@@ -6555,7 +6555,7 @@ router.post("/pdaf/despesas/:id/rever-trimestre", async (req, res) => {
   }
 });
 
-// 9) DELETE /api/financeiro/pdaf/despesas/:id — Excluir Despesa (preservando dossiê se houver irmãs de rateio)
+// 9) DELETE /api/financeiro/pdaf/despesas/:id — Excluir Despesa (suporta escopo=grupo em compra rateada ou escopo=parcela)
 router.delete("/pdaf/despesas/:id", async (req, res) => {
   const db = req.db || pool;
   const escolaId = getEscolaId(req);
@@ -6564,70 +6564,160 @@ router.delete("/pdaf/despesas/:id", async (req, res) => {
     return res.status(400).json({ ok: false, message: "Parâmetros inválidos." });
   }
 
+  const escopo = String(req.query?.escopo || "parcela").toLowerCase().trim();
+
   try {
     await ensureFinanceiroTables(db);
     const [[atual]] = await db.query(
-      "SELECT id, exercicio, trimestre, grupo_rateio_uid FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ? LIMIT 1",
+      `SELECT id, exercicio, trimestre, grupo_rateio_uid,
+              DATE_FORMAT(data_pagamento, '%Y-%m-%d') AS data_pagamento
+         FROM financeiro_pdaf_despesas
+        WHERE id = ? AND escola_id = ?
+        LIMIT 1`,
       [id, escolaId]
     );
     if (!atual) {
       return res.status(404).json({ ok: false, message: "Registro não encontrado." });
     }
 
-    const statusBloq = await verificarTrimestreBloqueado(db, escolaId, atual.exercicio, atual.trimestre);
+    const compReal = extrairCompetenciaEstritaDataPagamento(atual.data_pagamento);
+    const exercicioEfetivo = compReal.ok ? compReal.exercicio : Number(atual.exercicio);
+    const trimestreEfetivo = compReal.ok
+      ? compReal.trimestre
+      : parseTrimestre(atual.trimestre, atual.data_pagamento);
+
+    const statusBloq = await verificarTrimestreBloqueado(
+      db,
+      escolaId,
+      exercicioEfetivo,
+      trimestreEfetivo
+    );
     if (statusBloq) {
       return res.status(409).json({
         ok: false,
-        message: "Não é possível remover despesas de trimestre já enviado ou validado pela UNIAG.",
+        message: `Não é possível remover despesas do ${trimestreEfetivo}º Trimestre/${exercicioEfetivo} porque há bloqueio ativo da UNIAG (${statusBloq}).`,
       });
     }
 
-    let irmaSobreviventeId = null;
-    if (atual.grupo_rateio_uid) {
-      const [[irma]] = await db.query(
-        "SELECT id FROM financeiro_pdaf_despesas WHERE escola_id = ? AND grupo_rateio_uid = ? AND id <> ? LIMIT 1",
+    const excluirGrupoInteiro =
+      Boolean(atual.grupo_rateio_uid) && escopo === "grupo";
+
+    let irmasSobreviventes = [];
+    if (atual.grupo_rateio_uid && !excluirGrupoInteiro) {
+      const [irmasRows] = await db.query(
+        "SELECT id FROM financeiro_pdaf_despesas WHERE escola_id = ? AND grupo_rateio_uid = ? AND id <> ? ORDER BY id ASC",
         [escolaId, atual.grupo_rateio_uid, id]
       );
-      if (irma) irmaSobreviventeId = Number(irma.id);
+      irmasSobreviventes = (irmasRows || []).map((r) => Number(r.id)).filter(Boolean);
     }
 
     let docsParaApagarStorage = [];
-    if (irmaSobreviventeId) {
+
+    if (irmasSobreviventes.length > 0) {
+      const irmaAncoraId = irmasSobreviventes[0];
+      if (irmasSobreviventes.length === 1) {
+        // Se restou apenas 1 linha no rateio, normaliza-a como compra simples (sem grupo_rateio_uid órfão)
+        await db.query(
+          "UPDATE financeiro_pdaf_documentos SET despesa_id = ?, grupo_rateio_uid = NULL WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)",
+          [irmaAncoraId, escolaId, id, atual.grupo_rateio_uid]
+        );
+        await db.query(
+          "UPDATE financeiro_pdaf_despesas SET grupo_rateio_uid = NULL WHERE escola_id = ? AND id = ?",
+          [escolaId, irmaAncoraId]
+        );
+      } else {
+        await db.query(
+          "UPDATE financeiro_pdaf_documentos SET despesa_id = ? WHERE escola_id = ? AND despesa_id = ?",
+          [irmaAncoraId, escolaId, id]
+        );
+      }
       await db.query(
-        "UPDATE financeiro_pdaf_documentos SET despesa_id = ? WHERE escola_id = ? AND despesa_id = ?",
-        [irmaSobreviventeId, escolaId, id]
+        "DELETE FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ?",
+        [id, escolaId]
       );
     } else {
+      // Remove a compra inteira (simples ou todas as parcelas do grupo_rateio_uid) e seus documentos
+      let idsDespesasRemover = [id];
+      if (atual.grupo_rateio_uid) {
+        const [todasGrupo] = await db.query(
+          "SELECT id FROM financeiro_pdaf_despesas WHERE escola_id = ? AND grupo_rateio_uid = ?",
+          [escolaId, atual.grupo_rateio_uid]
+        );
+        const idsGrp = (todasGrupo || []).map((r) => Number(r.id)).filter(Boolean);
+        if (idsGrp.length > 0) idsDespesasRemover = idsGrp;
+      }
+
+      const phDesp = idsDespesasRemover.map(() => "?").join(",");
       const [docs] = await db.query(
         atual.grupo_rateio_uid
-          ? "SELECT id, storage_provider, storage_key FROM financeiro_pdaf_documentos WHERE escola_id = ? AND (despesa_id = ? OR grupo_rateio_uid = ?)"
-          : "SELECT id, storage_provider, storage_key FROM financeiro_pdaf_documentos WHERE escola_id = ? AND despesa_id = ?",
-        atual.grupo_rateio_uid ? [escolaId, id, atual.grupo_rateio_uid] : [escolaId, id]
+          ? `SELECT id, storage_provider, storage_key
+               FROM financeiro_pdaf_documentos
+              WHERE escola_id = ?
+                AND (despesa_id IN (${phDesp}) OR grupo_rateio_uid = ?)`
+          : `SELECT id, storage_provider, storage_key
+               FROM financeiro_pdaf_documentos
+              WHERE escola_id = ? AND despesa_id IN (${phDesp})`,
+        atual.grupo_rateio_uid
+          ? [escolaId, ...idsDespesasRemover, atual.grupo_rateio_uid]
+          : [escolaId, ...idsDespesasRemover]
       );
       docsParaApagarStorage = docs || [];
       if (docsParaApagarStorage.length > 0) {
-        const idsDocs = docsParaApagarStorage.map((d) => d.id);
+        const idsDocs = docsParaApagarStorage.map((d) => Number(d.id));
         await db.query(
           `DELETE FROM financeiro_pdaf_documentos WHERE escola_id = ? AND id IN (${idsDocs.map(() => "?").join(",")})`,
           [escolaId, ...idsDocs]
         );
       }
+
+      await db.query(
+        `DELETE FROM financeiro_pdaf_despesas WHERE escola_id = ? AND id IN (${phDesp})`,
+        [escolaId, ...idsDespesasRemover]
+      );
     }
 
-    await db.query("DELETE FROM financeiro_pdaf_despesas WHERE id = ? AND escola_id = ?", [id, escolaId]);
     await sincronizarSequenciaComprasTrimestre(
       db,
       escolaId,
-      atual.exercicio,
-      atual.trimestre,
+      exercicioEfetivo,
+      trimestreEfetivo,
       { ignorarVerificacaoBloqueio: true }
     );
-
-    for (const doc of docsParaApagarStorage) {
-      await removerArquivoPdafStorage(doc);
+    if (
+      Number(atual.exercicio) !== Number(exercicioEfetivo) ||
+      Number(atual.trimestre) !== Number(trimestreEfetivo)
+    ) {
+      await sincronizarSequenciaComprasTrimestre(
+        db,
+        escolaId,
+        atual.exercicio,
+        atual.trimestre,
+        { ignorarVerificacaoBloqueio: true }
+      );
     }
 
-    return res.json({ ok: true, message: "Compra/despesa removida com sucesso." });
+    for (const doc of docsParaApagarStorage) {
+      try {
+        const [[usoRest]] = await db.query(
+          "SELECT COUNT(*) AS total FROM financeiro_pdaf_documentos WHERE storage_key = ?",
+          [doc.storage_key]
+        );
+        if (Number(usoRest?.total || 0) === 0) {
+          await removerArquivoPdafStorage(doc);
+        }
+      } catch {
+        // Best-effort cleanup no storage
+      }
+    }
+
+    return res.json({
+      ok: true,
+      escopo_aplicado: irmasSobreviventes.length > 0 ? "parcela" : "grupo",
+      message:
+        irmasSobreviventes.length > 0
+          ? "Parcela do rateio removida com sucesso."
+          : "Compra/despesa removida com sucesso.",
+    });
   } catch (err) {
     console.error("[FINANCEIRO][DELETE /pdaf/despesas/:id]", err);
     return res.status(500).json({ ok: false, message: "Erro ao remover compra/despesa." });
