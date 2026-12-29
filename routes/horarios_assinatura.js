@@ -98,6 +98,7 @@ const EVENTOS_FUNIL_PERMITIDOS = new Set([
   "VIEW_LANDING",
   "CLICK_CTA_CADASTRO",
   "CLICK_WHATSAPP",
+  "CLICK_VIDEO_DEMO",
 ]);
 
 publicHorariosSignupRouter.post("/evento-funil", rateLimitPublicSignup, async (req, res) => {
