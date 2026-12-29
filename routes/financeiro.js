@@ -2332,6 +2332,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     [docsRows],
     [recursosPropriosRows],
     [anosRp],
+    [consumoFuturoRows],
   ] = await Promise.all([
     (async () => {
       try {
@@ -2437,6 +2438,20 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     db.query(
       "SELECT DISTINCT exercicio FROM financeiro_pdaf_recursos_proprios WHERE escola_id = ?",
       [escolaId]
+    ),
+    db.query(
+      `SELECT
+         portaria_id,
+         fonte_recurso,
+         exercicio,
+         trimestre,
+         SUM(valor_custeio) AS total_custeio,
+         SUM(valor_capital) AS total_capital
+       FROM financeiro_pdaf_despesas
+       WHERE escola_id = ? AND exercicio > ?
+       GROUP BY portaria_id, fonte_recurso, exercicio, trimestre
+       ORDER BY exercicio ASC, trimestre ASC`,
+      [escolaId, exercicio]
     ),
   ]);
 
@@ -2899,6 +2914,52 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     td.motivo_bloqueio_retomada = avalCompleta.motivo;
   }
 
+  const comprometimentoAnosFuturos = {
+    portarias: {},
+    rendimento: { custeio_cents: 0, capital_cents: 0, referencia: null },
+  };
+  for (const cf of consumoFuturoRows || []) {
+    const cCents = Math.max(0, toCents(cf.total_custeio));
+    const kCents = Math.max(0, toCents(cf.total_capital));
+    if (cCents + kCents <= 0) continue;
+    const refLabel = `${Number(cf.trimestre || 1)}º Tri/${Number(cf.exercicio)}`;
+    if (String(cf.fonte_recurso || "").toUpperCase() === "RENDIMENTO") {
+      comprometimentoAnosFuturos.rendimento.custeio_cents += cCents;
+      comprometimentoAnosFuturos.rendimento.capital_cents += kCents;
+      if (!comprometimentoAnosFuturos.rendimento.referencia) {
+        comprometimentoAnosFuturos.rendimento.referencia = refLabel;
+      }
+    } else if (cf.portaria_id) {
+      const pidCf = Number(cf.portaria_id);
+      if (!comprometimentoAnosFuturos.portarias[pidCf]) {
+        comprometimentoAnosFuturos.portarias[pidCf] = {
+          custeio_cents: 0,
+          capital_cents: 0,
+          referencia: refLabel,
+        };
+      }
+      comprometimentoAnosFuturos.portarias[pidCf].custeio_cents += cCents;
+      comprometimentoAnosFuturos.portarias[pidCf].capital_cents += kCents;
+    }
+  }
+  const comprometimentoAnosFuturosOut = {
+    portarias: Object.fromEntries(
+      Object.entries(comprometimentoAnosFuturos.portarias).map(([pidKey, v]) => [
+        pidKey,
+        {
+          custeio: centsToDecimal(v.custeio_cents),
+          capital: centsToDecimal(v.capital_cents),
+          referencia: v.referencia,
+        },
+      ])
+    ),
+    rendimento: {
+      custeio: centsToDecimal(comprometimentoAnosFuturos.rendimento.custeio_cents),
+      capital: centsToDecimal(comprometimentoAnosFuturos.rendimento.capital_cents),
+      referencia: comprometimentoAnosFuturos.rendimento.referencia,
+    },
+  };
+
   return {
     ok: true,
     escola_id: escolaId,
@@ -2913,6 +2974,7 @@ export async function carregarDadosCompletosPdafEscola(db, escolaId, exercicioRa
     rendimentos_natureza: resolvido.rendimentosNaturezaEfetiva,
     despesas: resolvido.despesasAno,
     recursos_proprios: resolvido.recursosPropriosAno,
+    comprometimento_anos_futuros: comprometimentoAnosFuturosOut,
     trimestres: resolvido.calculado.trimestres,
     fichas_emendas: resolvido.calculado.fichas_emendas,
     resumo: resolvido.calculado.resumo,
@@ -5395,6 +5457,7 @@ export function simularEValidarSaldosLancamentoPdaf({
   rendimentosPorAno = {},
   despesasExistentes = [],
   recursosPropriosHistoricos = [],
+  prestacoesHistoricas = [],
   ignorarDespesaIds = [],
   uex = { cnpj: "00.000.000/0001-00", nome_uex: "UEx" },
 }) {
@@ -5403,6 +5466,13 @@ export function simularEValidarSaldosLancamentoPdaf({
   const ignorarSet = new Set(
     (ignorarDespesaIds || []).map((x) => Number(x)).filter((x) => x > 0)
   );
+  const statusPrestMap = new Map();
+  for (const pr of prestacoesHistoricas || []) {
+    statusPrestMap.set(
+      `${Number(pr.exercicio)}_${Number(pr.trimestre)}`,
+      String(pr.status || "EM_ELABORACAO").toUpperCase().trim()
+    );
+  }
 
   // Agrupa o total solicitado neste lançamento por fonte (PORT_<id> ou RENDIMENTO)
   const fontesTocadas = new Map();
@@ -5485,6 +5555,8 @@ export function simularEValidarSaldosLancamentoPdaf({
     calculosPorAno.set(ano, resAno.calculado);
   }
 
+  const avisosImpactoFuturo = [];
+
   for (const infoFonte of fontesTocadas.values()) {
     const naturezasChecar = [];
     if (infoFonte.solicitadoCustCents > 0) {
@@ -5503,9 +5575,14 @@ export function simularEValidarSaldosLancamentoPdaf({
     }
 
     for (const natCheck of naturezasChecar) {
-      let minSaldoCents = Infinity;
-      let anoConflito = anoLanc;
-      let triConflito = triLanc;
+      let saldoNoProprioTriCents = 0;
+      let minSaldoBloqueadoFuturoCents = Infinity;
+      let anoBloqueadoConflito = anoLanc;
+      let triBloqueadoConflito = triLanc;
+
+      let minSaldoRascunhoFuturoCents = Infinity;
+      let anoRascunhoConflito = anoLanc;
+      let triRascunhoConflito = triLanc;
 
       for (let ano = anoLanc; ano <= anoMax; ano++) {
         const calcAno = calculosPorAno.get(ano);
@@ -5529,7 +5606,6 @@ export function simularEValidarSaldosLancamentoPdaf({
               (l) => Number(l.portaria_id) === Number(infoFonte.portariaId)
             );
             if (!linhaPort) {
-              // Portaria ainda não vigente neste trimestre
               if (ano === anoLanc && tri === triLanc) {
                 saldoNoTriCents = -natCheck.solicitadoCents;
               } else {
@@ -5543,36 +5619,62 @@ export function simularEValidarSaldosLancamentoPdaf({
             }
           }
 
-          if (saldoNoTriCents < minSaldoCents) {
-            minSaldoCents = saldoNoTriCents;
-            anoConflito = ano;
-            triConflito = tri;
+          if (ano === anoLanc && tri === triLanc) {
+            saldoNoProprioTriCents = saldoNoTriCents;
+          } else {
+            const stFut =
+              statusPrestMap.get(`${ano}_${tri}`) || "EM_ELABORACAO";
+            const ehFuturoEnviadoUniag = STATUS_BLOQUEADOS_ESCOLA.has(stFut);
+            if (ehFuturoEnviadoUniag) {
+              if (saldoNoTriCents < minSaldoBloqueadoFuturoCents) {
+                minSaldoBloqueadoFuturoCents = saldoNoTriCents;
+                anoBloqueadoConflito = ano;
+                triBloqueadoConflito = tri;
+              }
+            } else if (saldoNoTriCents < minSaldoRascunhoFuturoCents) {
+              minSaldoRascunhoFuturoCents = saldoNoTriCents;
+              anoRascunhoConflito = ano;
+              triRascunhoConflito = tri;
+            }
           }
         }
       }
 
-      if (minSaldoCents < 0) {
-        const excedenteCents = Math.abs(minSaldoCents);
+      // 1) Bloqueio estrito se faltar saldo NO PRÓPRIO TRIMESTRE da compra
+      //    ou se afetar trimestre futuro já enviado/sob custódia da UNIAG.
+      const estourouNoProprioTri = saldoNoProprioTriCents < 0;
+      const estourouEmFuturoEnviado = minSaldoBloqueadoFuturoCents < 0;
+
+      if (estourouNoProprioTri || estourouEmFuturoEnviado) {
+        const minEfetivoCents = estourouNoProprioTri
+          ? saldoNoProprioTriCents
+          : minSaldoBloqueadoFuturoCents;
+        const anoConflito = estourouNoProprioTri
+          ? anoLanc
+          : anoBloqueadoConflito;
+        const triConflito = estourouNoProprioTri
+          ? triLanc
+          : triBloqueadoConflito;
+        const retroativo = !estourouNoProprioTri;
+
+        const excedenteCents = Math.abs(minEfetivoCents);
         const disponivelRealCents = Math.max(
           0,
-          natCheck.solicitadoCents + minSaldoCents
+          natCheck.solicitadoCents + minEfetivoCents
         );
-        const retroativo =
-          anoConflito > anoLanc ||
-          (anoConflito === anoLanc && triConflito > triLanc);
 
         const valorSolicitado = centsToDecimal(natCheck.solicitadoCents);
         const saldoDisponivel = centsToDecimal(disponivelRealCents);
         const valorExcedente = centsToDecimal(excedenteCents);
 
         const message = retroativo
-          ? `Saldo insuficiente em ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}): parte do recurso já foi consumida no ${triConflito}º Trimestre/${anoConflito}, restando ${formatarMoedaBRBackend(
+          ? `Saldo insuficiente em ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}): parte do recurso já consta comprometida no ${triConflito}º Trimestre/${anoConflito} (enviado à UNIAG), restando ${formatarMoedaBRBackend(
               saldoDisponivel
             )} livres para o lançamento de ${formatarMoedaBRBackend(
               valorSolicitado
             )} (faltam ${formatarMoedaBRBackend(
               valorExcedente
-            )}). Rateie a diferença com outra Portaria/Fonte.`
+            )}).`
           : `Saldo insuficiente em ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}): disponível ${formatarMoedaBRBackend(
               saldoDisponivel
             )} para lançamento de ${formatarMoedaBRBackend(
@@ -5602,10 +5704,36 @@ export function simularEValidarSaldosLancamentoPdaf({
           },
         };
       }
+
+      // 2) Prioridade Cronológica: há saldo real na data/trimestre da compra, mas um rascunho
+      //    posterior (ainda EM_ELABORACAO / EM_DILIGENCIA) já usou essa portaria.
+      //    Não trava o passado real; registra aviso e o trimestre futuro ficará com erro de saldo até ajuste.
+      if (minSaldoRascunhoFuturoCents < 0) {
+        avisosImpactoFuturo.push({
+          fonte_key: infoFonte.key,
+          fonte_recurso: infoFonte.fonte,
+          portaria_id: infoFonte.portariaId,
+          numero_portaria: infoFonte.numeroPortaria,
+          fonte_label: infoFonte.fonteLabel,
+          natureza: natCheck.natureza,
+          exercicio_lancamento: anoLanc,
+          trimestre_lancamento: triLanc,
+          exercicio_conflito: anoRascunhoConflito,
+          trimestre_conflito: triRascunhoConflito,
+          saldo_projetado_futuro: centsToDecimal(minSaldoRascunhoFuturoCents),
+          message: `O lançamento no ${triLanc}º Trimestre/${anoLanc} foi confirmado com saldo real disponível, deixando ${infoFonte.fonteLabel} (${natCheck.naturezaLabel}) com saldo negativo (${formatarMoedaBRBackend(
+            centsToDecimal(minSaldoRascunhoFuturoCents)
+          )}) no rascunho do ${triRascunhoConflito}º Trimestre/${anoRascunhoConflito}. Revise a portaria vinculada às despesas daquele trimestre futuro antes de enviá-lo à UNIAG.`,
+        });
+      }
     }
   }
 
-  return { ok: true, violacao: null };
+  return {
+    ok: true,
+    violacao: null,
+    avisos_impacto_futuro: avisosImpactoFuturo,
+  };
 }
 
 async function validarSaldosPosLancamentoPdaf({
@@ -5617,7 +5745,7 @@ async function validarSaldosPosLancamentoPdaf({
   ignorarDespesaIds = [],
 }) {
   const anoInicial = Math.min(ANO_MARCO_ZERO_PDAF, parseExercicio(exercicioLancamento));
-  const [[portariasRows], [rendRows], [despesasRows], [rpRows]] = await Promise.all([
+  const [[portariasRows], [rendRows], [despesasRows], [rpRows], [prestRows]] = await Promise.all([
     db.query(
       `SELECT id, escola_id, exercicio, tipo, numero_portaria, titulo_portaria,
               DATE_FORMAT(data_portaria, '%Y-%m-%d') AS data_portaria,
@@ -5651,6 +5779,12 @@ async function validarSaldosPosLancamentoPdaf({
          FROM financeiro_pdaf_recursos_proprios
         WHERE escola_id = ? AND exercicio >= ?
         ORDER BY exercicio ASC, data_deposito ASC, id ASC`,
+      [escolaId, anoInicial]
+    ),
+    db.query(
+      `SELECT exercicio, trimestre, status
+         FROM financeiro_pdaf_prestacoes
+        WHERE escola_id = ? AND exercicio >= ?`,
       [escolaId, anoInicial]
     ),
   ]);
@@ -5725,6 +5859,7 @@ async function validarSaldosPosLancamentoPdaf({
     rendimentosPorAno,
     despesasExistentes,
     recursosPropriosHistoricos,
+    prestacoesHistoricas: prestRows || [],
     ignorarDespesaIds,
   });
 }
@@ -5981,6 +6116,7 @@ router.post("/pdaf/despesas", maybeMultipartDossie, async (req, res) => {
       trimestre,
       compra: compraGerada,
       documentos_ids: documentosIds,
+      avisos_impacto_futuro: validacaoSaldo.avisos_impacto_futuro || [],
       message:
         parcelasValidadas.length > 1
           ? `Compra ${compraGerada} rateada em ${parcelasValidadas.length} fontes registrada com sucesso no ${trimestre}º Trimestre/${ano}.`
@@ -6266,6 +6402,7 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       trimestre: novoTrimestre,
       compra: compraAtualizada,
       documentos_ids: documentosIds,
+      avisos_impacto_futuro: validacaoSaldo.avisos_impacto_futuro || [],
       message:
         parcelasValidadas.length > 1
           ? `Compra ${compraAtualizada} rateada em ${parcelasValidadas.length} fontes atualizada com sucesso no ${novoTrimestre}º Trimestre/${ano}.`
