@@ -3,6 +3,11 @@ import express from "express";
 import pool from "../db.js";
 import { resolverEtapaIdESerieOrdem } from "../services/onda1Fundacao2027Service.js";
 import { validarLimiteTurmasStandalone } from "../services/escolaHorariosSchemaService.js";
+import {
+  resolverPoliticaSecretariaEscola,
+  avaliarRegimeTurmaPorPolitica,
+} from "../services/politicaSecretariaService.js";
+import { reconciliarCargasEModulacaoAnuais } from "../utils/reconciliarCargasAnuaisHelper.js";
 
 const router = express.Router();
 
@@ -185,6 +190,24 @@ router.get("/", verificarEscola, async (req, res) => {
 
 /**
  * ================================
+ * CONSULTAR POLÍTICA DE REGIME POR ANO LETIVO
+ * GET /api/turmas/politica?ano=2027
+ * ================================
+ */
+router.get("/politica", verificarEscola, async (req, res) => {
+  try {
+    const { escola_id } = req.user;
+    const ano = req.query.ano || new Date().getFullYear();
+    const politica = await resolverPoliticaSecretariaEscola(pool, escola_id, ano);
+    return res.status(200).json({ ok: true, politica });
+  } catch (err) {
+    console.error("Erro ao consultar política de turmas:", err);
+    return res.status(500).json({ ok: false, error: "Não foi possível consultar a política de regime." });
+  }
+});
+
+/**
+ * ================================
  * CRIAR TURMA (vinculada Ã  escola)
  * POST /api/turmas
  * ================================
@@ -204,7 +227,17 @@ router.post("/", verificarEscola, async (req, res) => {
       });
     }
 
-    const regimeValido = ['anual', 'semestral'].includes(regime) ? regime : 'anual';
+    const regimeSolicitado = ['anual', 'semestral'].includes(String(regime || '').toLowerCase())
+      ? String(regime).toLowerCase()
+      : 'anual';
+    const politica = await resolverPoliticaSecretariaEscola(pool, escola_id, ano);
+    const avalRegime = avaliarRegimeTurmaPorPolitica({
+      politica,
+      turmaInput: { etapa, serie, nome },
+      regimeSolicitado,
+    });
+    const regimeValido = avalRegime.regime_efetivo;
+
     const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
       pool,
       escola_id,
@@ -215,7 +248,14 @@ router.post("/", verificarEscola, async (req, res) => {
       "INSERT INTO turmas (nome, etapa, etapa_id, ano, serie, serie_ordem, turno, regime, escola_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       [nome, etapa, etapaIdCanon, ano, serie, serieOrdemCanon, turno, regimeValido, escola_id]
     );
-    return res.status(201).json({ id: result.insertId, etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon });
+    return res.status(201).json({
+      id: result.insertId,
+      etapa_id: etapaIdCanon,
+      serie_ordem: serieOrdemCanon,
+      regime: regimeValido,
+      regime_ajustado_por_politica: avalRegime.ajustado_por_politica,
+      motivo_politica: avalRegime.motivo_politica,
+    });
   } catch (err) {
     console.error("Erro ao criar turma:", err);
     return res.status(500).json({ error: "Não foi possível criar a turma" });
@@ -269,9 +309,20 @@ router.post("/lote", verificarEscola, async (req, res) => {
     return res.status(400).json({ ok: false, error: planoLote.error });
   }
 
-  const conn = await pool.getConnection();
+  let conn = null;
+  let inTransaction = false;
   try {
+    conn = await pool.getConnection();
+    const politica = await resolverPoliticaSecretariaEscola(conn, escola_id, anoLimpo);
+    const avalRegime = avaliarRegimeTurmaPorPolitica({
+      politica,
+      turmaInput: { etapa: etapaLimpa, serie: serieLimpa, nome: planoLote.nomes[0] },
+      regimeSolicitado: regimeValido,
+    });
+    const regimeEfetivoLote = avalRegime.regime_efetivo;
+
     await conn.beginTransaction();
+    inTransaction = true;
 
     // Consulta turmas já existentes na escola no mesmo ano letivo e turno
     const [existentesRows] = await conn.query(
@@ -296,6 +347,7 @@ router.post("/lote", verificarEscola, async (req, res) => {
       );
       if (!checkPorteLote.ok) {
         await conn.rollback();
+        inTransaction = false;
         return res.status(checkPorteLote.status || 402).json({
           ok: false,
           code: checkPorteLote.code,
@@ -332,15 +384,16 @@ router.post("/lote", verificarEscola, async (req, res) => {
           serieLimpa,
           serieOrdemCanon,
           turnoLimpo,
-          regimeValido,
+          regimeEfetivoLote,
           escola_id,
         ]
       );
-      criadas.push({ id: ins.insertId, nome: nomeTurma });
+      criadas.push({ id: ins.insertId, nome: nomeTurma, regime: regimeEfetivoLote });
       mapaExistentes.set(chave, { id: ins.insertId, nome: nomeTurma });
     }
 
     await conn.commit();
+    inTransaction = false;
 
     if (criadas.length === 0) {
       return res.status(409).json({
@@ -365,18 +418,25 @@ router.post("/lote", verificarEscola, async (req, res) => {
       totalIgnoradas: ignoradas.length,
       etapa_id: etapaIdCanon,
       serie_ordem: serieOrdemCanon,
+      regime: regimeEfetivoLote,
+      regime_ajustado_por_politica: avalRegime.ajustado_por_politica,
+      motivo_politica: avalRegime.motivo_politica,
       criadas,
       ignoradas,
     });
   } catch (err) {
-    await conn.rollback().catch(() => {});
+    if (conn && inTransaction) {
+      await conn.rollback().catch(() => {});
+    }
     console.error("Erro ao criar turmas em lote:", err);
     return res.status(500).json({
       ok: false,
       error: "Não foi possível criar o lote de turmas. Nenhuma alteração parcial foi gravada.",
     });
   } finally {
-    conn.release();
+    if (conn) {
+      conn.release();
+    }
   }
 });
 
@@ -392,25 +452,85 @@ router.post("/lote", verificarEscola, async (req, res) => {
  * ================================
  */
 router.put("/:id", verificarEscola, async (req, res) => {
+  let conn = null;
+  let inTransaction = false;
   try {
     const { id } = req.params;
     const { nome, etapa, etapa_id = null, ano, serie, turno, regime } = req.body;
     const { escola_id } = req.user;
-    const regimeValido = ['anual', 'semestral'].includes(regime) ? regime : 'anual';
+
+    conn = await pool.getConnection();
+    const [[turmaAnterior]] = await conn.query(
+      "SELECT id, COALESCE(regime, 'anual') AS regime FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1",
+      [id, escola_id]
+    );
+    if (!turmaAnterior) {
+      return res.status(404).json({ error: "Turma não encontrada ou não pertence à sua escola" });
+    }
+
+    const regimeSolicitado = ['anual', 'semestral'].includes(String(regime || '').toLowerCase())
+      ? String(regime).toLowerCase()
+      : 'anual';
+    const politica = await resolverPoliticaSecretariaEscola(conn, escola_id, ano);
+    const avalRegime = avaliarRegimeTurmaPorPolitica({
+      politica,
+      turmaInput: { etapa, serie, nome },
+      regimeSolicitado,
+    });
+    const regimeValido = avalRegime.regime_efetivo;
+
     const { etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon } = await resolverEtapaIdESerieOrdem(
-      pool,
+      conn,
       escola_id,
       { etapa, etapa_id, serie, nome }
     );
 
-    const [result] = await pool.query(
+    await conn.beginTransaction();
+    inTransaction = true;
+
+    await conn.query(
       "UPDATE turmas SET nome=?, etapa=?, etapa_id=?, ano=?, serie=?, serie_ordem=?, turno=?, regime=? WHERE id=? AND escola_id=?",
       [nome, etapa, etapaIdCanon, ano, serie, serieOrdemCanon, turno, regimeValido, id, escola_id]
     );
 
-    if (result.affectedRows === 0) {
-      return res.status(404).json({ error: "Turma nÃ£o encontrada ou nÃ£o pertence Ã  sua escola" });
+    // Se a turma transitou de semestral -> anual, unifica componentes exclusivos do 2º semestre no 1º semestre
+    let cargasUnificadasSem2 = 0;
+    if (String(turmaAnterior.regime).toLowerCase() === "semestral" && regimeValido === "anual") {
+      const [sem2Rows] = await conn.query(
+        "SELECT disciplina_id, carga FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND semestre = 2",
+        [escola_id, id]
+      );
+      if ((sem2Rows || []).length > 0) {
+        const [sem1Rows] = await conn.query(
+          "SELECT disciplina_id FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND (semestre IN (0, 1) OR semestre IS NULL)",
+          [escola_id, id]
+        );
+        const setSem1 = new Set((sem1Rows || []).map((r) => Number(r.disciplina_id)));
+        const paraInserir = [];
+        for (const r2 of sem2Rows) {
+          const did = Number(r2.disciplina_id);
+          if (did && !setSem1.has(did)) {
+            setSem1.add(did);
+            paraInserir.push([escola_id, Number(id), did, 1, Math.max(1, Number(r2.carga) || 1)]);
+          }
+        }
+        if (paraInserir.length > 0) {
+          await conn.query(
+            "INSERT INTO turma_cargas (escola_id, turma_id, disciplina_id, semestre, carga) VALUES ?",
+            [paraInserir]
+          );
+          cargasUnificadasSem2 = paraInserir.length;
+        }
+        await conn.query(
+          "DELETE FROM turma_cargas WHERE escola_id = ? AND turma_id = ? AND semestre = 2",
+          [escola_id, id]
+        );
+      }
+      await reconciliarCargasEModulacaoAnuais(conn, escola_id, { force: true });
     }
+
+    await conn.commit();
+    inTransaction = false;
 
     // Sincroniza rótulo de turma/turno em planos_avaliacao vinculados por chave canônica turma_id
     await pool
@@ -420,10 +540,25 @@ router.put("/:id", verificarEscola, async (req, res) => {
       )
       .catch(() => {});
 
-    return res.status(200).json({ message: "Turma atualizada com sucesso", etapa_id: etapaIdCanon, serie_ordem: serieOrdemCanon });
+    return res.status(200).json({
+      message: "Turma atualizada com sucesso",
+      etapa_id: etapaIdCanon,
+      serie_ordem: serieOrdemCanon,
+      regime: regimeValido,
+      regime_ajustado_por_politica: avalRegime.ajustado_por_politica,
+      motivo_politica: avalRegime.motivo_politica,
+      cargas_unificadas_de_semestre2: cargasUnificadasSem2,
+    });
   } catch (err) {
+    if (conn && inTransaction) {
+      await conn.rollback().catch(() => {});
+    }
     console.error("Erro ao atualizar turma:", err);
-    return res.status(500).json({ error: "NÃ£o foi possÃ­vel atualizar a turma" });
+    return res.status(500).json({ error: "Não foi possível atualizar a turma" });
+  } finally {
+    if (conn) {
+      conn.release();
+    }
   }
 });
 

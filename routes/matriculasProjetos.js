@@ -17,6 +17,10 @@
 
 import { Router } from "express";
 import pool from "../db.js";
+import {
+  resolverPoliticaSecretariaEscola,
+  classificarModalidadeEEtapa,
+} from "../services/politicaSecretariaService.js";
 
 const router = Router();
 
@@ -285,20 +289,32 @@ export async function ensureMatriculasProjetosSchema() {
         });
       }
 
-      // Coluna `ativo_mobile` em `em_projetos` (botão pill ON/OFF individual de cada projeto)
+      // Colunas `ativo_mobile` e `regime_oferta` em `em_projetos`
       const [colsProj] = await pool.query(
         `SELECT COLUMN_NAME
            FROM INFORMATION_SCHEMA.COLUMNS
           WHERE TABLE_SCHEMA = DATABASE()
             AND TABLE_NAME = 'em_projetos'
-            AND COLUMN_NAME = 'ativo_mobile'`
+            AND COLUMN_NAME IN ('ativo_mobile', 'regime_oferta')`
       );
-      if (!colsProj || colsProj.length === 0) {
+      const colsProjSet = new Set(
+        (colsProj || []).map((c) => String(c.COLUMN_NAME).toLowerCase())
+      );
+      if (!colsProjSet.has("ativo_mobile")) {
         await pool.query(
           `ALTER TABLE em_projetos ADD COLUMN ativo_mobile TINYINT(1) NOT NULL DEFAULT 1 AFTER inscricao_aberta`
         ).catch((e) => {
           if (!String(e.message || "").includes("Duplicate")) {
             console.warn("[matriculasProjetos] Aviso ao adicionar em_projetos.ativo_mobile:", e.message);
+          }
+        });
+      }
+      if (!colsProjSet.has("regime_oferta")) {
+        await pool.query(
+          `ALTER TABLE em_projetos ADD COLUMN regime_oferta VARCHAR(16) NULL DEFAULT NULL AFTER semestre`
+        ).catch((e) => {
+          if (!String(e.message || "").includes("Duplicate")) {
+            console.warn("[matriculasProjetos] Aviso ao adicionar em_projetos.regime_oferta:", e.message);
           }
         });
       }
@@ -332,6 +348,24 @@ export async function ensureMatriculasProjetosSchema() {
           INDEX idx_em_eixos_escola_ordem (escola_id, ativo, ordem)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
       `);
+
+      // Coluna `regime_oferta` ('ANUAL' | 'SEMESTRAL' | NULL=herda política da escola/ano) em `em_eixos`
+      const [colsEixos] = await pool.query(
+        `SELECT COLUMN_NAME
+           FROM INFORMATION_SCHEMA.COLUMNS
+          WHERE TABLE_SCHEMA = DATABASE()
+            AND TABLE_NAME = 'em_eixos'
+            AND COLUMN_NAME = 'regime_oferta'`
+      );
+      if (!colsEixos || colsEixos.length === 0) {
+        await pool.query(
+          `ALTER TABLE em_eixos ADD COLUMN regime_oferta VARCHAR(16) NULL DEFAULT NULL AFTER agrupamento_tipo`
+        ).catch((e) => {
+          if (!String(e.message || "").includes("Duplicate")) {
+            console.warn("[matriculasProjetos] Aviso ao adicionar em_eixos.regime_oferta:", e.message);
+          }
+        });
+      }
 
       // Alinha nomenclatura padrão do 6º eixo ("Outros projetos") nas escolas já semeadas,
       // preservando qualquer personalização manual posterior feita pela direção.
@@ -466,18 +500,97 @@ function gerarAbreviaturaPadrao(nome, abrevPrefix = "PROJ") {
 }
 
 async function comTransacao(fn) {
-  const conn = await pool.getConnection();
+  let conn = null;
+  let inTransaction = false;
   try {
+    conn = await pool.getConnection();
     await conn.beginTransaction();
+    inTransaction = true;
     const out = await fn(conn);
     await conn.commit();
+    inTransaction = false;
     return out;
   } catch (err) {
-    await conn.rollback();
+    if (conn && inTransaction) {
+      try {
+        await conn.rollback();
+      } catch {
+        // rollback silencioso
+      }
+    }
     throw err;
   } finally {
-    conn.release();
+    if (conn) {
+      conn.release();
+    }
   }
+}
+
+/**
+ * Resolve a política de regime de oferta ('ANUAL' | 'SEMESTRAL') dos Eixos/Projetos
+ * por `(escola_id, ano_letivo)`, preservando autonomia de escolas particulares e EJA.
+ */
+export async function resolverContextoRegimeProjetos(
+  escola_id,
+  ano_letivo = anoLetivoPadrao(),
+  executor = pool
+) {
+  const anoNum = toInt(ano_letivo, anoLetivoPadrao());
+  const politica = await resolverPoliticaSecretariaEscola(executor, escola_id, anoNum);
+
+  const turnosComEjaOuSemestralSet = new Set();
+  const turnosComEmAnualSet = new Set();
+
+  if (executor && typeof executor.query === "function" && Number(escola_id) > 0) {
+    try {
+      const [turmasAno] = await executor.query(
+        `SELECT nome, nome_oficial, etapa, serie, serie_ordem, turno, COALESCE(regime, 'anual') AS regime
+           FROM turmas
+          WHERE escola_id = ? AND CAST(ano AS UNSIGNED) = ?`,
+        [Number(escola_id), anoNum]
+      );
+      for (const t of turmasAno || []) {
+        const tk = String(t.turno || "").trim().toLowerCase();
+        const cl = classificarModalidadeEEtapa(t);
+        const reg = String(t.regime || "anual").trim().toLowerCase();
+        if (cl.isEja || cl.isTecnicoModularSemestral || reg === "semestral") {
+          if (tk) turnosComEjaOuSemestralSet.add(tk);
+        } else if (cl.isEnsinoMedioRegular && reg === "anual") {
+          if (tk) turnosComEmAnualSet.add(tk);
+        }
+      }
+    } catch {
+      // ignora em ambiente sem tabela turmas populada
+    }
+  }
+
+  return {
+    escola_id: Number(escola_id),
+    ano_letivo: anoNum,
+    tipo_rede: politica.tipo_rede,
+    regime_oferta: politica.em_projetos.regime_oferta, // 'ANUAL' | 'SEMESTRAL'
+    forcar_anual_em_regular: Boolean(politica.em_regular.forcar_anual),
+    permite_eja_semestral: true,
+    turnos_com_eja_ou_semestral: Array.from(turnosComEjaOuSemestralSet),
+    turnos_com_em_anual: Array.from(turnosComEmAnualSet),
+    fundamento_legal: politica.em_regular.fundamento_legal || null,
+  };
+}
+
+function adaptarTextoPadraoAoRegime(texto = "", regimeOferta = "SEMESTRAL") {
+  if (!texto || String(regimeOferta).toUpperCase() !== "ANUAL") return texto;
+  return String(texto)
+    .replace(/\boficinas semestrais\b/gi, (m) =>
+      m[0] === "O" ? "Oficinas anuais" : "oficinas anuais"
+    )
+    .replace(/\bprojetos práticos semestrais\b/gi, (m) =>
+      m[0] === "P" ? "Projetos práticos anuais" : "projetos práticos anuais"
+    )
+    .replace(/\boficina temática semestral\b/gi, "Oficina Temática Anual")
+    .replace(/\bprojeto temático semestral\b/gi, "Projeto Temático Anual")
+    .replace(/\beixo de oferta semestral\b/gi, (m) =>
+      m[0] === "E" ? "Eixo de oferta anual" : "eixo de oferta anual"
+    );
 }
 
 /**
@@ -566,11 +679,40 @@ function podeGerenciarEixos(user) {
   return Boolean(user?.is_super_admin || PERFIS_GESTAO.has(perfil));
 }
 
-function formatarEixoRow(row) {
+function formatarEixoRow(row, { regimeOferta = "SEMESTRAL" } = {}) {
   const padraoRef = CATEGORIAS_EM[row.codigo] || null;
   const cardIdMobile =
     MAPA_CARD_ID_PADRAO[row.codigo] ||
     String(row.codigo || "projeto").toLowerCase();
+
+  const regRow = String(row.regime_oferta || "").trim().toUpperCase();
+  const regimeEfetivo =
+    regRow === "ANUAL" || regRow === "SEMESTRAL"
+      ? regRow
+      : String(regimeOferta || "SEMESTRAL").toUpperCase() === "ANUAL"
+      ? "ANUAL"
+      : "SEMESTRAL";
+
+  const ehPadrao = Number(row.padrao_sistema ?? (padraoRef ? 1 : 0)) === 1;
+  const subtituloBruto = row.subtitulo || padraoRef?.subtitulo || "";
+  const descricaoBruta =
+    row.descricao_curta || row.subtitulo || padraoRef?.descricao_curta || "";
+
+  const subtituloEhSeedOriginal =
+    ehPadrao && (!row.subtitulo || row.subtitulo === padraoRef?.subtitulo);
+  const descricaoEhSeedOriginal =
+    ehPadrao &&
+    (!row.descricao_curta || row.descricao_curta === padraoRef?.descricao_curta);
+
+  const subtituloFinal = subtituloEhSeedOriginal
+    ? adaptarTextoPadraoAoRegime(subtituloBruto, regimeEfetivo)
+    : subtituloBruto;
+  const descricaoFinal = descricaoEhSeedOriginal
+    ? adaptarTextoPadraoAoRegime(descricaoBruta, regimeEfetivo)
+    : descricaoBruta;
+
+  const sufixoExemplo =
+    regimeEfetivo === "ANUAL" ? "Oficina Temática Anual" : "Oficina Temática Semestral";
 
   return {
     id: row.id || null,
@@ -580,12 +722,9 @@ function formatarEixoRow(row) {
     label_mobile:
       row.label_mobile || row.sigla || padraoRef?.label_mobile || row.codigo,
     titulo: row.titulo || padraoRef?.titulo || row.codigo,
-    subtitulo: row.subtitulo || padraoRef?.subtitulo || "",
-    descricao_curta:
-      row.descricao_curta ||
-      row.subtitulo ||
-      padraoRef?.descricao_curta ||
-      "",
+    subtitulo: subtituloFinal,
+    descricao_curta: descricaoFinal,
+    regime_oferta: regimeEfetivo,
     cor_tema: CORES_TEMA_VALIDAS.has(row.cor_tema)
       ? row.cor_tema
       : padraoRef?.cor_tema || "indigo",
@@ -604,9 +743,9 @@ function formatarEixoRow(row) {
     exemplo_nome:
       row.exemplo_nome ||
       padraoRef?.exemplo_nome ||
-      `${row.sigla || "Projeto"} — Oficina Temática Semestral`,
+      `${row.sigla || "Projeto"} — ${sufixoExemplo}`,
     ativo: Number(row.ativo ?? 1) === 1,
-    padrao_sistema: Number(row.padrao_sistema ?? (padraoRef ? 1 : 0)) === 1,
+    padrao_sistema: ehPadrao,
     ordem: Number(row.ordem ?? padraoRef?.ordem ?? 50),
   };
 }
@@ -614,10 +753,24 @@ function formatarEixoRow(row) {
 /**
  * Garante o seed inicial idempotente dos 6 eixos base na escola (preservando
  * integralmente ativações/desativações e edições já salvas) e retorna a lista
- * ordenada de todos os Eixos de Oferta Semestral da escola (padrão + criados pela Direção).
+ * ordenada de todos os Eixos Curriculares da escola (padrão + criados pela Direção).
  */
-export async function obterEixosEscola(escola_id, executor = pool) {
+export async function obterEixosEscola(
+  escola_id,
+  executor = pool,
+  { anoLetivo = null, regimeOferta = null } = {}
+) {
   await ensureMatriculasProjetosSchema();
+
+  let regimeResolvido = regimeOferta;
+  if (!regimeResolvido) {
+    const ctx = await resolverContextoRegimeProjetos(
+      escola_id,
+      anoLetivo || anoLetivoPadrao(),
+      executor
+    );
+    regimeResolvido = ctx.regime_oferta;
+  }
 
   const valoresSeed = EIXOS_PADRAO_SISTEMA.map((e) => [
     Number(escola_id),
@@ -657,11 +810,15 @@ export async function obterEixosEscola(escola_id, executor = pool) {
     [Number(escola_id)]
   );
 
-  return rows.map(formatarEixoRow);
+  return rows.map((r) => formatarEixoRow(r, { regimeOferta: regimeResolvido }));
 }
 
-export async function obterMapaEixosEscola(escola_id, executor = pool) {
-  const lista = await obterEixosEscola(escola_id, executor);
+export async function obterMapaEixosEscola(
+  escola_id,
+  executor = pool,
+  opcoes = {}
+) {
+  const lista = await obterEixosEscola(escola_id, executor, opcoes);
   return new Map(lista.map((e) => [e.codigo, e]));
 }
 
@@ -697,10 +854,22 @@ async function gerarCodigoEixoUnico(conn, escola_id, textoBase) {
 /**
  * Hidrata uma lista de projetos com suas turmas (`agrupamentos`) e contadores de vagas.
  */
-async function hidratarProjetosComTurmas(escola_id, projetosRows, executor = pool, eixosMapPreloaded = null) {
+async function hidratarProjetosComTurmas(
+  escola_id,
+  projetosRows,
+  executor = pool,
+  eixosMapPreloaded = null,
+  regimeOfertaEscola = "SEMESTRAL"
+) {
   if (!projetosRows || projetosRows.length === 0) return [];
 
-  const eixosMap = eixosMapPreloaded || (await obterMapaEixosEscola(escola_id, executor));
+  const anoRef = Number(projetosRows[0]?.ano_letivo || anoLetivoPadrao());
+  const eixosMap =
+    eixosMapPreloaded ||
+    (await obterMapaEixosEscola(escola_id, executor, {
+      anoLetivo: anoRef,
+      regimeOferta: regimeOfertaEscola,
+    }));
   const projetoIds = projetosRows.map((p) => p.id);
 
   const [turmasRows] = await executor.query(
@@ -787,11 +956,24 @@ async function hidratarProjetosComTurmas(escola_id, projetosRows, executor = poo
         ? true
         : Number(p.ativo_mobile) === 1;
 
+    const semNum = Number(p.semestre);
+    const regExpl = String(p.regime_oferta || "").trim().toUpperCase();
+    const regimeOfertaProj =
+      semNum === 0 || regExpl === "ANUAL"
+        ? "ANUAL"
+        : regExpl === "SEMESTRAL" || semNum === 2
+        ? "SEMESTRAL"
+        : String(regimeOfertaEscola || "SEMESTRAL").toUpperCase() === "ANUAL"
+        ? "ANUAL"
+        : "SEMESTRAL";
+
     return {
       id: p.id,
       escola_id: p.escola_id,
       ano_letivo: Number(p.ano_letivo),
-      semestre: Number(p.semestre),
+      semestre: semNum,
+      regime_oferta: regimeOfertaProj,
+      eh_anual: regimeOfertaProj === "ANUAL",
       categoria: p.categoria,
       categoria_info: catInfo,
       eixo_ativo: Boolean(catInfo?.ativo !== false),
@@ -842,17 +1024,33 @@ router.get("/", async (req, res) => {
         : null;
     const busca = String(req.query.q || "").trim().toLowerCase();
 
-    const eixosLista = await obterEixosEscola(escola_id);
+    const ctxRegime = await resolverContextoRegimeProjetos(escola_id, anoLetivo);
+    const eixosLista = await obterEixosEscola(escola_id, pool, {
+      anoLetivo,
+      regimeOferta: ctxRegime.regime_oferta,
+    });
     const eixosMap = new Map(eixosLista.map((e) => [e.codigo, e]));
 
-    // Busca todos os projetos do ano (e semestre/turno se filtrados) para calcular
-    // o resumo fiel dos cards de Eixos do topo mesmo quando 1 card específico está filtrado.
     const whereBase = ["p.escola_id = ?", "p.ano_letivo = ?"];
     const paramsBase = [escola_id, anoLetivo];
 
     if (semestreFiltro !== null && [0, 1, 2].includes(semestreFiltro)) {
-      whereBase.push("p.semestre = ?");
-      paramsBase.push(semestreFiltro);
+      if (semestreFiltro === 0) {
+        if (ctxRegime.regime_oferta === "ANUAL") {
+          whereBase.push(
+            "(p.semestre = 0 OR UPPER(COALESCE(p.regime_oferta, '')) = 'ANUAL' OR (p.regime_oferta IS NULL AND p.semestre = 1))"
+          );
+        } else {
+          whereBase.push("(p.semestre = 0 OR UPPER(COALESCE(p.regime_oferta, '')) = 'ANUAL')");
+        }
+      } else {
+        whereBase.push(
+          `(p.semestre = ? OR p.semestre = 0 OR UPPER(COALESCE(p.regime_oferta, '')) = 'ANUAL'${
+            ctxRegime.regime_oferta === "ANUAL" ? " OR (p.regime_oferta IS NULL AND p.semestre = 1)" : ""
+          })`
+        );
+        paramsBase.push(semestreFiltro);
+      }
     }
     if (turnoFiltro) {
       whereBase.push("p.turno = ?");
@@ -871,7 +1069,8 @@ router.get("/", async (req, res) => {
       escola_id,
       todosProjetosRows,
       pool,
-      eixosMap
+      eixosMap,
+      ctxRegime.regime_oferta
     );
 
     // Monta estatísticas por categoria/eixo para todos os cards do topo
@@ -941,6 +1140,8 @@ router.get("/", async (req, res) => {
     return res.json({
       ok: true,
       ano_letivo: anoLetivo,
+      regime_oferta: ctxRegime.regime_oferta,
+      politica_oferta: ctxRegime,
       permissoes: {
         pode_gerenciar_eixos: podeGestao,
         pode_alternar_ativo: podeGestao,
@@ -958,15 +1159,24 @@ router.get("/", async (req, res) => {
 // Importante: rotas `/eixos` declaradas ANTES de `/:id`
 // ===========================================================================
 
-// POST /api/matriculas/projetos/eixos — Cria um novo Eixo de Oferta Semestral
+// POST /api/matriculas/projetos/eixos — Cria um novo Eixo de Oferta (Anual ou Semestral conforme política)
 router.post("/eixos", exigirGestao, async (req, res) => {
   try {
     const { escola_id, id: usuarioId } = req.user;
     const body = req.body || {};
 
+    const anoRef = toInt(body.ano_letivo, anoLetivoPadrao());
+    const ctxRegime = await resolverContextoRegimeProjetos(escola_id, anoRef);
+    const regimeOfertaReq = String(body.regime_oferta || "").trim().toUpperCase();
+    const regimeOfertaEixo =
+      regimeOfertaReq === "ANUAL" || regimeOfertaReq === "SEMESTRAL"
+        ? regimeOfertaReq
+        : null;
+    const regimeEfetivoTexto = regimeOfertaEixo || ctxRegime.regime_oferta;
+
     const titulo = String(body.titulo || "").trim();
     if (!titulo) {
-      throw falha(400, "Informe o título do novo Eixo de Oferta Semestral.");
+      throw falha(400, "Informe o título do novo Eixo Curricular.");
     }
     if (titulo.length > 120) {
       throw falha(400, "O título do eixo deve ter no máximo 120 caracteres.");
@@ -986,9 +1196,14 @@ router.post("/eixos", exigirGestao, async (req, res) => {
       .toUpperCase()
       .slice(0, 20);
 
+    const subtituloPadrao =
+      regimeEfetivoTexto === "ANUAL"
+        ? "Eixo de oferta anual instituído pela unidade escolar"
+        : "Eixo de oferta semestral instituído pela unidade escolar";
+
     const subtitulo = body.subtitulo
       ? String(body.subtitulo).trim().slice(0, 180)
-      : "Eixo de oferta semestral instituído pela unidade escolar";
+      : subtituloPadrao;
 
     const descricaoCurta = body.descricao_curta
       ? String(body.descricao_curta).trim().slice(0, 260)
@@ -1043,9 +1258,9 @@ router.post("/eixos", exigirGestao, async (req, res) => {
       const [ins] = await conn.query(
         `INSERT INTO em_eixos
            (escola_id, codigo, sigla, label_mobile, titulo, subtitulo, descricao_curta,
-            cor_tema, icone_emoji, icone_mobile, disciplina_tipo, agrupamento_tipo,
+            cor_tema, icone_emoji, icone_mobile, disciplina_tipo, agrupamento_tipo, regime_oferta,
             abrev_prefix, carga_sugerida, exemplo_nome, ativo, padrao_sistema, ordem, criado_por)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
         [
           escola_id,
           codigo,
@@ -1059,6 +1274,7 @@ router.post("/eixos", exigirGestao, async (req, res) => {
           iconeMobile,
           disciplinaTipo,
           agrupamentoTipo,
+          regimeOfertaEixo,
           abrevPrefix,
           cargaSugerida,
           exemploNome,
@@ -1072,7 +1288,7 @@ router.post("/eixos", exigirGestao, async (req, res) => {
         `SELECT * FROM em_eixos WHERE id = ? AND escola_id = ? LIMIT 1`,
         [ins.insertId, escola_id]
       );
-      return formatarEixoRow(criado);
+      return formatarEixoRow(criado, { regimeOferta: regimeEfetivoTexto });
     });
 
     return res.status(201).json({
@@ -1157,11 +1373,18 @@ router.put("/eixos/:codigo", exigirGestao, async (req, res) => {
             : 0
           : Number(atual.ativo);
 
+      const regimeOfertaUpd =
+        body.regime_oferta !== undefined
+          ? ["ANUAL", "SEMESTRAL"].includes(String(body.regime_oferta || "").toUpperCase())
+            ? String(body.regime_oferta).toUpperCase()
+            : null
+          : atual.regime_oferta ?? null;
+
       await conn.query(
         `UPDATE em_eixos
             SET sigla = ?, label_mobile = ?, titulo = ?, subtitulo = ?,
                 descricao_curta = ?, cor_tema = ?, icone_emoji = ?,
-                icone_mobile = ?, carga_sugerida = ?, ativo = ?
+                icone_mobile = ?, carga_sugerida = ?, regime_oferta = ?, ativo = ?
           WHERE id = ? AND escola_id = ?`,
         [
           sigla,
@@ -1173,6 +1396,7 @@ router.put("/eixos/:codigo", exigirGestao, async (req, res) => {
           iconeEmoji,
           iconeMobile,
           cargaSugerida,
+          regimeOfertaUpd,
           ativo,
           atual.id,
           escola_id,
@@ -1295,7 +1519,16 @@ router.post("/", exigirGestao, async (req, res) => {
     const { escola_id, id: usuarioId } = req.user;
     const body = req.body || {};
 
-    const eixosMap = await obterMapaEixosEscola(escola_id);
+    const anoLetivo = toInt(body.ano_letivo, anoLetivoPadrao());
+    if (!anoLetivo || anoLetivo < 2020 || anoLetivo > 2100) {
+      throw falha(400, "Ano letivo inválido.");
+    }
+
+    const ctxRegime = await resolverContextoRegimeProjetos(escola_id, anoLetivo);
+    const eixosMap = await obterMapaEixosEscola(escola_id, pool, {
+      anoLetivo,
+      regimeOferta: ctxRegime.regime_oferta,
+    });
     const categoria = String(body.categoria || "").toUpperCase().trim();
     const catInfo = eixosMap.get(categoria) || CATEGORIAS_EM[categoria];
     if (!catInfo) {
@@ -1309,14 +1542,27 @@ router.post("/", exigirGestao, async (req, res) => {
     const turno = normTurno(body.turno);
     if (!turno) throw falha(400, `Selecione um turno válido (${TURNOS_VALIDOS.join(", ")}).`);
 
-    const anoLetivo = toInt(body.ano_letivo, anoLetivoPadrao());
-    if (!anoLetivo || anoLetivo < 2020 || anoLetivo > 2100) {
-      throw falha(400, "Ano letivo inválido.");
+    const regReq = String(body.regime_oferta || "").trim().toUpperCase();
+    const ehOfertaEja =
+      classificarModalidadeEEtapa({ nome }).isEja ||
+      ctxRegime.turnos_com_eja_ou_semestral.includes(turno.toLowerCase());
+
+    const semestrePadraoPolitica = ctxRegime.regime_oferta === "ANUAL" && !ehOfertaEja ? 0 : 1;
+    let semestre = toInt(body.semestre, semestrePadraoPolitica);
+    if (![0, 1, 2].includes(semestre)) {
+      throw falha(400, "Semestre inválido (use 0 para Anual, 1 para 1º Semestre/Anual ou 2 para 2º Semestre).");
     }
 
-    const semestre = toInt(body.semestre, 1);
-    if (![0, 1, 2].includes(semestre)) {
-      throw falha(400, "Semestre inválido (use 1 para 1º Semestre, 2 para 2º Semestre ou 0 para Anual).");
+    let regimeOfertaFinal =
+      semestre === 0 || regReq === "ANUAL"
+        ? "ANUAL"
+        : regReq === "SEMESTRAL" || semestre === 2
+        ? "SEMESTRAL"
+        : ctxRegime.regime_oferta;
+
+    if (ctxRegime.forcar_anual_em_regular && !ehOfertaEja && regReq !== "SEMESTRAL") {
+      regimeOfertaFinal = "ANUAL";
+      if (semestre === 2) semestre = 1;
     }
 
     const qtdTurmas = toInt(body.qtd_turmas, 1);
@@ -1360,14 +1606,15 @@ router.post("/", exigirGestao, async (req, res) => {
       // 2. Insere o registro mestre em `em_projetos`
       const [insProj] = await conn.query(
         `INSERT INTO em_projetos
-           (escola_id, ano_letivo, semestre, categoria, nome, abreviatura, sinopse,
+           (escola_id, ano_letivo, semestre, regime_oferta, categoria, nome, abreviatura, sinopse,
             professor_idealizador, turno, series_json, carga_semanal, disciplina_id,
             qtd_turmas_planejadas, vagas_por_turma, inscricao_aberta, ativo_mobile, status, criado_por)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ABERTO', ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ABERTO', ?)`,
         [
           escola_id,
           anoLetivo,
           semestre,
+          regimeOfertaFinal,
           categoria,
           nome,
           abrevFinal,
@@ -1426,7 +1673,13 @@ router.post("/", exigirGestao, async (req, res) => {
         `SELECT * FROM em_projetos WHERE id = ? AND escola_id = ? LIMIT 1`,
         [projetoId, escola_id]
       );
-      const [hidratado] = await hidratarProjetosComTurmas(escola_id, rowsProj, conn);
+      const [hidratado] = await hidratarProjetosComTurmas(
+        escola_id,
+        rowsProj,
+        conn,
+        eixosMap,
+        ctxRegime.regime_oferta
+      );
       return hidratado;
     });
 
@@ -1474,8 +1727,21 @@ router.put("/:id", exigirGestao, async (req, res) => {
       const turno = body.turno !== undefined ? normTurno(body.turno) : atual.turno;
       if (!turno) throw falha(400, "Turno inválido.");
 
+      const ctxRegimeUpd = await resolverContextoRegimeProjetos(
+        escola_id,
+        Number(atual.ano_letivo),
+        conn
+      );
       const semestre = body.semestre !== undefined ? toInt(body.semestre, atual.semestre) : Number(atual.semestre);
       if (![0, 1, 2].includes(semestre)) throw falha(400, "Semestre inválido.");
+
+      const regReqUpd = String(body.regime_oferta || "").trim().toUpperCase();
+      const regimeOfertaAtualizado =
+        semestre === 0 || regReqUpd === "ANUAL"
+          ? "ANUAL"
+          : regReqUpd === "SEMESTRAL" || semestre === 2
+          ? "SEMESTRAL"
+          : atual.regime_oferta || ctxRegimeUpd.regime_oferta;
 
       const cargaSemanal =
         body.carga_semanal !== undefined ? toInt(body.carga_semanal, atual.carga_semanal) : Number(atual.carga_semanal);
@@ -1572,7 +1838,7 @@ router.put("/:id", exigirGestao, async (req, res) => {
       await conn.query(
         `UPDATE em_projetos
             SET categoria = ?, nome = ?, abreviatura = ?, sinopse = ?,
-                professor_idealizador = ?, turno = ?, semestre = ?,
+                professor_idealizador = ?, turno = ?, semestre = ?, regime_oferta = ?,
                 series_json = ?, carga_semanal = ?, disciplina_id = ?,
                 qtd_turmas_planejadas = ?, vagas_por_turma = ?,
                 inscricao_aberta = ?, ativo_mobile = ?, status = ?
@@ -1585,6 +1851,7 @@ router.put("/:id", exigirGestao, async (req, res) => {
           professorIdealizador,
           turno,
           semestre,
+          regimeOfertaAtualizado,
           seriesJson,
           cargaSemanal,
           disciplinaId,
@@ -1671,7 +1938,13 @@ router.put("/:id", exigirGestao, async (req, res) => {
         `SELECT * FROM em_projetos WHERE id = ? AND escola_id = ? LIMIT 1`,
         [projetoId, escola_id]
       );
-      const [hidratado] = await hidratarProjetosComTurmas(escola_id, rowsProj, conn);
+      const [hidratado] = await hidratarProjetosComTurmas(
+        escola_id,
+        rowsProj,
+        conn,
+        eixosMap,
+        ctxRegimeUpd.regime_oferta
+      );
       return hidratado;
     });
 
