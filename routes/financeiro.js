@@ -1209,6 +1209,8 @@ function resumirMetadadosExtracaoDocumento(rawJson) {
     return {
       carimbo_nf: obj.carimbo_nf || null,
       resumo_por_card: obj.resumo_por_card || null,
+      conciliacao: obj.conciliacao || null,
+      modelo_ia: obj.modelo_ia || null,
       itens_conciliacao: Array.isArray(obj.conciliacao?.itens)
         ? obj.conciliacao.itens.filter((i) => i && i.nivel !== "OK")
         : [],
@@ -1258,15 +1260,21 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
     const qtdAnexosCp = docs.filter((doc) => doc.tipo_doc === "COMPROVANTE").length;
     const carimbo = meta.carimbo_nf || {};
     const resumoCards = meta.resumo_por_card || {};
+    const nfAnalisada =
+      resumoCards?.nf?.arquivos !== undefined
+        ? Number(resumoCards.nf.arquivos) > 0
+        : true;
+    const grupoRateioUid = d.grupo_rateio_uid || null;
 
     // 1) Nota Fiscal sem Carimbo PDAF identificado
-    if (temAnexoNf && Number(resumoCards?.nf?.arquivos || 0) > 0 && carimbo.detectado === false) {
+    if (temAnexoNf && nfAnalisada && carimbo.detectado === false) {
       alertas.push({
         nivel: "AVISO",
         origem: "AUDITORIA_OCR",
         codigo: "NF_SEM_CARIMBO_PDAF",
         compra: d.compra,
         despesa_id: d.id,
+        grupo_rateio_uid: grupoRateioUid,
         fornecedor: d.fornecedor,
         titulo: `Compra ${d.compra} — Nota Fiscal sem Carimbo PDAF`,
         mensagem: `A Compra ${d.compra} (${d.fornecedor}) possui Nota Fiscal anexada sem carimbo de identificação do PDAF detectado pelo leitor óptico.`,
@@ -1283,6 +1291,7 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
           codigo: "CARIMBO_SEM_NUMERO_PORTARIA",
           compra: d.compra,
           despesa_id: d.id,
+          grupo_rateio_uid: grupoRateioUid,
           fornecedor: d.fornecedor,
           titulo: `Compra ${d.compra} — Carimbo sem Nº de Portaria`,
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) apresenta carimbo PDAF na Nota Fiscal, mas o nº da Portaria está em branco ou ilegível.`,
@@ -1307,6 +1316,7 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
               codigo: "DIVERGENCIA_PORTARIA_CARIMBO",
               compra: d.compra,
               despesa_id: d.id,
+              grupo_rateio_uid: grupoRateioUid,
               fornecedor: d.fornecedor,
               titulo: `Compra ${d.compra} — Portaria do Carimbo Difere do Lançamento`,
               mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o carimbo da Nota Fiscal indica Portaria "${portariaLidaRaw}", porém o contador debitou na Portaria ${[
@@ -1335,6 +1345,7 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
           codigo: "DIVERGENCIA_OS_CARIMBO",
           compra: d.compra,
           despesa_id: d.id,
+          grupo_rateio_uid: grupoRateioUid,
           fornecedor: d.fornecedor,
           titulo: `Compra ${d.compra} — Nº de OS Divergente no Carimbo`,
           mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o carimbo da NF registra OS #${osCarimboRaw}, diferente da OS #${osCampoDigitos} informada no lançamento.`,
@@ -1357,6 +1368,7 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
         codigo: "COMPROVANTE_MENOR_QUE_NF_SEM_DAR",
         compra: d.compra,
         despesa_id: d.id,
+        grupo_rateio_uid: grupoRateioUid,
         fornecedor: d.fornecedor,
         titulo: `Compra ${d.compra} — Retenção Tributária / Guia DAR`,
         mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o comprovante pago (${fmtMoeda(
@@ -1376,6 +1388,7 @@ export function extrairAlertasAuditoriaOcrDespesasTrimestre(
         codigo: "DIVERGENCIA_VALOR_NF_LANCAMENTO",
         compra: d.compra,
         despesa_id: d.id,
+        grupo_rateio_uid: grupoRateioUid,
         fornecedor: d.fornecedor,
         titulo: `Compra ${d.compra} — Valor Lançado Difere da Nota Fiscal`,
         mensagem: `Na Compra ${d.compra} (${d.fornecedor}), o valor lançado (${fmtMoeda(
@@ -2103,6 +2116,11 @@ export function calcularExercicioCompletoPdaf({
       portariasOrd.map((p) => [Number(p.id), p])
     );
     for (const d of despesasTri) {
+      const refDespPend = {
+        compra: d.compra,
+        despesa_id: d.id,
+        grupo_rateio_uid: d.grupo_rateio_uid || null,
+      };
       if (d.portaria_id && d.fonte_recurso !== "RENDIMENTO") {
         const portRef = mapaCreditoPortarias.get(Number(d.portaria_id));
         if (portRef) {
@@ -2112,6 +2130,7 @@ export function calcularExercicioCompletoPdaf({
           );
           if (!chk.ok) {
             pendencias.push({
+              ...refDespPend,
               nivel: "ERRO",
               codigo: "DESPESA_ANTERIOR_CREDITO_PORTARIA",
               mensagem: `A Compra ${d.compra} (${d.fornecedor}) foi paga em ${formatarDataCurtaBR(
@@ -2125,6 +2144,7 @@ export function calcularExercicioCompletoPdaf({
       }
       if (d.fonte_recurso !== "RENDIMENTO" && !d.portaria_id) {
         pendencias.push({
+          ...refDespPend,
           nivel: "ERRO",
           codigo: "DESPESA_SEM_PORTARIA",
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) não está vinculada a uma Portaria específica.`,
@@ -2132,6 +2152,7 @@ export function calcularExercicioCompletoPdaf({
       }
       if (!String(d.cnpj_cpf || "").trim()) {
         pendencias.push({
+          ...refDespPend,
           nivel: "ERRO",
           codigo: "DESPESA_SEM_CNPJ",
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) está sem CNPJ/CPF informado.`,
@@ -2139,6 +2160,7 @@ export function calcularExercicioCompletoPdaf({
       }
       if (!String(d.ordem_servico_orcamentos || "").trim()) {
         pendencias.push({
+          ...refDespPend,
           nivel: "AVISO",
           codigo: "DESPESA_SEM_OS_ORCAMENTOS",
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) está sem Nº de Ordem de Serviço / 3 Orçamentos.`,
@@ -2146,6 +2168,7 @@ export function calcularExercicioCompletoPdaf({
       }
       if (Number(d.valor_capital || 0) > 0 && !String(d.processo_incorporacao || "").trim()) {
         pendencias.push({
+          ...refDespPend,
           nivel: "AVISO",
           codigo: "CAPITAL_SEM_PROCESSO_INCORPORACAO",
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) possui gasto de Capital sem Nº de Processo de Incorporação de Bens.`,
@@ -2168,6 +2191,9 @@ export function calcularExercicioCompletoPdaf({
 
       if (faltantes.length > 0) {
         pendencias.push({
+          compra: d.compra,
+          despesa_id: d.id,
+          grupo_rateio_uid: d.grupo_rateio_uid || null,
           nivel: "AVISO",
           codigo: "DOSSIE_DOCUMENTAL_INCOMPLETO",
           mensagem: `A Compra ${d.compra} (${d.fornecedor}) está sem anexo digital de: ${faltantes.join(", ")}.`,
@@ -2188,6 +2214,7 @@ export function calcularExercicioCompletoPdaf({
         codigo: al.codigo,
         compra: al.compra,
         despesa_id: al.despesa_id,
+        grupo_rateio_uid: al.grupo_rateio_uid || null,
         mensagem: al.mensagem,
       });
     }
@@ -6670,6 +6697,35 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       ? "999999"
       : String(atual.compra || "999999").trim();
 
+    // Se o usuário enviou nova Nota Fiscal na edição sem aguardar a pré-análise do frontend,
+    // executa a leitura óptica do carimbo antes de persistir para manter metadados 100% fiéis
+    let metadadosExtracaoEfetivos = body.metadados_extracao || null;
+    const temNovaNfUpload = Array.isArray(req.files?.nf_files) && req.files.nf_files.length > 0;
+    if (
+      temNovaNfUpload &&
+      (!metadadosExtracaoEfetivos || metadadosExtracaoEfetivos.hidratado_do_dossie_salvo)
+    ) {
+      try {
+        const analiseAutoPut = await analisarDossieDespesaPdaf({
+          arquivosOs: req.files?.os_files || [],
+          arquivosNf: req.files?.nf_files || [],
+          arquivosCp: req.files?.cp_files || [],
+          exercicio: ano,
+          trimestre: novoTrimestre,
+        });
+        if (analiseAutoPut) {
+          metadadosExtracaoEfetivos = {
+            carimbo_nf: analiseAutoPut.carimbo_nf || null,
+            resumo_por_card: analiseAutoPut.resumo_por_card || null,
+            conciliacao: analiseAutoPut.conciliacao || null,
+            modelo_ia: analiseAutoPut.modelo_ia || null,
+          };
+        }
+      } catch (errAnalisePut) {
+        console.warn("[FINANCEIRO][PUT /pdaf/despesas/:id] Falha não bloqueante na análise de NF:", errAnalisePut?.message);
+      }
+    }
+
     await db.query("START TRANSACTION");
 
     // 1) Atualiza a linha âncora (`id`) com a 1ª parcela
@@ -6792,6 +6848,22 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
     const compraAtualizada =
       planoSeqPut?.idParaCodigo?.get(Number(id)) || compraBaseTransicao;
 
+    // Se uma nova análise de carimbo/OCR foi apurada nesta edição, sincroniza os anexos anteriores
+    // deste lançamento para eliminar carimbo antigo desatualizado (ex.: substituição de NF sem carimbo por NF carimbada)
+    if (
+      metadadosExtracaoEfetivos &&
+      typeof metadadosExtracaoEfetivos === "object" &&
+      !metadadosExtracaoEfetivos.hidratado_do_dossie_salvo &&
+      temNovaNfUpload
+    ) {
+      await db.query(
+        `UPDATE financeiro_pdaf_documentos
+            SET metadados_extracao_json = ?
+          WHERE escola_id = ? AND despesa_id = ?`,
+        [JSON.stringify(metadadosExtracaoEfetivos), escolaId, id]
+      );
+    }
+
     const documentosIds = await salvarArquivosDoRequestNoBanco({
       db,
       filesObj: req.files,
@@ -6802,7 +6874,7 @@ router.put("/pdaf/despesas/:id", maybeMultipartDossie, async (req, res) => {
       trimestre: novoTrimestre,
       despesaId: id,
       grupoRateioUid: novoGrupoUid,
-      metadadosExtracaoJson: body.metadados_extracao || null,
+      metadadosExtracaoJson: metadadosExtracaoEfetivos,
       criadoPor,
     });
 
