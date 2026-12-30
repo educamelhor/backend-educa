@@ -1,12 +1,10 @@
 // routes/notas.js
 // ============================================================================
 // Rotas de NOTAS
-// - GET /alunos/:id/notas                   → lista notas do aluno (todas, 2024+2025)
-// - GET /alunos/:alunoId/ranking            → ranking (ESCOLA) do aluno (apenas 2025)
-// - GET /alunos/:alunoId/ranking-completo   → ranking ESCOLA + TURMA (apenas 2025)
-// Regras solicitadas:
-//   • O RANKING deve considerar SOMENTE 2025.
-//   • A soma de notas no front continua usando todas as notas (nenhuma mudança aqui).
+// - GET /alunos/:id/notas                   → lista notas do aluno (histórico + ano corrente)
+// - GET /alunos/:alunoId/ranking            → ranking (ESCOLA) dinâmico por ano letivo ativo
+// - GET /alunos/:alunoId/ranking-completo   → ranking ESCOLA + TURMA dinâmico por ano letivo ativo
+// - GET /alunos/:alunoId/ranking-anual      → ranking ESCOLA + TURMA + SÉRIE + TURNO por ano letivo
 // ============================================================================
 
 import express from "express";
@@ -26,13 +24,53 @@ import {
   mapearBloqueiosDisciplinasTurma,
   resolverPlanoEBloqueioDisciplinaTurma,
 } from "../utils/diarioBloqueioHelper.js";
+import {
+  anoLetivoPadrao,
+  resolverPoliticaAvaliativaTurma,
+} from "../utils/politicaAvaliativaService.js";
 import { gerarMapaNotaPdf } from "./mapa-nota-pdf.js";
 import { gerarMediaAnualPdf } from "./media-anual-pdf.js";
 
 const router = express.Router();
 
-// Ano-base do ranking
-const ANO_RANKING = 2025;
+/**
+ * Resolve dinamicamente o ano letivo ativo para cálculos de ranking:
+ *  1) Query explícita (`req.query.ano_letivo || req.query.ano`) se válida;
+ *  2) Matrícula ativa mais recente do estudante (`matriculas.ano_letivo`);
+ *  3) Ano da turma atual do estudante (`turmas.ano`);
+ *  4) `anoLetivoPadrao()`.
+ */
+async function resolverAnoLetivoRanking(req, alunoId, turmaAnoHint = null) {
+  const rawQuery = req.query?.ano_letivo ?? req.query?.ano;
+  const parsedQuery = Number(rawQuery);
+  if (Number.isInteger(parsedQuery) && parsedQuery >= 2000 && parsedQuery <= 2100) {
+    return parsedQuery;
+  }
+
+  if (alunoId) {
+    try {
+      const [[matRow]] = await db.query(
+        `SELECT m.ano_letivo
+           FROM matriculas m
+          WHERE m.aluno_id = ? AND m.status = 'ativo'
+          ORDER BY m.ano_letivo DESC, m.id DESC
+          LIMIT 1`,
+        [alunoId]
+      );
+      const anoMat = Number(matRow?.ano_letivo);
+      if (Number.isInteger(anoMat) && anoMat >= 2000 && anoMat <= 2100) {
+        return anoMat;
+      }
+    } catch {}
+  }
+
+  const anoTurma = Number(turmaAnoHint);
+  if (Number.isInteger(anoTurma) && anoTurma >= 2000 && anoTurma <= 2100) {
+    return anoTurma;
+  }
+
+  return anoLetivoPadrao();
+}
 
 // ---------------------------------------------------------------------------
 // Middleware anti-cache (evita 304 e "Calculando..." no front)
@@ -235,24 +273,28 @@ router.get("/alunos/:id/notas", verificarEscola, async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // GET /alunos/:alunoId/ranking
-// Ranking do aluno em relação aos demais da ESCOLA (APENAS 2025)
+// Ranking do aluno em relação aos demais da ESCOLA no ano letivo ativo (query/matrícula/anoLetivoPadrao)
 // • Mantido para compatibilidade (Boletim.jsx usa este formato simples).
 // ---------------------------------------------------------------------------
 router.get("/alunos/:alunoId/ranking", async (req, res) => {
   const alunoId = req.params.alunoId;
 
   try {
-    // 1) Descobrir a escola do aluno
+    // 1) Descobrir a escola e ano da turma do aluno
     const [alunoRes] = await db.query(
-      "SELECT escola_id FROM alunos WHERE id = ?",
+      `SELECT a.escola_id, t.ano AS turma_ano
+         FROM alunos a
+         LEFT JOIN turmas t ON t.id = a.turma_id
+        WHERE a.id = ?`,
       [alunoId]
     );
     if (!alunoRes.length) {
       return res.status(200).json({ ranking: null, total_alunos: 0, total_notas: 0 });
     }
-    const escola_id = alunoRes[0].escola_id;
+    const { escola_id, turma_ano } = alunoRes[0];
+    const anoRanking = await resolverAnoLetivoRanking(req, alunoId, turma_ano);
 
-    // 2) Calcular ranking (somente 2025)
+    // 2) Calcular ranking no ano letivo ativo
     const [result] = await db.query(
       `
       SELECT
@@ -285,21 +327,22 @@ router.get("/alunos/:alunoId/ranking", async (req, res) => {
       WHERE t1.aluno_id = ?
       `,
       [
-        ANO_RANKING, escola_id,     // quem está à frente
-        ANO_RANKING, escola_id,     // total participantes (com notas 2025)
-        ANO_RANKING, escola_id,     // soma do próprio aluno (2025)
+        anoRanking, escola_id,
+        anoRanking, escola_id,
+        anoRanking, escola_id,
         alunoId
       ]
     );
 
     if (result.length === 0) {
-      return res.status(200).json({ ranking: null, total_alunos: 0, total_notas: 0 });
+      return res.status(200).json({ ranking: null, total_alunos: 0, total_notas: 0, ano_letivo: anoRanking });
     }
 
     return res.json({
       ranking: result[0].ranking,
       total_alunos: result[0].total_alunos,
-      total_notas: result[0].total_notas
+      total_notas: result[0].total_notas,
+      ano_letivo: anoRanking,
     });
   } catch (err) {
     console.error("Erro ao calcular ranking:", err);
@@ -309,9 +352,9 @@ router.get("/alunos/:alunoId/ranking", async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // GET /alunos/:alunoId/ranking-completo
-// Ranking do aluno por ESCOLA e TURMA (APENAS 2025)
+// Ranking do aluno por ESCOLA e TURMA no ano letivo ativo (query/matrícula/anoLetivoPadrao)
 // • Formato compatível com o fluxo de impressão/BoletimPrint:
-//   { escola: { ranking, total_alunos, semNotas }, turma: { ... } }
+//   { escola: { ranking, total_alunos, semNotas }, turma: { ... }, ano_letivo }
 // ---------------------------------------------------------------------------
 router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
   const alunoId = req.params.alunoId;
@@ -319,7 +362,10 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
   try {
     // 1) Escola e turma do aluno
     const [alRes] = await db.query(
-      "SELECT escola_id, turma_id FROM alunos WHERE id = ?",
+      `SELECT a.escola_id, a.turma_id, t.ano AS turma_ano
+         FROM alunos a
+         LEFT JOIN turmas t ON t.id = a.turma_id
+        WHERE a.id = ?`,
       [alunoId]
     );
     if (!alRes.length) {
@@ -328,16 +374,17 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
         turma:  { ranking: 0, total_alunos: 0, semNotas: true }
       });
     }
-    const { escola_id, turma_id } = alRes[0];
+    const { escola_id, turma_id, turma_ano } = alRes[0];
+    const anoRanking = await resolverAnoLetivoRanking(req, alunoId, turma_ano);
 
-    // 2) Soma 2025 do aluno (se não tiver, ele não entra no ranking)
+    // 2) Soma do aluno no ano letivo ativo (se não tiver, ele não entra no ranking)
     const [somaRes] = await db.query(
       "SELECT SUM(n.nota) AS soma FROM notas n WHERE n.aluno_id = ? AND n.ano = ?",
-      [alunoId, ANO_RANKING]
+      [alunoId, anoRanking]
     );
-    const soma2025 = somaRes[0]?.soma;
+    const somaAno = somaRes[0]?.soma;
 
-    // 3) Totais de participantes (com notas 2025)
+    // 3) Totais de participantes (com notas no ano letivo ativo)
     const [[{ total: totalEscola }]] = await db.query(
       `
       SELECT COUNT(*) AS total FROM (
@@ -349,7 +396,7 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
         HAVING soma_notas IS NOT NULL
       ) x
       `,
-      [escola_id, ANO_RANKING]
+      [escola_id, anoRanking]
     );
     const [[{ total: totalTurma }]] = await db.query(
       `
@@ -362,12 +409,13 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
         HAVING soma_notas IS NOT NULL
       ) x
       `,
-      [turma_id, ANO_RANKING]
+      [turma_id, anoRanking]
     );
 
-    // 4) Se o aluno não tem notas 2025, marcar semNotas
-    if (!soma2025) {
+    // 4) Se o aluno não tem notas no ano letivo ativo, marcar semNotas
+    if (!somaAno) {
       return res.json({
+        ano_letivo: anoRanking,
         escola: { ranking: totalEscola || 0, total_alunos: totalEscola || 0, semNotas: true },
         turma:  { ranking: totalTurma  || 0, total_alunos: totalTurma  || 0, semNotas: true }
       });
@@ -389,7 +437,7 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
         SELECT SUM(n2.nota) FROM notas n2 WHERE n2.aluno_id = ? AND n2.ano = ?
       )
       `,
-      [escola_id, ANO_RANKING, alunoId, ANO_RANKING]
+      [escola_id, anoRanking, alunoId, anoRanking]
     );
 
     const [[{ posicao: posTurma }]] = await db.query(
@@ -407,10 +455,11 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
         SELECT SUM(n2.nota) FROM notas n2 WHERE n2.aluno_id = ? AND n2.ano = ?
       )
       `,
-      [turma_id, ANO_RANKING, alunoId, ANO_RANKING]
+      [turma_id, anoRanking, alunoId, anoRanking]
     );
 
     return res.json({
+      ano_letivo: anoRanking,
       escola: { ranking: posEscola || 1, total_alunos: totalEscola || 0, semNotas: false },
       turma:  { ranking: posTurma  || 1, total_alunos: totalTurma  || 0, semNotas: false }
     });
@@ -425,22 +474,21 @@ router.get("/alunos/:alunoId/ranking-completo", async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // GET /alunos/:alunoId/ranking-anual
-// Ranking expandido para o Boletim Anual (ano letivo único):
-//   → Escola, Turma, Série e Turno (APENAS ano corrente)
+// Ranking expandido para o Boletim Anual (ano letivo dinâmico):
+//   → Escola, Turma, Série e Turno
 // Formato:
-//   { escola: {...}, turma: {...}, serie: {...}, turno: {...} }
+//   { ano_letivo, escola: {...}, turma: {...}, serie: {...}, turno: {...} }
 // ---------------------------------------------------------------------------
 router.get("/alunos/:alunoId/ranking-anual", async (req, res) => {
   const alunoId = req.params.alunoId;
-  const anoRef = Number(req.query.ano) || ANO_RANKING;
 
   const semNotasObj = { ranking: 0, total_alunos: 0, semNotas: true };
   const emptyRes = { escola: semNotasObj, turma: semNotasObj, serie: semNotasObj, turno: semNotasObj };
 
   try {
-    // 1) Dados do aluno: escola_id, turma_id + serie e turno via turmas
+    // 1) Dados do aluno: escola_id, turma_id + serie, turno e ano via turmas
     const [alRes] = await db.query(
-      `SELECT a.escola_id, a.turma_id, t.serie, t.turno
+      `SELECT a.escola_id, a.turma_id, t.serie, t.turno, t.ano AS turma_ano
        FROM alunos a
        LEFT JOIN turmas t ON t.id = a.turma_id
        WHERE a.id = ?`,
@@ -448,7 +496,8 @@ router.get("/alunos/:alunoId/ranking-anual", async (req, res) => {
     );
     if (!alRes.length) return res.json(emptyRes);
 
-    const { escola_id, turma_id, serie, turno } = alRes[0];
+    const { escola_id, turma_id, serie, turno, turma_ano } = alRes[0];
+    const anoRef = await resolverAnoLetivoRanking(req, alunoId, turma_ano);
 
     // 2) Soma do aluno no ano
     const [somaRes] = await db.query(
@@ -510,6 +559,7 @@ router.get("/alunos/:alunoId/ranking-anual", async (req, res) => {
     ]);
 
     return res.json({
+      ano_letivo: anoRef,
       escola: rkEscola,
       turma: rkTurma,
       serie: rkSerie,
@@ -649,12 +699,31 @@ router.get("/turmas/:turmaId/media-anual", verificarEscola, async (req, res) => 
   try {
     const escola_id = req.user?.escola_id;
     const { turmaId } = req.params;
-    const ano = parseInt(req.query.ano) || new Date().getFullYear();
+    const ano = parseInt(req.query.ano_letivo || req.query.ano, 10) || anoLetivoPadrao();
 
     console.log(`[media-anual] escola_id=${escola_id}, turmaId=${turmaId}, ano=${ano}`);
 
     await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
     await sincronizarDiarioParaBoletim(db, escola_id, { turma_id: Number(turmaId), ano }).catch(() => {});
+
+    const politica = await resolverPoliticaAvaliativaTurma(db, {
+      escolaId: escola_id,
+      anoLetivo: ano,
+      turmaId: Number(turmaId),
+    });
+
+    const politicaPayload = {
+      tipo_rede: politica.tipo_rede,
+      etapa_chave: politica.etapa_chave,
+      regime_temporal: politica.regime_temporal,
+      quantidade_periodos: politica.quantidade_periodos,
+      media_aprovacao: politica.media_aprovacao,
+      media_destaque: politica.media_destaque,
+      formula_calculo: politica.formula_calculo,
+      meta_pontos_anual: politica.meta_pontos_anual,
+      regime_progressao: politica.regime_progressao,
+      rotulos_periodo: politica.rotulos_periodo,
+    };
 
     // 1) Alunos matriculados na turma (ordenados por nome)
     const [alunos] = await db.query(
@@ -668,19 +737,34 @@ router.get("/turmas/:turmaId/media-anual", verificarEscola, async (req, res) => 
 
     const alunoIds = alunos.map(a => a.id);
     if (alunoIds.length === 0) {
-      return res.json({ ok: true, alunos: [], disciplinas: [], medias: {}, somas: {} });
+      return res.json({
+        ok: true,
+        alunos: [],
+        disciplinas: [],
+        medias: {},
+        somas: {},
+        politica_avaliativa: politicaPayload,
+      });
     }
 
-    // 2) Consolidação canônica por (aluno_id, disciplina_canonica, bimestre) — sem colunas fantasmas de outra escola
+    // 2) Consolidação canônica por (aluno_id, disciplina_canonica, período) respeitando política avaliativa
     const { disciplinas, mediasMap, somasMap } = await consolidarNotasDaTurma(db, {
       escola_id,
       turma_id: Number(turmaId),
       alunoIds,
       ano,
       incluirModulacaoSemNota: false,
+      politicaAvaliativa: politica,
     });
 
-    return res.json({ ok: true, alunos, disciplinas, medias: mediasMap, somas: somasMap });
+    return res.json({
+      ok: true,
+      alunos,
+      disciplinas,
+      medias: mediasMap,
+      somas: somasMap,
+      politica_avaliativa: politicaPayload,
+    });
   } catch (err) {
     console.error("[media-anual] Erro:", err.message);
     return res.status(500).json({ ok: false, error: "Erro ao carregar média anual." });

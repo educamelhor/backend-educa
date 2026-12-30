@@ -6,6 +6,16 @@
 // =========================================================================
 import express from "express";
 import bcrypt from "bcryptjs";
+import {
+  ETAPAS_POLITICA_CANONICAS,
+  REGIMES_TEMPORAIS_VALIDOS,
+  FORMULAS_CALCULO_VALIDAS,
+  REGIMES_PROGRESSAO_VALIDOS,
+  ensurePoliticaAvaliativaSchema,
+  listarPoliticasAvaliativasEscola,
+  resolverPoliticaAvaliativaTurma,
+  obterQuantidadePeriodosPadrao,
+} from "../utils/politicaAvaliativaService.js";
 
 const router = express.Router();
 
@@ -71,8 +81,10 @@ async function ensureAnoLetivoTables(db) {
       id INT AUTO_INCREMENT PRIMARY KEY,
       escola_id INT NOT NULL,
       ano_letivo INT NOT NULL,
-      tipo ENUM('bimestre', 'semestre') NOT NULL,
+      tipo ENUM('bimestre', 'trimestre', 'semestre', 'anual', 'etapa_customizada') NOT NULL,
       numero TINYINT NOT NULL,
+      rotulo VARCHAR(80) DEFAULT NULL,
+      peso DECIMAL(5,2) NOT NULL DEFAULT 1.00,
       data_inicio DATE NOT NULL,
       data_fim DATE NOT NULL,
       atualizado_por_id INT DEFAULT NULL,
@@ -89,7 +101,7 @@ async function ensureAnoLetivoTables(db) {
       id INT AUTO_INCREMENT PRIMARY KEY,
       escola_id INT NOT NULL,
       ano_letivo INT NOT NULL,
-      tipo ENUM('bimestre', 'semestre') NOT NULL,
+      tipo ENUM('bimestre', 'trimestre', 'semestre', 'anual', 'etapa_customizada') NOT NULL,
       numero TINYINT NOT NULL,
       data DATE NOT NULL,
       status_letivo TINYINT(1) NOT NULL COMMENT '1 = Sábado tornado letivo, 0 = Dia útil tornado não-letivo',
@@ -119,6 +131,8 @@ async function ensureAnoLetivoTables(db) {
       KEY idx_escola_ano_horario (escola_id, ano_letivo)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+
+  await ensurePoliticaAvaliativaSchema(db);
 }
 
 async function ensureAnoLetivoConfigs(db, escolaId) {
@@ -130,17 +144,18 @@ async function ensureAnoLetivoConfigs(db, escolaId) {
   } catch {}
 
   const configs = [
-    { chave: "ano_letivo.organizacao_bimestral", desc: "Gestão de Calendário e Dias Letivos por Bimestres (1º ao 4º Bimestre)", ordem: 10 },
-    { chave: "ano_letivo.organizacao_semestral", desc: "Gestão de Calendário e Dias Letivos por Semestres (1º e 2º Semestre)", ordem: 11 },
-    { chave: "ano_letivo.horario_aulas", desc: "Gestão do Horário das Aulas por Turno (Matutino, Vespertino, Noturno e Integral)", ordem: 12 },
+    { chave: "ano_letivo.organizacao_bimestral", valorPadrao: "1", desc: "Gestão de Calendário e Dias Letivos por Bimestres (1º ao 4º Bimestre)", ordem: 10 },
+    { chave: "ano_letivo.organizacao_trimestral", valorPadrao: "0", desc: "Gestão de Calendário e Dias Letivos por Trimestres (1º ao 3º Trimestre)", ordem: 11 },
+    { chave: "ano_letivo.organizacao_semestral", valorPadrao: "1", desc: "Gestão de Calendário e Dias Letivos por Semestres (1º e 2º Semestre)", ordem: 12 },
+    { chave: "ano_letivo.horario_aulas", valorPadrao: "1", desc: "Gestão do Horário das Aulas por Turno (Matutino, Vespertino, Noturno e Integral)", ordem: 13 },
   ];
   for (const c of configs) {
     try {
       await db.query(
         `INSERT IGNORE INTO configuracoes_escola 
          (escola_id, categoria, chave, valor, descricao, tipo, ordem, ativo) 
-         VALUES (?, 'ano_letivo', ?, '1', ?, 'boolean', ?, 1)`,
-        [Number(escolaId), c.chave, c.desc, c.ordem]
+         VALUES (?, 'ano_letivo', ?, ?, ?, 'boolean', ?, 1)`,
+        [Number(escolaId), c.chave, c.valorPadrao, c.desc, c.ordem]
       );
     } catch {}
   }
@@ -172,8 +187,12 @@ async function syncFromCeoTemplate(db, escolaId) {
       "boletim.app.liberar_2bimestre",
       "boletim.app.liberar_3bimestre",
       "boletim.app.liberar_4bimestre",
+      "boletim.app.liberar_1trimestre",
+      "boletim.app.liberar_2trimestre",
+      "boletim.app.liberar_3trimestre",
       "pedagogico.liberar_fotos_conselho",
       "ano_letivo.organizacao_bimestral",
+      "ano_letivo.organizacao_trimestral",
       "ano_letivo.organizacao_semestral",
       "ano_letivo.horario_aulas",
     ];
@@ -879,7 +898,7 @@ router.post("/autenticar-liberacao-fotos", guardDiretor, async (req, res) => {
 // ── Helper para retornar o estado completo do Ano Letivo ──
 async function getAnoLetivoState(db, escolaId, anoLetivo) {
   const [periodos] = await db.query(
-    `SELECT id, tipo, numero,
+    `SELECT id, tipo, numero, rotulo, peso,
             DATE_FORMAT(data_inicio, '%Y-%m-%d') AS data_inicio,
             DATE_FORMAT(data_fim, '%Y-%m-%d') AS data_fim,
             atualizado_por_nome,
@@ -946,9 +965,14 @@ router.get("/ano-letivo-config", async (req, res) => {
     await ensureAnoLetivoConfigs(db, escolaId);
 
     const state = await getAnoLetivoState(db, escolaId, anoLetivo);
+    const visaoPolitica = await listarPoliticasAvaliativasEscola(db, escolaId, anoLetivo);
     return res.json({
       ok: true,
       ano_letivo: anoLetivo,
+      tipo_rede: visaoPolitica.tipo_rede,
+      eh_publica_seedf: visaoPolitica.eh_publica_seedf,
+      eh_privada: visaoPolitica.eh_privada,
+      politicas_avaliativas: visaoPolitica.politicas_por_etapa,
       ...state,
     });
   } catch (err) {
@@ -1052,25 +1076,38 @@ router.post("/ano-letivo-horario", guardDiretor, async (req, res) => {
 });
 
 // ── POST /api/governanca/ano-letivo-periodo ─────────────────────────────────
-// Configura ou edita data_inicio e data_fim de um Bimestre (1..4) ou Semestre (1..2)
+// Configura ou edita data_inicio e data_fim de um Bimestre (1..4), Trimestre (1..3), Semestre (1..2), Anual (1) ou Etapa Customizada (1..12)
 router.post("/ano-letivo-periodo", guardDiretor, async (req, res) => {
   const db = req.db;
-  const { escola_id, ano_letivo, tipo, numero, data_inicio, data_fim, usuario_nome } = req.body;
+  const { escola_id, ano_letivo, tipo, numero, rotulo, peso, data_inicio, data_fim, usuario_nome } = req.body;
   const escolaId = Number(escola_id || req.query.escola_id || req.user?.escola_id || req.headers["x-escola-id"]);
   const anoLetivo = Number(ano_letivo) || new Date().getFullYear();
   const num = Number(numero);
+  const tipoNorm = String(tipo || "").toLowerCase().trim();
 
   if (!escolaId) {
     return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
   }
-  if (!["bimestre", "semestre"].includes(tipo)) {
-    return res.status(400).json({ ok: false, message: "Tipo inválido. Use 'bimestre' ou 'semestre'." });
+  if (!["bimestre", "trimestre", "semestre", "anual", "etapa_customizada"].includes(tipoNorm)) {
+    return res.status(400).json({
+      ok: false,
+      message: "Tipo inválido. Use 'bimestre', 'trimestre', 'semestre', 'anual' ou 'etapa_customizada'.",
+    });
   }
-  if (tipo === "bimestre" && (num < 1 || num > 4)) {
+  if (tipoNorm === "bimestre" && (num < 1 || num > 4)) {
     return res.status(400).json({ ok: false, message: "Bimestre deve ser entre 1 e 4." });
   }
-  if (tipo === "semestre" && (num < 1 || num > 2)) {
+  if (tipoNorm === "trimestre" && (num < 1 || num > 3)) {
+    return res.status(400).json({ ok: false, message: "Trimestre deve ser entre 1 e 3." });
+  }
+  if (tipoNorm === "semestre" && (num < 1 || num > 2)) {
     return res.status(400).json({ ok: false, message: "Semestre deve ser 1 ou 2." });
+  }
+  if (tipoNorm === "anual" && num !== 1) {
+    return res.status(400).json({ ok: false, message: "Período anual deve ter número 1." });
+  }
+  if (tipoNorm === "etapa_customizada" && (num < 1 || num > 12)) {
+    return res.status(400).json({ ok: false, message: "Etapa customizada deve ser entre 1 e 12." });
   }
   if (!data_inicio || !data_fim || !/^\d{4}-\d{2}-\d{2}$/.test(data_inicio) || !/^\d{4}-\d{2}-\d{2}$/.test(data_fim)) {
     return res.status(400).json({ ok: false, message: "Datas de início e término são obrigatórias no formato AAAA-MM-DD." });
@@ -1086,17 +1123,21 @@ router.post("/ano-letivo-periodo", guardDiretor, async (req, res) => {
 
     const userId = Number(req.user?.id || req.user?.usuario_id || req.headers["x-user-id"]) || 0;
     const userNome = usuario_nome || req.user?.nome || "Direção";
+    const rotuloLimpo = rotulo ? String(rotulo).trim().slice(0, 80) : null;
+    const pesoNum = peso !== undefined && peso !== null && Number(peso) > 0 ? Number(peso) : 1.0;
 
     await db.query(
       `INSERT INTO governanca_ano_letivo_periodos
-       (escola_id, ano_letivo, tipo, numero, data_inicio, data_fim, atualizado_por_id, atualizado_por_nome)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       (escola_id, ano_letivo, tipo, numero, rotulo, peso, data_inicio, data_fim, atualizado_por_id, atualizado_por_nome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
+         rotulo = COALESCE(VALUES(rotulo), rotulo),
+         peso = VALUES(peso),
          data_inicio = VALUES(data_inicio),
          data_fim = VALUES(data_fim),
          atualizado_por_id = VALUES(atualizado_por_id),
          atualizado_por_nome = VALUES(atualizado_por_nome)`,
-      [escolaId, anoLetivo, tipo, num, data_inicio, data_fim, userId, userNome]
+      [escolaId, anoLetivo, tipoNorm, num, rotuloLimpo, pesoNum, data_inicio, data_fim, userId, userNome]
     );
 
     // Remove eventuais exceções que ficaram fora do novo intervalo de datas deste período
@@ -1104,13 +1145,20 @@ router.post("/ano-letivo-periodo", guardDiretor, async (req, res) => {
       `DELETE FROM governanca_ano_letivo_excecoes
        WHERE escola_id = ? AND ano_letivo = ? AND tipo = ? AND numero = ?
          AND (data < ? OR data > ?)`,
-      [escolaId, anoLetivo, tipo, num, data_inicio, data_fim]
+      [escolaId, anoLetivo, tipoNorm, num, data_inicio, data_fim]
     );
 
+    const labelTipoMap = {
+      bimestre: "Bimestre",
+      trimestre: "Trimestre",
+      semestre: "Semestre",
+      anual: "Ano Letivo",
+      etapa_customizada: rotuloLimpo || "Etapa",
+    };
     const state = await getAnoLetivoState(db, escolaId, anoLetivo);
     return res.json({
       ok: true,
-      message: `✅ Período do ${num}º ${tipo === "bimestre" ? "Bimestre" : "Semestre"} salvo com sucesso!`,
+      message: `✅ Período do ${num}º ${labelTipoMap[tipoNorm] || tipoNorm} salvo com sucesso!`,
       ...state,
     });
   } catch (err) {
@@ -1127,11 +1175,12 @@ router.post("/ano-letivo-excecao", guardDiretor, async (req, res) => {
   const escolaId = Number(escola_id || req.query.escola_id || req.user?.escola_id || req.headers["x-escola-id"]);
   const anoLetivo = Number(ano_letivo) || new Date().getFullYear();
   const num = Number(numero);
+  const tipoNorm = String(tipo || "").toLowerCase().trim();
 
   if (!escolaId) {
     return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
   }
-  if (!["bimestre", "semestre"].includes(tipo)) {
+  if (!["bimestre", "trimestre", "semestre", "anual", "etapa_customizada"].includes(tipoNorm)) {
     return res.status(400).json({ ok: false, message: "Tipo inválido." });
   }
   if (!data || !/^\d{4}-\d{2}-\d{2}$/.test(String(data))) {
@@ -1193,12 +1242,12 @@ router.post("/ano-letivo-excecao", guardDiretor, async (req, res) => {
            motivo = VALUES(motivo),
            usuario_id = VALUES(usuario_id),
            usuario_nome = VALUES(usuario_nome)`,
-        [escolaId, anoLetivo, tipo, num, data, motivoClean, userId, userNome]
+        [escolaId, anoLetivo, tipoNorm, num, data, motivoClean, userId, userNome]
       );
 
       await registrarAuditoriaSafe(
         "ANO_LETIVO_SABADO_INCLUIDO",
-        `${num}º ${tipo} (${data}): Sábado marcado como letivo. Motivo: ${motivoClean}`
+        `${num}º ${tipoNorm} (${data}): Sábado marcado como letivo. Motivo: ${motivoClean}`
       );
     } else if (acao === "desmarcar_dia_letivo") {
       if (dow === 6) {
@@ -1206,7 +1255,7 @@ router.post("/ano-letivo-excecao", guardDiretor, async (req, res) => {
         await db.query(
           `DELETE FROM governanca_ano_letivo_excecoes
            WHERE escola_id = ? AND ano_letivo = ? AND tipo = ? AND numero = ? AND data = ?`,
-          [escolaId, anoLetivo, tipo, num, data]
+          [escolaId, anoLetivo, tipoNorm, num, data]
         );
       } else {
         // Dia útil (Seg-Sex) desmarcado como não-letivo
@@ -1219,25 +1268,25 @@ router.post("/ano-letivo-excecao", guardDiretor, async (req, res) => {
              motivo = VALUES(motivo),
              usuario_id = VALUES(usuario_id),
              usuario_nome = VALUES(usuario_nome)`,
-          [escolaId, anoLetivo, tipo, num, data, motivoClean, userId, userNome]
+          [escolaId, anoLetivo, tipoNorm, num, data, motivoClean, userId, userNome]
         );
       }
 
       await registrarAuditoriaSafe(
         "ANO_LETIVO_DIA_DESMARCADO",
-        `${num}º ${tipo} (${data}): Dia desmarcado como letivo. Motivo: ${motivoClean}`
+        `${num}º ${tipoNorm} (${data}): Dia desmarcado como letivo. Motivo: ${motivoClean}`
       );
     } else if (acao === "restaurar_dia_util") {
       // Restaura um dia útil (Seg-Sex) que havia sido desmarcado para voltar a ser letivo (verde)
       await db.query(
         `DELETE FROM governanca_ano_letivo_excecoes
          WHERE escola_id = ? AND ano_letivo = ? AND tipo = ? AND numero = ? AND data = ?`,
-        [escolaId, anoLetivo, tipo, num, data]
+        [escolaId, anoLetivo, tipoNorm, num, data]
       );
 
       await registrarAuditoriaSafe(
         "ANO_LETIVO_DIA_RESTAURADO",
-        `${num}º ${tipo} (${data}): Dia útil restaurado como letivo.${motivoClean ? ` Motivo: ${motivoClean}` : ""}`
+        `${num}º ${tipoNorm} (${data}): Dia útil restaurado como letivo.${motivoClean ? ` Motivo: ${motivoClean}` : ""}`
       );
     } else {
       return res.status(400).json({ ok: false, message: "Ação inválida." });
@@ -1528,6 +1577,219 @@ router.post("/sync-paps", guardDiretor, async (req, res) => {
     ok: true,
     message: "Sincronização de planos iniciada em segundo plano. Aguarde alguns segundos e recarregue.",
   });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// POLÍTICA AVALIATIVA & DE PROGRESSÃO MULTI-REDE (Res. nº 2/2023–CEDF)
+// GET /api/governanca/politica-avaliativa?escola_id=X&ano_letivo=Y&turma_id=Z
+// PUT /api/governanca/politica-avaliativa
+// ═════════════════════════════════════════════════════════════════════════════
+router.get("/politica-avaliativa", async (req, res) => {
+  const db = req.db;
+  const escolaId = Number(req.query.escola_id || req.user?.escola_id || req.headers["x-escola-id"]);
+  const anoLetivo = Number(req.query.ano_letivo || req.query.ano) || new Date().getFullYear();
+  const turmaId = req.query.turma_id ? Number(req.query.turma_id) : null;
+  const etapaChave = req.query.etapa_chave ? String(req.query.etapa_chave).toUpperCase().trim() : null;
+
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
+  }
+
+  try {
+    await ensureTable(db);
+    await ensureAnoLetivoTables(db);
+
+    const visaoEscola = await listarPoliticasAvaliativasEscola(db, escolaId, anoLetivo);
+    let politica_turma = null;
+    if (turmaId || etapaChave) {
+      politica_turma = await resolverPoliticaAvaliativaTurma(db, {
+        escolaId,
+        anoLetivo,
+        turmaId,
+        etapaChave,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      escola_id: escolaId,
+      ano_letivo: anoLetivo,
+      tipo_rede: visaoEscola.tipo_rede,
+      eh_publica_seedf: visaoEscola.eh_publica_seedf,
+      eh_privada: visaoEscola.eh_privada,
+      etapas_canonicas: ETAPAS_POLITICA_CANONICAS,
+      etapas_cadastro: visaoEscola.etapas_cadastro,
+      politicas_por_etapa: visaoEscola.politicas_por_etapa,
+      politica_turma,
+    });
+  } catch (err) {
+    console.error("[GOVERNANCA][POLITICA-AVALIATIVA][GET]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao consultar política avaliativa." });
+  }
+});
+
+router.put("/politica-avaliativa", guardDiretor, async (req, res) => {
+  const db = req.db;
+  const {
+    escola_id,
+    ano_letivo,
+    etapa_chave,
+    etapa_id = null,
+    regime_temporal,
+    quantidade_periodos,
+    escala_maxima = 10.0,
+    media_aprovacao,
+    media_destaque = 7.0,
+    formula_calculo = "MEDIA_ARITMETICA",
+    pesos_periodos = null,
+    arredondamento_casas = 2,
+    regime_progressao,
+    regras_ciclos = null,
+    permite_progressao_parcial = false,
+    max_dependencias = 0,
+    limite_infrequencia_pct = 25.0,
+    recuperacao_final_ativa = false,
+    usuario_nome,
+  } = req.body || {};
+
+  const escolaId = Number(escola_id || req.query.escola_id || req.user?.escola_id || req.headers["x-escola-id"]);
+  const anoLetivo = Number(ano_letivo) || new Date().getFullYear();
+  const chaveNorm = String(etapa_chave || "GERAL").toUpperCase().trim();
+  const chValidas = new Set(["GERAL", ...ETAPAS_POLITICA_CANONICAS.map((e) => e.chave)]);
+
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "escola_id é obrigatório." });
+  }
+  if (!chValidas.has(chaveNorm) && !/^ETAPA_\d+$/.test(chaveNorm)) {
+    return res.status(400).json({ ok: false, message: "etapa_chave inválida." });
+  }
+
+  const regTemp = String(regime_temporal || "BIMESTRAL").toUpperCase().trim();
+  if (!REGIMES_TEMPORAIS_VALIDOS.has(regTemp)) {
+    return res.status(400).json({ ok: false, message: "regime_temporal inválido." });
+  }
+
+  const isInfantil = chaveNorm === "EDUCACAO_INFANTIL";
+  const formCalc = isInfantil
+    ? "DESCRITIVA"
+    : String(formula_calculo || "MEDIA_ARITMETICA").toUpperCase().trim();
+  if (!FORMULAS_CALCULO_VALIDAS.has(formCalc)) {
+    return res.status(400).json({ ok: false, message: "formula_calculo inválida." });
+  }
+
+  const regProg = isInfantil
+    ? "RELATORIO_DESCRITIVO"
+    : String(regime_progressao || "SERIADO").toUpperCase().trim();
+  if (!REGIMES_PROGRESSAO_VALIDOS.has(regProg)) {
+    return res.status(400).json({ ok: false, message: "regime_progressao inválido." });
+  }
+
+  const qtdPer = Math.max(
+    1,
+    Math.min(12, Number(quantidade_periodos) || obterQuantidadePeriodosPadrao(regTemp))
+  );
+  const escalaMax = Math.max(1, Math.min(100, Number(escala_maxima) || 10));
+  const mediaApr = isInfantil ? 0 : Math.max(0, Math.min(escalaMax, Number(media_aprovacao ?? 5)));
+  const mediaDest = isInfantil ? 0 : Math.max(mediaApr, Math.min(escalaMax, Number(media_destaque ?? 7)));
+  const permiteDep = !isInfantil && Boolean(permite_progressao_parcial);
+  const maxDeps = permiteDep ? Math.max(1, Math.min(10, Number(max_dependencias) || 2)) : 0;
+  const limInfreq = isInfantil ? 40.0 : Math.max(5, Math.min(50, Number(limite_infrequencia_pct) || 25));
+  const casasArr = Math.max(0, Math.min(2, Number(arredondamento_casas ?? 2)));
+
+  try {
+    await ensureTable(db);
+    await ensureAnoLetivoTables(db);
+    await ensurePedagogicoTables(db);
+
+    const userId = Number(req.user?.id || req.user?.usuario_id || req.headers["x-user-id"]) || 0;
+    const userNome = String(usuario_nome || req.user?.nome || "Direção").slice(0, 190);
+
+    await db.query(
+      `INSERT INTO governanca_politicas_avaliativas
+        (escola_id, ano_letivo, etapa_id, etapa_chave, regime_temporal, quantidade_periodos,
+         escala_maxima, media_aprovacao, media_destaque, formula_calculo, pesos_periodos_json,
+         arredondamento_casas, regime_progressao, regras_ciclos_json, permite_progressao_parcial,
+         max_dependencias, limite_infrequencia_pct, recuperacao_final_ativa,
+         atualizado_por_id, atualizado_por_nome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         etapa_id = VALUES(etapa_id),
+         regime_temporal = VALUES(regime_temporal),
+         quantidade_periodos = VALUES(quantidade_periodos),
+         escala_maxima = VALUES(escala_maxima),
+         media_aprovacao = VALUES(media_aprovacao),
+         media_destaque = VALUES(media_destaque),
+         formula_calculo = VALUES(formula_calculo),
+         pesos_periodos_json = VALUES(pesos_periodos_json),
+         arredondamento_casas = VALUES(arredondamento_casas),
+         regime_progressao = VALUES(regime_progressao),
+         regras_ciclos_json = VALUES(regras_ciclos_json),
+         permite_progressao_parcial = VALUES(permite_progressao_parcial),
+         max_dependencias = VALUES(max_dependencias),
+         limite_infrequencia_pct = VALUES(limite_infrequencia_pct),
+         recuperacao_final_ativa = VALUES(recuperacao_final_ativa),
+         atualizado_por_id = VALUES(atualizado_por_id),
+         atualizado_por_nome = VALUES(atualizado_por_nome)`,
+      [
+        escolaId,
+        anoLetivo,
+        etapa_id ? Number(etapa_id) : null,
+        chaveNorm,
+        regTemp,
+        qtdPer,
+        escalaMax,
+        mediaApr,
+        mediaDest,
+        formCalc,
+        pesos_periodos ? JSON.stringify(pesos_periodos) : null,
+        casasArr,
+        regProg,
+        regras_ciclos ? JSON.stringify(regras_ciclos) : null,
+        permiteDep ? 1 : 0,
+        maxDeps,
+        limInfreq,
+        recuperacao_final_ativa ? 1 : 0,
+        userId,
+        userNome,
+      ]
+    );
+
+    // Se a escola ativou TRIMESTRAL em qualquer etapa, habilita automaticamente a seção trimestral do calendário
+    if (regTemp === "TRIMESTRAL") {
+      await db.query(
+        `INSERT INTO configuracoes_escola (escola_id, categoria, chave, valor, descricao, tipo, ordem, ativo)
+         VALUES (?, 'ano_letivo', 'ano_letivo.organizacao_trimestral', '1',
+                 'Gestão de Calendário e Dias Letivos por Trimestres (1º ao 3º Trimestre)', 'boolean', 11, 1)
+         ON DUPLICATE KEY UPDATE valor = '1'`,
+        [escolaId]
+      ).catch(() => {});
+    }
+
+    const rawIp = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "127.0.0.1";
+    const ipOrigem = String(rawIp).split(",")[0].trim().slice(0, 45);
+    await db.query(
+      `INSERT INTO governanca_auditoria_logs
+        (escola_id, usuario_id, nome_usuario, cpf_usuario, acao, detalhe, ip_origem)
+       VALUES (?, ?, ?, '', 'POLITICA_AVALIATIVA_ATUALIZADA', ?, ?)`,
+      [
+        escolaId,
+        userId,
+        userNome,
+        `Ano ${anoLetivo} | Etapa ${chaveNorm}: regime=${regTemp} (${qtdPer}), média=${mediaApr}, fórmula=${formCalc}, progressão=${regProg}, máx.dep=${maxDeps}`,
+        ipOrigem,
+      ]
+    ).catch(() => {});
+
+    const visaoAtualizada = await listarPoliticasAvaliativasEscola(db, escolaId, anoLetivo);
+    return res.json({
+      ok: true,
+      message: "✅ Política avaliativa salva com sucesso!",
+      politicas_por_etapa: visaoAtualizada.politicas_por_etapa,
+    });
+  } catch (err) {
+    console.error("[GOVERNANCA][POLITICA-AVALIATIVA][PUT]", err);
+    return res.status(500).json({ ok: false, message: "Erro ao salvar política avaliativa." });
+  }
 });
 
 export default router;

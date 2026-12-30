@@ -13,6 +13,10 @@ import {
   sincronizarDiarioParaBoletim,
   consolidarNotasDaTurma,
 } from "../utils/disciplinasHelper.js";
+import {
+  anoLetivoPadrao,
+  resolverPoliticaAvaliativaTurma,
+} from "../utils/politicaAvaliativaService.js";
 
 const AZUL_HEADER = "#1e3a5f";
 const AZUL_TABELA = "#1e3a8a";
@@ -30,31 +34,32 @@ function drawCheckmark(doc, x, y, size = 8, color = "#15803d") {
 }
 
 const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+const fmtPt = (v, casas = 1) => Number(v || 0).toFixed(casas).replace(".", ",");
 
-function calcularPontosFaltantes(media, soma) {
+function calcularPontosFaltantes(media, soma, { mediaAprovacao = 5.0, qtdPeriodos = 4, metaPontos = 20.0 } = {}) {
   if (media === null || media === undefined || isNaN(media)) return null;
   const mediaR = round2(media);
-  if (mediaR >= 5.0) return 0;
-  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : (mediaR * 4);
-  return round2(Math.max(0.01, 20.0 - somaAtual));
+  if (mediaR >= mediaAprovacao) return 0;
+  const somaAtual = soma !== undefined && soma !== null ? Number(soma) : (mediaR * qtdPeriodos);
+  return round2(Math.max(0.01, metaPontos - somaAtual));
 }
 
-function getMediaColors(media) {
+function getMediaColors(media, { mediaAprovacao = 5.0, mediaDestaque = 7.0 } = {}) {
   if (media === null || media === undefined || isNaN(media)) {
     return { bg: "#f8fafc", text: "#94a3b8", label: "—" };
   }
   const val = round2(media);
   const formatted = val.toFixed(2).replace(".", ",");
-  if (val >= 7.0) {
+  if (val >= mediaDestaque) {
     return { bg: "#dcfce7", text: "#15803d", label: formatted }; // Verde
   }
-  if (val < 5.0) {
+  if (val < mediaAprovacao) {
     return { bg: "#fee2e2", text: "#b91c1c", label: formatted }; // Vermelho
   }
   return { bg: "#ffffff", text: "#334155", label: formatted }; // Neutro
 }
 
-async function drawHeader(doc, escola, logos, L, PW) {
+async function drawHeader(doc, escola, logos, politica, L, PW) {
   const top = doc.y;
   const sz = 46;
   if (logos.hasLeft) doc.image(logos.left, L, top, { width: sz, height: sz });
@@ -62,21 +67,29 @@ async function drawHeader(doc, escola, logos, L, PW) {
 
   const hx = L + sz + 8;
   const hw = PW - (sz + 8) * 2;
+  const ehSeedf = Boolean(politica?.eh_publica_seedf);
 
-  doc.font("Helvetica-Bold").fontSize(7.5).fillColor(AZUL_HEADER)
-    .text("GOVERNO DO DISTRITO FEDERAL", hx, top, { width: hw, align: "center" });
-  doc.font("Helvetica-Bold").fontSize(8.5).fillColor(AZUL_HEADER)
-    .text("SECRETARIA DE ESTADO DE EDUCAÇÃO DO DISTRITO FEDERAL", hx, doc.y + 1, { width: hw, align: "center" });
-  doc.font("Helvetica-Bold").fontSize(7.5).fillColor(AZUL_HEADER)
-    .text(`COORDENAÇÃO REGIONAL DE ENSINO DE ${(escola?.cidade || "PLANALTINA").toUpperCase()}`, hx, doc.y + 1, { width: hw, align: "center" });
-  
-  const nome = escola?.apelido ? `${escola.nome} — ${escola.apelido}` : (escola?.nome || "CENTRO DE ENSINO FUNDAMENTAL 04");
-  doc.font("Helvetica-Bold").fontSize(9.5).fillColor(AZUL_HEADER)
-    .text(nome.toUpperCase(), hx, doc.y + 1, { width: hw, align: "center" });
-  
-  const enderecoInfo = escola?.endereco ? `${escola.endereco}  •  INEP 53006160` : "INEP 53006160";
-  doc.font("Helvetica").fontSize(7).fillColor(CINZA_LABEL)
-    .text(enderecoInfo, hx, doc.y + 1.5, { width: hw, align: "center" });
+  if (ehSeedf) {
+    doc.font("Helvetica-Bold").fontSize(7.5).fillColor(AZUL_HEADER)
+      .text("GOVERNO DO DISTRITO FEDERAL", hx, top, { width: hw, align: "center" });
+    doc.font("Helvetica-Bold").fontSize(8.5).fillColor(AZUL_HEADER)
+      .text("SECRETARIA DE ESTADO DE EDUCAÇÃO DO DISTRITO FEDERAL", hx, doc.y + 1, { width: hw, align: "center" });
+    doc.font("Helvetica-Bold").fontSize(7.5).fillColor(AZUL_HEADER)
+      .text(`COORDENAÇÃO REGIONAL DE ENSINO DE ${(escola?.cidade || "PLANALTINA").toUpperCase()}`, hx, doc.y + 1, { width: hw, align: "center" });
+  } else {
+    doc.y = top + 6;
+  }
+
+  const nome = escola?.apelido ? `${escola.nome} — ${escola.apelido}` : (escola?.nome || "UNIDADE ESCOLAR");
+  doc.font("Helvetica-Bold").fontSize(ehSeedf ? 9.5 : 11).fillColor(AZUL_HEADER)
+    .text(nome.toUpperCase(), hx, ehSeedf ? doc.y + 1 : top + 8, { width: hw, align: "center" });
+
+  const inepTxt = escola?.inep ? `INEP ${escola.inep}` : (ehSeedf && !escola?.endereco ? "INEP 53006160" : "");
+  const enderecoPartes = [escola?.endereco, escola?.cidade && !ehSeedf ? escola.cidade : null, inepTxt].filter(Boolean);
+  if (enderecoPartes.length > 0) {
+    doc.font("Helvetica").fontSize(7).fillColor(CINZA_LABEL)
+      .text(enderecoPartes.join("  •  "), hx, doc.y + 2, { width: hw, align: "center" });
+  }
 
   doc.y = Math.max(doc.y + 7, top + sz + 7);
   doc.moveTo(L, doc.y).lineTo(L + PW, doc.y).strokeColor(DOURADO).lineWidth(2).stroke();
@@ -85,13 +98,14 @@ async function drawHeader(doc, escola, logos, L, PW) {
   doc.y += 6;
 }
 
-function drawMetaBar(doc, turmaInfo, ano, totalAlunos, isPontosFaltantes, L, PW) {
+function drawMetaBar(doc, turmaInfo, ano, totalAlunos, isPontosFaltantes, politica, L, PW) {
   const barY = doc.y;
   const barH = 19;
   doc.roundedRect(L, barY, PW, barH, 4).fillAndStroke("#f1f5f9", "#cbd5e1");
 
-  const titleW = 270;
-  const titulo = isPontosFaltantes ? "PONTOS FALTANTES (META 5,0)" : "MÉDIA ANUAL ACUMULADA";
+  const mediaStr = fmtPt(politica?.media_aprovacao ?? 5.0);
+  const titleW = 285;
+  const titulo = isPontosFaltantes ? `PONTOS FALTANTES (META ${mediaStr})` : "MÉDIA ANUAL ACUMULADA";
   doc.font("Helvetica-Bold").fontSize(8.5).fillColor(AZUL_TABELA)
     .text(titulo, L + 8, barY + 5.5, { width: titleW, lineBreak: false });
 
@@ -111,19 +125,26 @@ function drawMetaBar(doc, turmaInfo, ano, totalAlunos, isPontosFaltantes, L, PW)
   doc.y = barY + barH + 4;
 }
 
-function drawLegend(doc, isPontosFaltantes, L, PW) {
+function drawLegend(doc, isPontosFaltantes, politica, L, PW) {
   const legY = doc.y;
   const legH = 13;
+  const mediaApr = Number(politica?.media_aprovacao ?? 5.0);
+  const mediaDest = Number(politica?.media_destaque ?? 7.0);
+  const qtdPer = Number(politica?.quantidade_periodos ?? 4);
+  const metaPts = Number(politica?.meta_pontos_anual ?? round2(mediaApr * qtdPer));
+  const rotPl = String(politica?.rotulos_periodo?.plural || "Bimestres").toLowerCase();
+  const mAprStr = fmtPt(mediaApr);
+  const mDestStr = fmtPt(mediaDest);
 
   const items = isPontosFaltantes
     ? [
-        { bg: "#dcfce7", border: "#86efac", text: "#15803d", label: "Meta atingida (Média >= 5,0)", isCheck: true },
-        { bg: "#fee2e2", border: "#fca5a5", text: "#b91c1c", label: "Pontos faltantes para média 5,0", isCheck: false },
+        { bg: "#dcfce7", border: "#86efac", text: "#15803d", label: `Meta atingida (Média >= ${mAprStr})`, isCheck: true },
+        { bg: "#fee2e2", border: "#fca5a5", text: "#b91c1c", label: `Pontos faltantes para média ${mAprStr}`, isCheck: false },
       ]
     : [
-        { bg: "#dcfce7", border: "#86efac", text: "#15803d", label: "Média >= 7,0 (Destaque)", isCheck: false },
-        { bg: "#fee2e2", border: "#fca5a5", text: "#b91c1c", label: "Média < 5,0 (Atenção)", isCheck: false },
-        { bg: "#ffffff", border: "#cbd5e1", text: "#475569", label: "5,0 a 6,9 (Regular)", isCheck: false },
+        { bg: "#dcfce7", border: "#86efac", text: "#15803d", label: `Média >= ${mDestStr} (Destaque)`, isCheck: false },
+        { bg: "#fee2e2", border: "#fca5a5", text: "#b91c1c", label: `Média < ${mAprStr} (Atenção)`, isCheck: false },
+        { bg: "#ffffff", border: "#cbd5e1", text: "#475569", label: `${mAprStr} a ${fmtPt(Math.max(mediaApr, mediaDest - 0.1))} (Regular)`, isCheck: false },
       ];
 
   let curX = L;
@@ -138,8 +159,10 @@ function drawLegend(doc, isPontosFaltantes, L, PW) {
   }
 
   const subtitulo = isPontosFaltantes
-    ? "Cálculo: Meta anual de 20 pontos (5,0 x 4)  •  Registro Institucional"
-    : "Cálculo contínuo: Soma das notas lançadas / 4  •  Registro Institucional";
+    ? `Cálculo: Meta anual de ${fmtPt(metaPts)} pontos (${mAprStr} x ${qtdPer} ${rotPl})  •  Registro Institucional`
+    : politica?.formula_calculo === "SOMA"
+    ? `Cálculo cumulativo por Soma (${qtdPer} ${rotPl})  •  Registro Institucional`
+    : `Cálculo contínuo: Soma das notas lançadas / ${qtdPer} (${rotPl})  •  Registro Institucional`;
 
   doc.font("Helvetica-Oblique").fontSize(6.5).fillColor("#94a3b8")
     .text(subtitulo, L, legY + 2.5, { width: PW, align: "right", lineBreak: false });
@@ -155,7 +178,7 @@ export async function gerarMediaAnualPdf(req, res) {
     }
 
     const { turmaId } = req.params;
-    const ano = parseInt(req.query.ano) || new Date().getFullYear();
+    const ano = parseInt(req.query.ano_letivo || req.query.ano, 10) || anoLetivoPadrao();
     const modo = String(req.query.modo || "media").toLowerCase();
     const isPontosFaltantes = modo === "faltantes" || modo === "pontos";
     const db = req.db || pool;
@@ -166,7 +189,7 @@ export async function gerarMediaAnualPdf(req, res) {
       [escola_id]
     );
 
-    // 2) Dados da Turma
+    // 2) Dados da Turma + Política Avaliativa da Turma/Rede
     const [[turmaInfo]] = await db.query(
       "SELECT id, nome, turno, serie FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1",
       [turmaId, escola_id]
@@ -174,6 +197,16 @@ export async function gerarMediaAnualPdf(req, res) {
     if (!turmaInfo) {
       return res.status(404).json({ ok: false, error: "Turma não encontrada." });
     }
+
+    const politica = await resolverPoliticaAvaliativaTurma(db, {
+      escolaId: escola_id,
+      anoLetivo: ano,
+      turmaId: Number(turmaId),
+    });
+    const mediaAprovacao = Number(politica.media_aprovacao ?? 5.0);
+    const mediaDestaque = Number(politica.media_destaque ?? 7.0);
+    const qtdPeriodos = Number(politica.quantidade_periodos ?? 4);
+    const metaPontos = Number(politica.meta_pontos_anual ?? round2(mediaAprovacao * qtdPeriodos));
 
     // Sincroniza diário e reconcilia disciplinas da turma antes de emitir o PDF oficial
     await reconciliarNotasComModulacao(db, escola_id, { turma_id: Number(turmaId) }).catch(() => {});
@@ -189,7 +222,7 @@ export async function gerarMediaAnualPdf(req, res) {
       [turmaId, escola_id, ano]
     );
 
-    // 4) Consolidação canônica de disciplinas, médias e somas (elimina colunas duplicadas de alunos transferidos)
+    // 4) Consolidação canônica de disciplinas, médias e somas respeitando política avaliativa
     const alunoIds = alunos.map(a => a.id);
     const { disciplinas, mediasMap, somasMap } = await consolidarNotasDaTurma(db, {
       escola_id,
@@ -197,6 +230,7 @@ export async function gerarMediaAnualPdf(req, res) {
       alunoIds,
       ano,
       incluirModulacaoSemNota: true,
+      politicaAvaliativa: politica,
     });
 
     // 6) Logos da Escola
@@ -228,9 +262,9 @@ export async function gerarMediaAnualPdf(req, res) {
     doc.pipe(pt);
 
     // Cabeçalho da página 1
-    await drawHeader(doc, escola, logos, L, PW);
-    drawMetaBar(doc, turmaInfo, ano, alunos.length, isPontosFaltantes, L, PW);
-    drawLegend(doc, isPontosFaltantes, L, PW);
+    await drawHeader(doc, politica.escola || escola, logos, politica, L, PW);
+    drawMetaBar(doc, turmaInfo, ano, alunos.length, isPontosFaltantes, politica, L, PW);
+    drawLegend(doc, isPontosFaltantes, politica, L, PW);
 
     // 8) Cálculo das colunas da tabela
     const colNumW = 22;
@@ -292,7 +326,7 @@ export async function gerarMediaAnualPdf(req, res) {
         // Quebra de página automática
         if (currentY + rowH > CONTENT_MAX_Y) {
           doc.addPage();
-          await drawHeader(doc, escola, logos, L, PW);
+          await drawHeader(doc, politica.escola || escola, logos, politica, L, PW);
 
           // Faixa de continuação
           const cY = doc.y;
@@ -316,8 +350,8 @@ export async function gerarMediaAnualPdf(req, res) {
           .filter(m => m !== undefined && m !== null);
         
         const isDestaque = isPontosFaltantes
-          ? mediasAluno.length > 0 && mediasAluno.every(m => m >= 5.0)
-          : mediasAluno.length > 0 && mediasAluno.every(m => m >= 7.0);
+          ? mediasAluno.length > 0 && mediasAluno.every(m => m >= mediaAprovacao)
+          : mediasAluno.length > 0 && mediasAluno.every(m => m >= mediaDestaque);
 
         // Nº
         doc.rect(L, currentY, colNumW, rowH).fillAndStroke("#f1f5f9", "#cbd5e1");
@@ -339,7 +373,7 @@ export async function gerarMediaAnualPdf(req, res) {
           const soma = somasMap[key];
 
           if (isPontosFaltantes) {
-            const pontos = calcularPontosFaltantes(media, soma);
+            const pontos = calcularPontosFaltantes(media, soma, { mediaAprovacao, qtdPeriodos, metaPontos });
             if (media === undefined || media === null) {
               doc.rect(cellX, currentY, discColW, rowH).fillAndStroke("#f8fafc", "#cbd5e1");
               doc.font("Helvetica-Bold").fontSize(7).fillColor("#94a3b8")
@@ -353,7 +387,7 @@ export async function gerarMediaAnualPdf(req, res) {
                 .text(pontos.toFixed(2).replace(".", ","), cellX, currentY + 3.2, { width: discColW, align: "center", lineBreak: false });
             }
           } else {
-            const cellInfo = getMediaColors(media);
+            const cellInfo = getMediaColors(media, { mediaAprovacao, mediaDestaque });
             doc.rect(cellX, currentY, discColW, rowH).fillAndStroke(cellInfo.bg, "#cbd5e1");
             doc.font("Helvetica-Bold").fontSize(7).fillColor(cellInfo.text)
               .text(cellInfo.label, cellX, currentY + 3.2, { width: discColW, align: "center", lineBreak: false });
@@ -369,7 +403,7 @@ export async function gerarMediaAnualPdf(req, res) {
       if (disciplinas.length > 0) {
         if (currentY + 16 > CONTENT_MAX_Y) {
           doc.addPage();
-          await drawHeader(doc, escola, logos, L, PW);
+          await drawHeader(doc, politica.escola || escola, logos, politica, L, PW);
           const cY = doc.y;
           doc.rect(L, cY, PW, 16).fillAndStroke("#f1f5f9", "#cbd5e1");
           doc.font("Helvetica-Bold").fontSize(7.5).fillColor(AZUL_TABELA)
@@ -382,9 +416,10 @@ export async function gerarMediaAnualPdf(req, res) {
           currentY += 17;
         }
 
+        const mAprStr = fmtPt(mediaAprovacao);
         const labelResumo = isPontosFaltantes
-          ? "TOTAL COM PONTOS FALTANTES (< 5,0):"
-          : "TOTAL ABAIXO DA MÉDIA (< 5,0):";
+          ? `TOTAL COM PONTOS FALTANTES (< ${mAprStr}):`
+          : `TOTAL ABAIXO DA MÉDIA (< ${mAprStr}):`;
 
         doc.rect(L, currentY, colNumW + colNomeW, 15).fillAndStroke("#fee2e2", "#fca5a5");
         doc.font("Helvetica-Bold").fontSize(7).fillColor("#b91c1c")
@@ -395,7 +430,7 @@ export async function gerarMediaAnualPdf(req, res) {
           let countAbaixo = 0;
           for (const a of alunos) {
             const val = mediasMap[`${a.id}_${d.id}`];
-            if (val !== undefined && val !== null && round2(val) < 5.0) {
+            if (val !== undefined && val !== null && round2(val) < mediaAprovacao) {
               countAbaixo++;
             }
           }
@@ -411,7 +446,7 @@ export async function gerarMediaAnualPdf(req, res) {
     // 9) Rodapés em todas as páginas com numeração "Página X de Y"
     const range = doc.bufferedPageRange();
     const dataEmissao = `${new Date().toLocaleDateString("pt-BR")} às ${new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
-    const docTipo = isPontosFaltantes ? "Pontos Faltantes (Meta 5,0)" : "Média Anual";
+    const docTipo = isPontosFaltantes ? `Pontos Faltantes (Meta ${fmtPt(mediaAprovacao)})` : "Média Anual";
     for (let i = range.start; i < range.start + range.count; i++) {
       doc.switchToPage(i);
       const FOOTER_Y = PAGE_H - 18;

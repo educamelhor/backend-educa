@@ -797,6 +797,7 @@ export function consolidarRegistrosNotasTurma({
   flagsRows = [],
   discsProfessor = new Set(),
   incluirModulacaoSemNota = false,
+  politicaAvaliativa = null,
 }) {
   const escIdNum = Number(escola_id);
   const discCatalogoById = new Map();
@@ -990,23 +991,52 @@ export function consolidarRegistrosNotasTurma({
     }
   }
 
-  // Passo 3: Agregar mapas finais
+  // Passo 3: Agregar mapas finais respeitando a política avaliativa (BIMESTRAL/TRIMESTRAL/SEMESTRAL/ANUAL e fórmula)
   const ancorasComNota = new Set();
   const notasBimestreMap = {};
   const acumuladorAnual = new Map();
+  const notasPorParPeriodo = new Map();
 
   for (const c of melhorCelula.values()) {
     ancorasComNota.add(c.ancora_id);
     const pairKey = `${c.aluno_id}_${c.ancora_id}`;
     notasBimestreMap[pairKey] = Number(c.nota);
     acumuladorAnual.set(pairKey, (acumuladorAnual.get(pairKey) || 0) + c.nota);
+    if (!notasPorParPeriodo.has(pairKey)) {
+      notasPorParPeriodo.set(pairKey, new Map());
+    }
+    notasPorParPeriodo.get(pairKey).set(Number(c.bimestre) || 1, Number(c.nota));
   }
+
+  const qtdPeriodos = Math.max(1, Number(politicaAvaliativa?.quantidade_periodos) || 4);
+  const formulaCalculo = String(politicaAvaliativa?.formula_calculo || "MEDIA_ARITMETICA").toUpperCase();
+  const pesosRaw = Array.isArray(politicaAvaliativa?.pesos_periodos)
+    ? politicaAvaliativa.pesos_periodos.map((w) => (Number(w) > 0 ? Number(w) : 1))
+    : null;
 
   const somasMap = {};
   const mediasMap = {};
   for (const [pairKey, somaBruta] of acumuladorAnual.entries()) {
-    somasMap[pairKey] = round2(somaBruta);
-    mediasMap[pairKey] = round2(somaBruta / 4.0);
+    if (formulaCalculo === "SOMA") {
+      somasMap[pairKey] = round2(somaBruta);
+      mediasMap[pairKey] = round2(somaBruta);
+    } else if (formulaCalculo === "MEDIA_PONDERADA" && pesosRaw && pesosRaw.length > 0) {
+      const mapaPeriodos = notasPorParPeriodo.get(pairKey) || new Map();
+      let somaPond = 0;
+      let somaPesos = 0;
+      for (let p = 1; p <= qtdPeriodos; p++) {
+        const pesoP = pesosRaw[p - 1] !== undefined ? pesosRaw[p - 1] : 1;
+        somaPesos += pesoP;
+        if (mapaPeriodos.has(p)) {
+          somaPond += Number(mapaPeriodos.get(p)) * pesoP;
+        }
+      }
+      somasMap[pairKey] = round2(somaPond);
+      mediasMap[pairKey] = round2(somaPond / Math.max(1, somaPesos));
+    } else {
+      somasMap[pairKey] = round2(somaBruta);
+      mediasMap[pairKey] = round2(somaBruta / qtdPeriodos);
+    }
   }
 
   const ancorasFinais = ancoras
@@ -1054,6 +1084,7 @@ export async function consolidarNotasDaTurma(
     flagsRows = [],
     discsProfessor = new Set(),
     incluirModulacaoSemNota = false,
+    politicaAvaliativa = null,
   }
 ) {
   if (!alunoIds || alunoIds.length === 0) {
@@ -1170,6 +1201,7 @@ export async function consolidarNotasDaTurma(
     flagsRows,
     discsProfessor,
     incluirModulacaoSemNota,
+    politicaAvaliativa,
   });
 }
 
