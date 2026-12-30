@@ -14,6 +14,17 @@
 // ============================================================================
 
 import { Router } from "express";
+import {
+  FUNDAMENTO_LEGAL_OFICIO_CT,
+  TIPOS_NOTIFICACAO_CT_SET,
+  calcularFrequenciaMensalPeDeMeiaLote,
+  calcularIndicadoresLegaisFrequenciaAluno,
+  carregarMapaReferenciaLegalTurmas,
+  ensureFrequenciaCtSchema,
+  obterTipoRedeEscola,
+  podeAcessarSigiloSaudeMental,
+  resolverCargaAnualTurma,
+} from "../utils/frequenciaLegalHelper.js";
 
 const router = Router();
 
@@ -57,6 +68,21 @@ function apenasLeituraProfessor(req, res, next) {
   next();
 }
 
+/**
+ * Bloqueia professores de rotas exclusivas da gestão escolar / Conselho Tutelar / Busca Ativa.
+ * Professores só consultam atestados de suas próprias turmas (/justificativas).
+ */
+function bloquearProfessorRotasGestao(req, res, next) {
+  const perfil = String(req.user?.perfil || "").toLowerCase().trim();
+  if (PERFIS_SOMENTE_LEITURA.has(perfil)) {
+    return res.status(403).json({
+      error: "Acesso negado",
+      message: "Acesso restrito à equipe gestora, orientação educacional e secretaria escolar.",
+    });
+  }
+  next();
+}
+
 // Aplica bloquearDisciplinar em TODAS as rotas deste router
 router.use(bloquearDisciplinar);
 
@@ -68,7 +94,8 @@ router.use(bloquearDisciplinar);
 // LGPD: professor acessa apenas turmas em que leciona (ano letivo corrente)
 router.get("/justificativas", async (req, res) => {
   try {
-    const { escola_id, turma_id, tipo } = req.query;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.query.escola_id);
+    const { turma_id, tipo } = req.query;
     if (!escola_id) return res.status(400).json({ error: "escola_id obrigatório" });
 
     const perfil = String(req.user?.perfil || "").toLowerCase();
@@ -187,7 +214,8 @@ router.get("/justificativas", async (req, res) => {
 // Verifica duplicata (mesmo aluno + tipo + período) antes de inserir
 router.post("/justificativas", apenasLeituraProfessor, async (req, res) => {
   try {
-    const { escola_id, turma_id, aluno_id, tipo, data_inicio, data_fim, dias, observacao } = req.body;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.body?.escola_id);
+    const { turma_id, aluno_id, tipo, data_inicio, data_fim, dias, observacao } = req.body;
     if (!escola_id || !aluno_id || !tipo || !data_inicio || !data_fim) {
       return res.status(400).json({ error: "Campos obrigatórios: escola_id, aluno_id, tipo, data_inicio, data_fim" });
     }
@@ -207,7 +235,7 @@ router.post("/justificativas", apenasLeituraProfessor, async (req, res) => {
       });
     }
 
-    const registrado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? null;
+    const registrado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? req.user?.id ?? null;
 
     const [result] = await req.db.query(
       `INSERT INTO frequencia_justificativas
@@ -298,9 +326,10 @@ router.delete("/justificativas/:id", apenasLeituraProfessor, async (req, res) =>
 // ─────────────────────────────────────────────────
 
 // GET /api/frequencia/busca-ativa
-router.get("/busca-ativa", async (req, res) => {
+router.get("/busca-ativa", bloquearProfessorRotasGestao, async (req, res) => {
   try {
-    const { escola_id, turma_id, aluno_id } = req.query;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.query.escola_id);
+    const { turma_id, aluno_id } = req.query;
     if (!escola_id) return res.status(400).json({ error: "escola_id obrigatório" });
 
     let sql = `
@@ -336,7 +365,8 @@ router.get("/busca-ativa", async (req, res) => {
 // Verifica duplicata antes de inserir (mesmo aluno + data + meio + resultado)
 router.post("/busca-ativa", apenasLeituraProfessor, async (req, res) => {
   try {
-    const { escola_id, turma_id, aluno_id, data_contato, meio_contato, resultado, observacao } = req.body;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.body?.escola_id);
+    const { turma_id, aluno_id, data_contato, meio_contato, resultado, observacao } = req.body;
     if (!escola_id || !aluno_id || !meio_contato || !resultado) {
       return res.status(400).json({ error: "Campos obrigatórios: escola_id, aluno_id, meio_contato, resultado" });
     }
@@ -358,7 +388,7 @@ router.post("/busca-ativa", apenasLeituraProfessor, async (req, res) => {
       });
     }
 
-    const registrado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? null;
+    const registrado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? req.user?.id ?? null;
 
     const [result] = await req.db.query(
       `INSERT INTO frequencia_busca_ativa
@@ -395,7 +425,7 @@ router.put("/busca-ativa/:id", apenasLeituraProfessor, async (req, res) => {
       return res.status(404).json({ error: "Registro não encontrado" });
     }
 
-    const editado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? null;
+    const editado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? req.user?.id ?? null;
 
     await req.db.query(
       `UPDATE frequencia_busca_ativa
@@ -439,16 +469,16 @@ router.delete("/busca-ativa/:id", apenasLeituraProfessor, async (req, res) => {
 // ─────────────────────────────────────────────────
 
 // GET /api/frequencia/relatorios/faltosos
-router.get("/relatorios/faltosos", async (req, res) => {
+router.get("/relatorios/faltosos", bloquearProfessorRotasGestao, async (req, res) => {
   try {
-    const { escola_id, turma_id, periodo = "ano_letivo" } = req.query;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.query.escola_id);
+    const { turma_id, periodo = "ano_letivo", mes_referencia = null } = req.query;
     if (!escola_id) return res.status(400).json({ error: "escola_id obrigatório" });
 
     const anoLetivo = Number(req.query.ano) || new Date().getFullYear();
 
     // Determina filtro de bimestres conforme período solicitado (conectado à Governança > Ano Letivo)
     let bimestresFiltro = [1, 2, 3, 4];
-    let cargaAulasReferencia = 1000; // Carga anual de referência (200 dias * 5h-aula)
     try {
       const hoje = new Date().toISOString().slice(0, 10);
       const [pRows] = await req.db.query(
@@ -476,10 +506,8 @@ router.get("/relatorios/faltosos", async (req, res) => {
 
       if (periodo === "bimestre_atual") {
         bimestresFiltro = [bimAtual];
-        cargaAulasReferencia = 250;
       } else if (periodo === "semestre") {
         bimestresFiltro = bimAtual <= 2 ? [1, 2] : [3, 4];
-        cargaAulasReferencia = 500;
       }
     } catch (_) {}
 
@@ -489,8 +517,15 @@ router.get("/relatorios/faltosos", async (req, res) => {
       SELECT
         a.id AS aluno_id,
         a.estudante AS aluno_nome,
+        COALESCE(t_mat.id, t_al.id) AS turma_id_efetiva,
         COALESCE(t_mat.nome, t_al.nome, '—') AS turma_nome,
-        COALESCE(nf.total_faltas, 0) AS total_faltas,
+        COALESCE(t_mat.etapa, t_al.etapa, '') AS turma_etapa,
+        COALESCE(t_mat.serie, t_al.serie, '') AS turma_serie,
+        COALESCE(t_mat.serie_ordem, t_al.serie_ordem) AS turma_serie_ordem,
+        COALESCE(t_mat.turno, t_al.turno, '') AS turma_turno,
+        COALESCE(t_mat.regime, t_al.regime, 'anual') AS turma_regime,
+        COALESCE(nf.total_faltas_periodo, 0) AS total_faltas,
+        COALESCE(nf.total_faltas_ano, 0) AS total_faltas_ano,
         COALESCE(jf.dias_justificados, 0) AS justificadas
       FROM alunos a
       LEFT JOIN matriculas m
@@ -501,9 +536,11 @@ router.get("/relatorios/faltosos", async (req, res) => {
       LEFT JOIN turmas t_mat ON t_mat.id = m.turma_id
       LEFT JOIN turmas t_al ON t_al.id = a.turma_id
       LEFT JOIN (
-        SELECT aluno_id, SUM(COALESCE(faltas, 0)) AS total_faltas
+        SELECT aluno_id,
+               SUM(CASE WHEN bimestre IN (${phBim}) THEN COALESCE(faltas, 0) ELSE 0 END) AS total_faltas_periodo,
+               SUM(COALESCE(faltas, 0)) AS total_faltas_ano
           FROM notas
-         WHERE escola_id = ? AND ano = ? AND bimestre IN (${phBim})
+         WHERE escola_id = ? AND ano = ?
          GROUP BY aluno_id
       ) nf ON nf.aluno_id = a.id
       LEFT JOIN (
@@ -518,9 +555,9 @@ router.get("/relatorios/faltosos", async (req, res) => {
 
     const params = [
       anoLetivo,
+      ...bimestresFiltro,
       escola_id,
       anoLetivo,
-      ...bimestresFiltro,
       escola_id,
       anoLetivo,
       anoLetivo,
@@ -535,32 +572,124 @@ router.get("/relatorios/faltosos", async (req, res) => {
     sql += `
       HAVING total_faltas > 0
       ORDER BY total_faltas DESC
-      LIMIT 100
+      LIMIT 150
     `;
 
     const [rows] = await req.db.query(sql, params);
-    const formatados = (rows || []).map((r) => {
-      const totalFaltas = Number(r.total_faltas || 0);
-      // Estima aulas justificadas (média de 5 aulas/dia letivo coberto por atestado, limitado a totalFaltas)
-      const aulasJustificadas = Math.min(totalFaltas, Number(r.justificadas || 0) * 5);
-      const naoJustificadas = Math.max(0, totalFaltas - aulasJustificadas);
-      const percFreq = Math.max(
-        0,
-        Math.min(100, Number((((cargaAulasReferencia - totalFaltas) / cargaAulasReferencia) * 100).toFixed(1)))
-      );
+    const listaBruta = rows || [];
+
+    const turmaIdsPresentes = [
+      ...new Set(listaBruta.map((r) => Number(r.turma_id_efetiva)).filter((n) => n > 0)),
+    ];
+
+    const [mapaTurmasRef, tipoRede] = await Promise.all([
+      carregarMapaReferenciaLegalTurmas(req.db, {
+        escola_id,
+        ano_letivo: anoLetivo,
+        turma_ids: turmaIdsPresentes,
+      }),
+      obterTipoRedeEscola(req.db, escola_id),
+    ]);
+
+    const vinculosPeDeMeia = listaBruta.map((r) => {
+      const tId = Number(r.turma_id_efetiva || 0);
+      const refTurma =
+        mapaTurmasRef.get(tId) ||
+        resolverCargaAnualTurma({
+          turma: {
+            nome: r.turma_nome,
+            etapa: r.turma_etapa,
+            serie: r.turma_serie,
+            serie_ordem: r.turma_serie_ordem,
+            turno: r.turma_turno,
+            regime: r.turma_regime,
+          },
+          cargasRows: [],
+        });
       return {
-        aluno_id: r.aluno_id,
-        aluno_nome: r.aluno_nome,
-        turma_nome: r.turma_nome,
-        total_faltas: totalFaltas,
-        justificadas: aulasJustificadas,
-        dias_atestado: Number(r.justificadas || 0),
-        nao_justificadas: naoJustificadas,
-        percentual_frequencia: percFreq,
+        aluno_id: Number(r.aluno_id),
+        turma_id: tId,
+        is_agrupamento: false,
+        is_ensino_medio: Boolean(refTurma.is_ensino_medio),
       };
     });
 
-    res.json(formatados);
+    const peDeMeiaLote = await calcularFrequenciaMensalPeDeMeiaLote(req.db, {
+      escola_id,
+      ano_letivo: anoLetivo,
+      tipo_rede: tipoRede,
+      vinculosAlunos: vinculosPeDeMeia,
+      mes_referencia,
+    });
+
+    const fatorPeriodo = bimestresFiltro.length / 4;
+
+    const formatados = listaBruta.map((r) => {
+      const tId = Number(r.turma_id_efetiva || 0);
+      const refTurma =
+        mapaTurmasRef.get(tId) ||
+        resolverCargaAnualTurma({
+          turma: {
+            nome: r.turma_nome,
+            etapa: r.turma_etapa,
+            serie: r.turma_serie,
+            serie_ordem: r.turma_serie_ordem,
+            turno: r.turma_turno,
+            regime: r.turma_regime,
+          },
+          cargasRows: [],
+        });
+
+      const totalFaltasPeriodo = Number(r.total_faltas || 0);
+      const totalFaltasAno = Number(r.total_faltas_ano || totalFaltasPeriodo);
+      const diasAtestadoAno = Number(r.justificadas || 0);
+      const aulasPorDia = Number(refTurma.aulas_por_dia_referencia || 5);
+
+      const aulasJustificadasPeriodo = Math.min(totalFaltasPeriodo, diasAtestadoAno * aulasPorDia);
+      const naoJustificadasPeriodo = Math.max(0, totalFaltasPeriodo - aulasJustificadasPeriodo);
+
+      const cargaPeriodoRef = Math.max(
+        1,
+        Math.round(Number(refTurma.carga_anual_referencia_aulas || 1000) * fatorPeriodo)
+      );
+      const percFreqPeriodo = Math.max(
+        0,
+        Math.min(
+          100,
+          Number((((cargaPeriodoRef - naoJustificadasPeriodo) / cargaPeriodoRef) * 100).toFixed(1))
+        )
+      );
+
+      const indicadoresLegais = calcularIndicadoresLegaisFrequenciaAluno({
+        total_faltas_ano: totalFaltasAno,
+        dias_justificados_ano: diasAtestadoAno,
+        referenciaTurma: refTurma,
+        peDeMeia: peDeMeiaLote.por_aluno.get(Number(r.aluno_id)) || null,
+      });
+
+      return {
+        aluno_id: r.aluno_id,
+        aluno_nome: r.aluno_nome,
+        turma_id: tId || null,
+        turma_nome: r.turma_nome,
+        total_faltas: totalFaltasPeriodo,
+        total_faltas_ano: totalFaltasAno,
+        justificadas: aulasJustificadasPeriodo,
+        dias_atestado: diasAtestadoAno,
+        nao_justificadas: naoJustificadasPeriodo,
+        percentual_frequencia: percFreqPeriodo,
+        ...indicadoresLegais,
+      };
+    });
+
+    // Ordena priorizando maior risco percentual legal (Lei nº 15.231/2025), seguido do total de faltas
+    formatados.sort(
+      (a, b) =>
+        b.percentual_faltas_nao_justificadas_ano - a.percentual_faltas_nao_justificadas_ano ||
+        b.total_faltas - a.total_faltas
+    );
+
+    res.json(formatados.slice(0, 100));
   } catch (err) {
     console.error("[FREQUENCIA] Erro ao gerar relatório faltosos:", err.message);
     res.status(500).json({ error: "Erro interno" });
@@ -572,16 +701,23 @@ router.get("/relatorios/faltosos", async (req, res) => {
 // ─────────────────────────────────────────────────
 
 // GET /api/frequencia/conselho-tutelar/relatorio
-router.get("/conselho-tutelar/relatorio", async (req, res) => {
+router.get("/conselho-tutelar/relatorio", bloquearProfessorRotasGestao, async (req, res) => {
   try {
-    const { escola_id, aluno_id } = req.query;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.query.escola_id);
+    const { aluno_id, mes_referencia = null } = req.query;
     if (!escola_id || !aluno_id) return res.status(400).json({ error: "escola_id e aluno_id obrigatórios" });
 
     const anoLetivo = Number(req.query.ano) || new Date().getFullYear();
 
     const [[aluno]] = await req.db.query(
       `SELECT a.estudante AS aluno_nome,
-              COALESCE(t_mat.nome, t.nome) AS turma_nome
+              COALESCE(t_mat.id, t.id) AS turma_id_efetiva,
+              COALESCE(t_mat.nome, t.nome) AS turma_nome,
+              COALESCE(t_mat.etapa, t.etapa, '') AS turma_etapa,
+              COALESCE(t_mat.serie, t.serie, '') AS turma_serie,
+              COALESCE(t_mat.serie_ordem, t.serie_ordem) AS turma_serie_ordem,
+              COALESCE(t_mat.turno, t.turno, '') AS turma_turno,
+              COALESCE(t_mat.regime, t.regime, 'anual') AS turma_regime
          FROM alunos a
          LEFT JOIN matriculas m ON m.aluno_id = a.id AND m.escola_id = a.escola_id AND m.ano_letivo = ? AND m.status IN ('ativo', 'matriculado')
          LEFT JOIN turmas t_mat ON t_mat.id = m.turma_id
@@ -590,6 +726,10 @@ router.get("/conselho-tutelar/relatorio", async (req, res) => {
         LIMIT 1`,
       [anoLetivo, aluno_id, escola_id]
     );
+
+    if (!aluno) {
+      return res.status(404).json({ error: "Estudante não localizado nesta unidade escolar." });
+    }
 
     const [justificativas] = await req.db.query(
       "SELECT * FROM frequencia_justificativas WHERE aluno_id = ? AND escola_id = ? ORDER BY data_inicio DESC",
@@ -608,22 +748,85 @@ router.get("/conselho-tutelar/relatorio", async (req, res) => {
       [aluno_id, escola_id, anoLetivo]
     );
 
-    const totalDiasAtestado = justificativas.reduce((s, j) => s + (Number(j.dias) || 1), 0);
+    const turmaEfetivaId = Number(aluno?.turma_id_efetiva || 0);
+    const [mapaTurmasRef, tipoRede] = await Promise.all([
+      turmaEfetivaId > 0
+        ? carregarMapaReferenciaLegalTurmas(req.db, {
+            escola_id,
+            ano_letivo: anoLetivo,
+            turma_ids: [turmaEfetivaId],
+          })
+        : Promise.resolve(new Map()),
+      obterTipoRedeEscola(req.db, escola_id),
+    ]);
+
+    const refTurma =
+      mapaTurmasRef.get(turmaEfetivaId) ||
+      resolverCargaAnualTurma({
+        turma: {
+          nome: aluno?.turma_nome,
+          etapa: aluno?.turma_etapa,
+          serie: aluno?.turma_serie,
+          serie_ordem: aluno?.turma_serie_ordem,
+          turno: aluno?.turma_turno,
+          regime: aluno?.turma_regime,
+        },
+        cargasRows: [],
+      });
+
+    const peDeMeiaLote = await calcularFrequenciaMensalPeDeMeiaLote(req.db, {
+      escola_id,
+      ano_letivo: anoLetivo,
+      tipo_rede: tipoRede,
+      vinculosAlunos: [
+        {
+          aluno_id: Number(aluno_id),
+          turma_id: turmaEfetivaId,
+          is_agrupamento: false,
+          is_ensino_medio: Boolean(refTurma.is_ensino_medio),
+        },
+      ],
+      mes_referencia,
+    });
+
+    // Filtra dias de atestado pertencentes ao ano letivo avaliado para o cálculo anual
+    const justificativasAno = (justificativas || []).filter((j) => {
+      const ini = j.data_inicio ? String(j.data_inicio).slice(0, 4) : "";
+      const fim = j.data_fim ? String(j.data_fim).slice(0, 4) : "";
+      return Number(ini) === anoLetivo || Number(fim) === anoLetivo;
+    });
+
+    const totalDiasAtestado = justificativasAno.reduce((s, j) => s + (Number(j.dias) || 1), 0);
     const totalFaltasReais = Number(faltasRow?.total_faltas_notas || 0);
-    const faltasJustificadas = Math.min(totalFaltasReais, totalDiasAtestado * 5);
+    const aulasPorDia = Number(refTurma.aulas_por_dia_referencia || 5);
+    const faltasJustificadas = Math.min(totalFaltasReais, totalDiasAtestado * aulasPorDia);
     const faltasNaoJustificadas = Math.max(0, totalFaltasReais - faltasJustificadas);
 
+    const indicadoresLegais = calcularIndicadoresLegaisFrequenciaAluno({
+      total_faltas_ano: totalFaltasReais,
+      faltas_nao_justificadas_ano: faltasNaoJustificadas,
+      dias_justificados_ano: totalDiasAtestado,
+      referenciaTurma: refTurma,
+      peDeMeia: peDeMeiaLote.por_aluno.get(Number(aluno_id)) || null,
+    });
+
     res.json({
+      aluno_id: Number(aluno_id),
       aluno_nome: aluno?.aluno_nome || "",
+      turma_id: turmaEfetivaId || null,
       turma_nome: aluno?.turma_nome || "",
+      tipo_rede: tipoRede,
+      fundamento_legal: FUNDAMENTO_LEGAL_OFICIO_CT,
+      pode_acessar_sigilo_saude_mental: podeAcessarSigiloSaudeMental(req.user?.perfil),
       total_faltas: totalFaltasReais,
       justificadas: faltasJustificadas,
       dias_atestado: totalDiasAtestado,
       nao_justificadas: faltasNaoJustificadas,
+      ...indicadoresLegais,
       busca_ativa_total: buscaAtiva.length,
-      justificativas: justificativas.map(j => ({
+      justificativas: justificativas.map((j) => ({
         ...j,
-        tipo_label: j.tipo?.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase()),
+        tipo_label: j.tipo?.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
       })),
       busca_ativa: buscaAtiva,
     });
@@ -634,24 +837,38 @@ router.get("/conselho-tutelar/relatorio", async (req, res) => {
 });
 
 // GET /api/frequencia/conselho-tutelar/encaminhamentos
-router.get("/conselho-tutelar/encaminhamentos", async (req, res) => {
+router.get("/conselho-tutelar/encaminhamentos", bloquearProfessorRotasGestao, async (req, res) => {
   try {
-    const { escola_id } = req.query;
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.query.escola_id);
     if (!escola_id) return res.status(400).json({ error: "escola_id obrigatório" });
 
-    const [rows] = await req.db.query(`
-      SELECT
-        fec.*,
-        a.estudante AS aluno_nome,
-        t.nome AS turma_nome,
-        u.nome AS registrado_por_nome
-      FROM frequencia_encaminhamentos_ct fec
-      LEFT JOIN alunos a ON fec.aluno_id = a.id
-      LEFT JOIN turmas t ON fec.turma_id = t.id
-      LEFT JOIN usuarios u ON fec.registrado_por = u.id
-      WHERE fec.escola_id = ?
-      ORDER BY fec.criado_em DESC
-    `, [escola_id]);
+    await ensureFrequenciaCtSchema(req.db);
+
+    const autorizadoSigilo = podeAcessarSigiloSaudeMental(req.user?.perfil);
+
+    // Zero-Trust LGPD Arts. 11 e 14: registros de saúde mental/automutilação são
+    // filtrados diretamente no SQL para qualquer perfil fora de diretor, vice_diretor, orientador e psicologo.
+    const filtroSigiloSql = autorizadoSigilo
+      ? ""
+      : "AND COALESCE(fec.tipo_notificacao, 'INFREQUENCIA_LDB_30PCT') <> 'PROTECAO_SAUDE_MENTAL_AUTOMUTILACAO' AND COALESCE(fec.sigiloso, 0) = 0";
+
+    const [rows] = await req.db.query(
+      `SELECT
+         fec.*,
+         COALESCE(fec.tipo_notificacao, 'INFREQUENCIA_LDB_30PCT') AS tipo_notificacao,
+         COALESCE(fec.sigiloso, 0) AS sigiloso,
+         a.estudante AS aluno_nome,
+         t.nome AS turma_nome,
+         u.nome AS registrado_por_nome
+       FROM frequencia_encaminhamentos_ct fec
+       LEFT JOIN alunos a ON fec.aluno_id = a.id
+       LEFT JOIN turmas t ON fec.turma_id = t.id
+       LEFT JOIN usuarios u ON fec.registrado_por = u.id
+       WHERE fec.escola_id = ?
+         ${filtroSigiloSql}
+       ORDER BY fec.criado_em DESC`,
+      [escola_id]
+    );
 
     res.json(rows);
   } catch (err) {
@@ -663,19 +880,64 @@ router.get("/conselho-tutelar/encaminhamentos", async (req, res) => {
 // POST /api/frequencia/conselho-tutelar/encaminhamentos
 router.post("/conselho-tutelar/encaminhamentos", apenasLeituraProfessor, async (req, res) => {
   try {
-    const { escola_id, turma_id, aluno_id, motivo } = req.body;
-    if (!escola_id || !aluno_id) return res.status(400).json({ error: "escola_id e aluno_id obrigatórios" });
+    const escola_id = Number(req.escola_id || req.user?.escola_id || req.body?.escola_id);
+    const {
+      turma_id,
+      aluno_id,
+      motivo,
+      tipo_notificacao = "INFREQUENCIA_LDB_30PCT",
+    } = req.body;
 
-    const registrado_por = req.user?.id || null;
+    if (!escola_id || !aluno_id) {
+      return res.status(400).json({ error: "escola_id e aluno_id obrigatórios" });
+    }
+
+    const tipoNorm = String(tipo_notificacao || "INFREQUENCIA_LDB_30PCT").trim().toUpperCase();
+    if (!TIPOS_NOTIFICACAO_CT_SET.has(tipoNorm)) {
+      return res.status(400).json({
+        error: "Categoria legal inválida",
+        message:
+          "tipo_notificacao deve ser um dos valores: INFREQUENCIA_LDB_30PCT, EVASAO_ECA, VIOLENCIA_ESCOLAR ou PROTECAO_SAUDE_MENTAL_AUTOMUTILACAO.",
+      });
+    }
+
+    const ehSigiloSaudeMental = tipoNorm === "PROTECAO_SAUDE_MENTAL_AUTOMUTILACAO";
+    if (ehSigiloSaudeMental && !podeAcessarSigiloSaudeMental(req.user?.perfil)) {
+      return res.status(403).json({
+        error: "Acesso restrito — Sigilo LGPD (Arts. 11 e 14)",
+        message:
+          "Notificações sigilosas de proteção à saúde mental e automutilação são restritas a Diretor, Vice-Diretor, Orientador Educacional e Psicólogo Escolar.",
+      });
+    }
+
+    // Valida vínculo real do estudante com a unidade autenticada (Anti-IDOR)
+    const [[alunoVinc]] = await req.db.query(
+      "SELECT id FROM alunos WHERE id = ? AND escola_id = ? LIMIT 1",
+      [aluno_id, escola_id]
+    );
+    if (!alunoVinc) {
+      return res.status(404).json({ error: "Estudante não pertence a esta unidade escolar." });
+    }
+
+    await ensureFrequenciaCtSchema(req.db);
+
+    const registrado_por = req.user?.usuario_id ?? req.user?.usuarioId ?? req.user?.id ?? null;
+    const sigiloso = ehSigiloSaudeMental ? 1 : 0;
 
     const [result] = await req.db.query(
       `INSERT INTO frequencia_encaminhamentos_ct
-        (escola_id, turma_id, aluno_id, motivo, registrado_por)
-       VALUES (?, ?, ?, ?, ?)`,
-      [escola_id, turma_id || null, aluno_id, motivo || null, registrado_por]
+        (escola_id, turma_id, aluno_id, tipo_notificacao, sigiloso, motivo, registrado_por)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [escola_id, turma_id || null, aluno_id, tipoNorm, sigiloso, motivo || null, registrado_por]
     );
 
-    res.status(201).json({ id: result.insertId, message: "Encaminhamento registrado" });
+    res.status(201).json({
+      id: result.insertId,
+      tipo_notificacao: tipoNorm,
+      sigiloso: Boolean(sigiloso),
+      fundamento_legal: FUNDAMENTO_LEGAL_OFICIO_CT,
+      message: "Encaminhamento registrado com sucesso",
+    });
   } catch (err) {
     console.error("[FREQUENCIA] Erro ao registrar encaminhamento:", err.message);
     res.status(500).json({ error: "Erro interno" });

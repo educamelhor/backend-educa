@@ -9,6 +9,13 @@ import multer from 'multer';
 import * as XLSX from 'xlsx';
 import pool from '../db.js';
 import { resolverDisciplina, norm } from '../utils/disciplinasHelper.js';
+import {
+  calcularFrequenciaMensalPeDeMeiaLote,
+  calcularIndicadoresLegaisFrequenciaAluno,
+  carregarMapaReferenciaLegalTurmas,
+  obterTipoRedeEscola,
+  resolverCargaAnualTurma,
+} from '../utils/frequenciaLegalHelper.js';
 
 const router = express.Router();
 const upload = multer({
@@ -142,7 +149,7 @@ router.get('/turma/:turmaId', async (req, res) => {
       } catch (_) {}
     } else {
       const [[tReg]] = await pool.query(
-        `SELECT id, nome, serie, turno, etapa, ano, COALESCE(regime, 'anual') AS regime
+        `SELECT id, nome, serie, serie_ordem, turno, etapa, ano, COALESCE(regime, 'anual') AS regime
          FROM turmas
          WHERE id = ? AND escola_id = ?
          LIMIT 1`,
@@ -218,10 +225,64 @@ router.get('/turma/:turmaId', async (req, res) => {
       };
     } catch (_) {}
 
+    // Referência Legal (Carga Anual Dinâmica + Lei nº 15.231/2025 + Pé-de-Meia)
+    const [mapaRefTurma, tipoRede] = await Promise.all([
+      !isAgrupamento
+        ? carregarMapaReferenciaLegalTurmas(pool, {
+            escola_id,
+            ano_letivo: anoEfetivo,
+            turma_ids: [turmaId],
+          })
+        : Promise.resolve(new Map()),
+      obterTipoRedeEscola(pool, escola_id),
+    ]);
+
+    let refLegalTurma =
+      mapaRefTurma.get(turmaId) ||
+      resolverCargaAnualTurma({
+        turma,
+        cargasRows: [],
+      });
+
+    if (isAgrupamento) {
+      try {
+        const [[agrCarga]] = await pool.query(
+          `SELECT COALESCE(SUM(COALESCE(aulas, 0)), 0) AS aulas_semanais
+             FROM agrupamento_modulacao
+            WHERE agrupamento_id = ?`,
+          [turmaId]
+        );
+        const semAulas = Number(agrCarga?.aulas_semanais || 0);
+        if (semAulas > 0) {
+          const semMult = String(turma.regime || 'anual').toLowerCase() === 'semestral' ? 20 : 40;
+          const cargaAgr = Math.round(semAulas * semMult);
+          refLegalTurma = {
+            ...refLegalTurma,
+            carga_anual_referencia_aulas: cargaAgr,
+            origem_carga_referencia: 'agrupamento_modulacao',
+          };
+        }
+      } catch (_) {}
+    }
+
+    const isEscolaPublica = String(tipoRede || '').toUpperCase().startsWith('PUBLICA_');
+    const elegivelPeDeMeiaTurma = isEscolaPublica && Boolean(refLegalTurma.is_ensino_medio);
+
+    const referenciaLegalPayload = {
+      carga_anual_referencia_aulas: refLegalTurma.carga_anual_referencia_aulas,
+      origem_carga_referencia: refLegalTurma.origem_carga_referencia,
+      categoria_etapa: refLegalTurma.categoria_etapa,
+      limiar_ct_percentual: refLegalTurma.limiar_ct_percentual,
+      limite_reprovacao_percentual: refLegalTurma.limite_reprovacao_percentual,
+      tipo_rede: tipoRede,
+      elegivel_pe_de_meia: elegivelPeDeMeiaTurma,
+    };
+
     if (!alunos.length) {
       return res.json({
         ok: true,
         turma,
+        referencia_legal: referenciaLegalPayload,
         chamada_online: chamadaOnline,
         ano_letivo: anoEfetivo,
         total_alunos: 0,
@@ -413,11 +474,32 @@ router.get('/turma/:turmaId', async (req, res) => {
       faltasPorAluno[aId].disciplinas[dId].total += faltasNum;
     }
 
+    // 5.5. Calcula frequência mensal Pé-de-Meia (Lei nº 14.818/2024 + Decreto nº 11.901/2024)
+    const peDeMeiaLote = await calcularFrequenciaMensalPeDeMeiaLote(pool, {
+      escola_id,
+      ano_letivo: anoEfetivo,
+      tipo_rede: tipoRede,
+      vinculosAlunos: alunos.map((al) => ({
+        aluno_id: Number(al.aluno_id),
+        turma_id: turmaId,
+        is_agrupamento: Boolean(isAgrupamento),
+        is_ensino_medio: Boolean(refLegalTurma.is_ensino_medio),
+      })),
+      mes_referencia: req.query.mes_referencia || null,
+    });
+
     // 6. Monta o resultado final formatado
     const estudantes = alunos.map((al) => {
       const f = faltasPorAluno[al.aluno_id] || { b1: 0, b2: 0, b3: 0, b4: 0, total: 0, disciplinas: {} };
       const just = justificativasMap[al.aluno_id] || { b1: 0, b2: 0, b3: 0, b4: 0, total: 0, dias: 0, qtd: 0, detalhes: [] };
       const listaDisciplinas = Object.values(f.disciplinas);
+
+      const indicadoresLegais = calcularIndicadoresLegaisFrequenciaAluno({
+        total_faltas_ano: f.total,
+        dias_justificados_ano: Number(just.dias ?? just.total ?? 0),
+        referenciaTurma: refLegalTurma,
+        peDeMeia: peDeMeiaLote.por_aluno.get(Number(al.aluno_id)) || null,
+      });
 
       return {
         aluno_id: al.aluno_id,
@@ -434,6 +516,7 @@ router.get('/turma/:turmaId', async (req, res) => {
           total: f.total,
         },
         justificadas: just,
+        ...indicadoresLegais,
         disciplinas: listaDisciplinas,
       };
     });
@@ -441,6 +524,10 @@ router.get('/turma/:turmaId', async (req, res) => {
     return res.json({
       ok: true,
       turma,
+      referencia_legal: {
+        ...referenciaLegalPayload,
+        mes_referencia_pe_de_meia: peDeMeiaLote.mes_referencia,
+      },
       chamada_online: chamadaOnline,
       ano_letivo: anoEfetivo,
       total_alunos: estudantes.length,
@@ -715,9 +802,11 @@ router.post('/importar', upload.array('files'), async (req, res) => {
 
     // Modo Gravação Real no Boletim (tabela `notas`)
     const conn = await pool.getConnection();
+    let inTransaction = false;
     let totalGravados = 0;
     try {
       await conn.beginTransaction();
+      inTransaction = true;
 
       for (const item of lancamentosValidos) {
         await conn.query(
@@ -733,6 +822,7 @@ router.post('/importar', upload.array('files'), async (req, res) => {
       }
 
       await conn.commit();
+      inTransaction = false;
       logs.push(`🎉 Sucesso: ${totalGravados} registro(s) de faltas salvos no Boletim Escolar.`);
 
       return res.json({
@@ -752,7 +842,11 @@ router.post('/importar', upload.array('files'), async (req, res) => {
         logs,
       });
     } catch (errDb) {
-      await conn.rollback();
+      if (inTransaction) {
+        try {
+          await conn.rollback();
+        } catch (_) {}
+      }
       console.error('[secretaria-faltas] Erro ao gravar faltas no boletim:', errDb);
       return res.status(500).json({ ok: false, message: 'Erro ao gravar faltas no banco de dados: ' + errDb.message });
     } finally {
