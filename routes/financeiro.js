@@ -32,6 +32,8 @@ import { gerarBufferPdfPdaf } from "../services/pdafPdfService.js";
 import { mesclarArquivosDossiePdaf } from "../services/pdafMergeService.js";
 import { extrairRendimentoExtratoPdfBuffer } from "../services/pdafExtratoRendimentoExtractor.js";
 import { registrarHistoricoPrestacao } from "../services/creUniagService.js";
+import financeiroParticularRouter from "./financeiro_particular.js";
+import { ensureFinanceiroParticularSchema } from "../services/financeiroParticularService.js";
 
 const router = express.Router();
 
@@ -95,6 +97,9 @@ export async function verificarGovernancaAcessoFinanceiro({ db, user, escolaId }
   }
   return { ok: true };
 }
+
+// Trilho Rede Particular (/api/financeiro/particular/*) — possui guard próprio anti-ALUNO + RBAC + Governança CEO
+router.use("/particular", financeiroParticularRouter);
 
 router.use(async (req, res, next) => {
   try {
@@ -496,6 +501,7 @@ export async function ensureFinanceiroTables(dbConn = pool) {
         indicesDocExistentes.has("idx_fin_pdaf_doc_rend_mes") &&
         indicesDocExistentes.has("idx_fin_pdaf_doc_portaria")
       ) {
+        await ensureFinanceiroParticularSchema(dbConn);
         tablesEnsured = true;
         return;
       }
@@ -815,6 +821,7 @@ export async function ensureFinanceiroTables(dbConn = pool) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
+    await ensureFinanceiroParticularSchema(dbConn);
     tablesEnsured = true;
     } catch (err) {
       console.error("[FINANCEIRO][ENSURE_TABLES] Erro:", err?.message || err);

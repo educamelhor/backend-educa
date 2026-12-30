@@ -26,6 +26,13 @@ import {
   liquidarFaturaHorariosAtomica,
   estornarFaturaHorariosAtomica,
 } from "../services/escolaHorariosSchemaService.js";
+import {
+  ensureFinanceiroParticularSchema,
+  obterCredenciaisByokEscola,
+  consultarCobrancaAsaasByok,
+  timingSafeEqualStr,
+  hojeIsoBrasilia,
+} from "../services/financeiroParticularService.js";
 
 const router = express.Router();
 
@@ -289,6 +296,212 @@ router.post("/", rateLimitWebhook, async (req, res) => {
     }
     console.error("[Webhook Asaas Educa] Erro:", err);
     return res.status(500).json({ received: false, error: "Internal webhook error" });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// WEBHOOK ZERO-TRUST BYOK POR ESCOLA PARTICULAR (POST /api/webhooks/asaas-educa/escola/:escolaId)
+// Protocolo Bancário Inegociável (AGENTS.md §3.3 & §3.4):
+//   (a) crypto.timingSafeEqual no header asaas-access-token contra asaas_webhook_token_enc da escola (Fail-Closed);
+//   (b) Verificação ao vivo na API Asaas (GET /v3/payments/:id) usando EXCLUSIVAMENTE a chave BYOK da escola (zero fallback);
+//   (c) Conferência estrita de externalReference (EDUCA_PART_ESC_<escolaId>_TIT_<tituloId>) e valor;
+//   (d) Idempotência atômica (financeiro_part_webhook_events_log) e reversão automática em estornos/chargebacks.
+// ══════════════════════════════════════════════════════════════════════════════
+router.post("/escola/:escolaId", rateLimitWebhook, async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  if (!escolaId || escolaId <= 0) {
+    return res.status(400).json({ received: false, error: "Invalid escolaId" });
+  }
+
+  let recordedEventKey = null;
+  try {
+    await ensureFinanceiroParticularSchema(db);
+
+    // 1) Carrega exclusivamente as credenciais BYOK desta escola (Zero Fallback Cruzado!)
+    let cred = null;
+    try {
+      cred = await obterCredenciaisByokEscola(db, escolaId, { exigirChaveAtiva: true });
+    } catch (errCred) {
+      console.warn(`🚨 [Webhook BYOK Escola #${escolaId}] Credenciais BYOK indisponíveis:`, errCred?.message);
+      return res.status(503).json({ received: false, error: "Tenant BYOK credentials not active" });
+    }
+
+    // 2) Fail-Closed: exige token de webhook exclusivo da escola validado em tempo constante
+    if (!cred.webhookToken || cred.webhookToken.length < 16) {
+      console.error(`🚨 [Webhook BYOK Escola #${escolaId}] Bloqueado (Fail-Closed): token de webhook não configurado.`);
+      return res.status(503).json({ received: false, error: "Tenant webhook token not configured" });
+    }
+
+    const receivedToken = String(req.headers["asaas-access-token"] || "").trim();
+    if (!receivedToken || !timingSafeEqualStr(receivedToken, cred.webhookToken)) {
+      console.warn(`🚨 [Webhook BYOK Escola #${escolaId}] Bloqueado: asaas-access-token inválido.`);
+      return res.status(401).json({ received: false, error: "Unauthorized tenant webhook token" });
+    }
+
+    const { event, payment } = req.body || {};
+    if (!event || !payment?.id) {
+      return res.status(200).json({ received: true, note: "Payload sem evento de cobrança" });
+    }
+
+    const eventUpper = String(event).trim().toUpperCase();
+    const chargeId = String(payment.id).trim();
+    const eventosSuportados = new Set([
+      "PAYMENT_RECEIVED",
+      "PAYMENT_CONFIRMED",
+      "PAYMENT_OVERDUE",
+      "PAYMENT_REFUNDED",
+      "PAYMENT_CHARGEBACK_REQUESTED",
+      "PAYMENT_CHARGEBACK_DISPUTE",
+      "PAYMENT_DELETED",
+    ]);
+
+    if (!eventosSuportados.has(eventUpper)) {
+      return res.status(200).json({ received: true, ignored: true });
+    }
+
+    // 3) Verificação Zero-Trust ao vivo na API Asaas com a chave BYOK da própria escola
+    const cobrancaReal = await consultarCobrancaAsaasByok(cred, chargeId);
+    if (!cobrancaReal || !cobrancaReal.id) {
+      console.warn(`🚨 [Webhook BYOK Escola #${escolaId}] Cobrança ${chargeId} não existe na conta Asaas BYOK da escola.`);
+      return res.status(403).json({ received: false, error: "Unverified charge on tenant Asaas BYOK account" });
+    }
+
+    const realStatus = String(cobrancaReal.status || "").toUpperCase();
+    const realValue = Number(cobrancaReal.value || 0);
+    const extRef = String(cobrancaReal.externalReference || "").trim();
+
+    const matchPart = /^EDUCA_PART_ESC_(\d+)_TIT_(\d+)$/i.exec(extRef);
+    if (!matchPart || Number(matchPart[1]) !== escolaId) {
+      console.warn(
+        `🚨 [Webhook BYOK Escola #${escolaId}] Divergência de externalReference (${extRef}) para charge ${chargeId}.`
+      );
+      return res.status(403).json({ received: false, error: "ExternalReference tenant mismatch" });
+    }
+    const tituloRefId = Number(matchPart[2]);
+
+    const [[tituloRow]] = await db.query(
+      `SELECT id, escola_id, valor_liquido, status, gateway_charge_id
+         FROM financeiro_part_titulos
+        WHERE escola_id = ? AND id = ?
+        LIMIT 1`,
+      [escolaId, tituloRefId]
+    );
+    if (!tituloRow) {
+      return res.status(404).json({ received: false, error: "Title not found for tenant" });
+    }
+
+    // 4) Idempotência atômica
+    const eventKey = `PART:${escolaId}:${eventUpper}:${chargeId}:${realStatus}`;
+    try {
+      await db.query(
+        `INSERT INTO financeiro_part_webhook_events_log
+          (escola_id, event_key, event_type, gateway_charge_id, titulo_id, status_verificado_api)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [escolaId, eventKey, eventUpper, chargeId, tituloRow.id, realStatus]
+      );
+      recordedEventKey = eventKey;
+    } catch (dupErr) {
+      if (dupErr?.code === "ER_DUP_ENTRY") {
+        return res.status(200).json({ received: true, duplicate: true });
+      }
+      throw dupErr;
+    }
+
+    // 5) Liquidação ou Reversão Automática
+    if (eventUpper === "PAYMENT_RECEIVED" || eventUpper === "PAYMENT_CONFIRMED") {
+      if (!["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(realStatus)) {
+        return res.status(400).json({ received: false, error: "Status mismatch on Asaas API" });
+      }
+      if (realValue + 0.01 < Number(tituloRow.valor_liquido || 0)) {
+        console.error(
+          `🚨 [Webhook BYOK Escola #${escolaId}] Valor divergente no título #${tituloRow.id}: API=${realValue} vs Esperado=${tituloRow.valor_liquido}`
+        );
+        return res.status(400).json({ received: false, error: "Amount mismatch on Asaas API" });
+      }
+
+      const dataPagto =
+        /^\d{4}-\d{2}-\d{2}$/.test(String(cobrancaReal.paymentDate || cobrancaReal.clientPaymentDate || ""))
+          ? String(cobrancaReal.paymentDate || cobrancaReal.clientPaymentDate).slice(0, 10)
+          : hojeIsoBrasilia();
+
+      await db.query(
+        `UPDATE financeiro_part_titulos
+            SET status = 'PAGO',
+                gateway_charge_id = COALESCE(gateway_charge_id, ?),
+                data_pagamento = COALESCE(data_pagamento, ?),
+                valor_pago = ?,
+                meio_liquidacao = 'WEBHOOK_ASAAS_BYOK',
+                baixado_por = 'Webhook Asaas BYOK (Zero-Trust)'
+          WHERE id = ? AND escola_id = ?`,
+        [chargeId, dataPagto, Number(realValue.toFixed(2)), tituloRow.id, escolaId]
+      );
+      console.log(`✅ [Webhook BYOK Escola #${escolaId}] Título #${tituloRow.id} liquidado (R$ ${realValue.toFixed(2)}).`);
+    } else if (
+      ["PAYMENT_REFUNDED", "PAYMENT_CHARGEBACK_REQUESTED", "PAYMENT_CHARGEBACK_DISPUTE"].includes(
+        eventUpper
+      )
+    ) {
+      if (
+        ![
+          "REFUNDED",
+          "REFUND_REQUESTED",
+          "CHARGEBACK_REQUESTED",
+          "CHARGEBACK_DISPUTE",
+          "AWAITING_CHARGEBACK_REVERSAL",
+        ].includes(realStatus)
+      ) {
+        return res.status(400).json({ received: false, error: "Refund status mismatch on Asaas API" });
+      }
+
+      await db.query(
+        `UPDATE financeiro_part_titulos
+            SET status = 'ESTORNADO',
+                data_pagamento = NULL,
+                valor_pago = NULL,
+                meio_liquidacao = ?,
+                baixado_por = 'Reversão Automática Webhook Asaas BYOK'
+          WHERE id = ? AND escola_id = ?`,
+        [eventUpper.slice(0, 40), tituloRow.id, escolaId]
+      );
+      console.warn(`⚠️ [Webhook BYOK Escola #${escolaId}] Título #${tituloRow.id} revertido para ESTORNADO (${eventUpper}).`);
+    } else if (eventUpper === "PAYMENT_OVERDUE" && realStatus === "OVERDUE") {
+      await db.query(
+        `UPDATE financeiro_part_titulos
+            SET status = 'VENCIDO'
+          WHERE id = ? AND escola_id = ? AND status = 'PENDENTE'`,
+        [tituloRow.id, escolaId]
+      );
+    } else if (eventUpper === "PAYMENT_DELETED" && Boolean(cobrancaReal.deleted)) {
+      await db.query(
+        `UPDATE financeiro_part_titulos
+            SET gateway_charge_id = NULL,
+                invoice_url = NULL,
+                boleto_url = NULL,
+                boleto_linha_digitavel = NULL,
+                pix_qrcode_base64 = NULL,
+                pix_copia_cola = NULL
+          WHERE id = ? AND escola_id = ? AND status IN ('PENDENTE', 'VENCIDO', 'AGUARDANDO_CONFIRMACAO')`,
+        [tituloRow.id, escolaId]
+      );
+    }
+
+    return res.status(200).json({
+      received: true,
+      namespace: "EDUCA_PARTICULAR_BYOK",
+      escola_id: escolaId,
+      titulo_id: tituloRow.id,
+    });
+  } catch (err) {
+    if (recordedEventKey) {
+      await db
+        .query("DELETE FROM financeiro_part_webhook_events_log WHERE event_key = ?", [
+          recordedEventKey,
+        ])
+        .catch(() => {});
+    }
+    console.error(`[Webhook BYOK Escola #${escolaId}] Erro:`, err);
+    return res.status(500).json({ received: false, error: "Internal tenant webhook error" });
   }
 });
 
