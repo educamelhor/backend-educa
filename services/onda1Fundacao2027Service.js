@@ -27,9 +27,11 @@ export const CATALOGO_CANONICO_BNCC = [
   { codigo: "CNT_QUI",        area: "Ciências da Natureza",  label: "Química",                               rotulo: "Química" },
   { codigo: "CHS_HIS",        area: "Ciências Humanas",      label: "História",                              rotulo: "História" },
   { codigo: "CHS_GEO",        area: "Ciências Humanas",      label: "Geografia",                             rotulo: "Geografia" },
-  { codigo: "CHS_FIL",        area: "Ciências Humanas",      label: "Filosofia",                             rotulo: "Filosofia" },
-  { codigo: "CHS_SOC",        area: "Ciências Humanas",      label: "Sociologia",                            rotulo: "Sociologia" },
-  { codigo: "ER_REL",         area: "Ensino Religioso",      label: "Ensino Religioso",                      rotulo: "Ensino Religioso" },
+  { codigo: "CHS_FIL",        area: "Ciências Humanas",      label: "Filosofia",                                       rotulo: "Filosofia" },
+  { codigo: "CHS_SOC",        area: "Ciências Humanas",      label: "Sociologia",                                      rotulo: "Sociologia" },
+  { codigo: "CHS_CIDADANIA",  area: "Ciências Humanas",      label: "Educação Política, Cidadania e Direitos Humanos", rotulo: "Educação Política, Cidadania e Direitos Humanos" },
+  { codigo: "COMP_DIGITAL",   area: "Computação / BNCC",     label: "Computação / Educação Digital e Midiática",       rotulo: "Computação / Educação Digital e Midiática" },
+  { codigo: "ER_REL",         area: "Ensino Religioso",      label: "Ensino Religioso",                                rotulo: "Ensino Religioso" },
   { codigo: "PV_VIDA",        area: "Formação Geral / EM",   label: "Projeto de Vida",                       rotulo: "Projeto de Vida" },
   { codigo: "PD_I",           area: "Parte Diversificada",   label: "Parte Diversificada I",                 rotulo: "Parte Diversificada I" },
   { codigo: "PD_II",          area: "Parte Diversificada",   label: "Parte Diversificada II",                rotulo: "Parte Diversificada II" },
@@ -101,6 +103,25 @@ export function inferirCodigoCanonicoDisciplina({
     }
     if (/\bPROJETOS?\s+INTEGRADOR(?:ES)?\b/i.test(n)) {
       return "PD_INTEGRADOR";
+    }
+    // BNCC Computação (Res. CNE/CEB nº 1/2022, VAAR/FUNDEB 2026, Portaria MEC nº 570/2026, Res. nº 1/2026-CEDF)
+    if (
+      /\bCOMPUTAC(?:AO|OES|IONAL)\b/i.test(n) ||
+      /\bPENSAMENTO\s+COMPUTACIONAL\b/i.test(n) ||
+      /\b(?:EDUCACAO|CULTURA|LETRAMENTO)\s+DIGITAL\b/i.test(n) ||
+      /\bEDUCACAO\s+MIDIATICA\b/i.test(n)
+    ) {
+      return "COMP_DIGITAL";
+    }
+    // Lei Federal nº 15.468/2026 (Art. 26 LDB — Educação Política e Direitos da Cidadania) + Eixo Transversal DF
+    if (
+      /\bEDUCACAO\s+POLITICA\b/i.test(n) ||
+      /\bDIREITOS?\s+DA\s+CIDADANIA\b/i.test(n) ||
+      /\bDIREITOS?\s+HUMANOS?\b/i.test(n) ||
+      (/\bCIDADANIA\b/i.test(n) &&
+        !/\b(?:HISTORIA|GEOGRAFIA|SOCIOLOGIA|FILOSOFIA|PORTUGUES|MATEMATICA|CIENCIAS|BIOLOGIA|FISICA|QUIMICA|ARTE)\b/i.test(n))
+    ) {
+      return "CHS_CIDADANIA";
     }
   }
 
@@ -457,6 +478,13 @@ async function _executarMigracaoOnda1(db) {
                  OR UPPER(nome) LIKE '%PRÁTICA%'
                  OR UPPER(nome) LIKE '%INTEGRADOR%'
                  OR UPPER(nome) LIKE '%OFICINA%'
+                 OR UPPER(nome) LIKE '%COMPUTA%'
+                 OR UPPER(nome) LIKE '%DIGITAL%'
+                 OR UPPER(nome) LIKE '%MIDIAT%'
+                 OR UPPER(nome) LIKE '%POLITIC%'
+                 OR UPPER(nome) LIKE '%POLÍTIC%'
+                 OR UPPER(nome) LIKE '%CIDADAN%'
+                 OR UPPER(nome) LIKE '%DIREITOS HUMANOS%'
                )
              )`
       );
