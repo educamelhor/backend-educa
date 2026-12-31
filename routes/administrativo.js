@@ -12,6 +12,8 @@
 
 import express from "express";
 import pool from "../db.js";
+import { getEscolaLogos } from "../utils/logoHelper.js";
+import { inferirPerfilInstitucionalEscola } from "../services/politicaSecretariaService.js";
 
 const router = express.Router();
 
@@ -30,6 +32,23 @@ const MOCK_OCC_IDS = new Set([
 ]);
 
 let tablesEnsured = false;
+
+async function ensureColumnIfMissing(dbConn, tableName, columnName, columnDefSql) {
+  const [cols] = await dbConn.query(
+    `SELECT 1
+       FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = ?
+        AND COLUMN_NAME = ?
+      LIMIT 1`,
+    [tableName, columnName]
+  );
+  if (!cols || cols.length === 0) {
+    await dbConn.query(
+      `ALTER TABLE \`${tableName}\` ADD COLUMN \`${columnName}\` ${columnDefSql}`
+    );
+  }
+}
 
 export async function ensureAdministrativoTables(dbConn = pool) {
   if (tablesEnsured) return;
@@ -133,19 +152,70 @@ export async function ensureAdministrativoTables(dbConn = pool) {
         COMMENT='Memorandos administrativos emitidos pela escola (ex: Memorando de Devolução SEEDF)'
     `);
 
-    // Auto-habilita administrativo.memorando para escolas e perfis que já possuem administrativo ativo
+    // Evolução idempotente (Handoff #07): Proteção Infantojuvenil Art. 59-A ECA (Lei 14.811/2024) e Lei Lucas (Lei 13.722/2018)
+    try {
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "status_certidao",
+        "ENUM('REGULAR','PENDENTE','VENCIDA') NOT NULL DEFAULT 'PENDENTE' AFTER `vinculo`"
+      );
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "certidao_data_emissao",
+        "DATE DEFAULT NULL AFTER `status_certidao`"
+      );
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "certidao_data_vencimento",
+        "DATE DEFAULT NULL AFTER `certidao_data_emissao`"
+      );
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "certidao_protocolo",
+        "VARCHAR(120) DEFAULT NULL AFTER `certidao_data_vencimento`"
+      );
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "capacitado_primeiros_socorros",
+        "TINYINT(1) NOT NULL DEFAULT 0 AFTER `certidao_protocolo`"
+      );
+      await ensureColumnIfMissing(
+        dbConn,
+        "administrativo_servidores",
+        "data_ultima_capacitacao",
+        "DATE DEFAULT NULL AFTER `capacitado_primeiros_socorros`"
+      );
+    } catch (colErr) {
+      console.warn(
+        "[ADMINISTRATIVO][ENSURE_COLUMNS] Aviso ao garantir colunas ECA/Lei Lucas:",
+        colErr?.message || colErr
+      );
+    }
+
+    // Auto-habilita administrativo.memorando APENAS para escolas públicas (bloqueando vazamento SEEDF em escolas particulares)
     try {
       await dbConn.query(`
         INSERT IGNORE INTO escola_modulos (escola_id, modulo, ativo)
-        SELECT escola_id, 'administrativo.memorando', ativo
-        FROM escola_modulos
-        WHERE modulo = 'administrativo' AND ativo = 1
+        SELECT em.escola_id, 'administrativo.memorando', em.ativo
+        FROM escola_modulos em
+        INNER JOIN escolas e ON e.id = em.escola_id
+        WHERE em.modulo = 'administrativo'
+          AND em.ativo = 1
+          AND COALESCE(LOWER(e.origem), 'publica') <> 'particular'
       `);
       await dbConn.query(`
         INSERT IGNORE INTO escola_perfil_modulos (escola_id, perfil, modulo, ativo)
-        SELECT escola_id, perfil, 'administrativo.memorando', ativo
-        FROM escola_perfil_modulos
-        WHERE modulo = 'administrativo' AND ativo = 1
+        SELECT epm.escola_id, epm.perfil, 'administrativo.memorando', epm.ativo
+        FROM escola_perfil_modulos epm
+        INNER JOIN escolas e ON e.id = epm.escola_id
+        WHERE epm.modulo = 'administrativo'
+          AND epm.ativo = 1
+          AND COALESCE(LOWER(e.origem), 'publica') <> 'particular'
       `);
     } catch {
       // ignora caso as tabelas de módulos ainda não existam neste banco
@@ -188,6 +258,248 @@ function normalizarDataIso(val) {
   return new Date().toISOString().slice(0, 10);
 }
 
+function normalizarDataIsoOpcional(val) {
+  if (!val) return null;
+  const s = String(val).trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
+function adicionarDiasIso(dataIso, dias = 180) {
+  const base = normalizarDataIsoOpcional(dataIso);
+  if (!base) return null;
+  const [y, m, d] = base.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(dt.getTime())) return null;
+  dt.setUTCDate(dt.getUTCDate() + Number(dias || 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+// Campos terminantemente proibidos pela LGPD (jamais armazenar detalhes de processos criminais em texto aberto)
+const CAMPOS_CRIMINAIS_PROIBIDOS_LGPD = [
+  "detalhes_processo_criminal",
+  "historico_criminal",
+  "observacoes_criminais",
+  "antecedentes_detalhes",
+  "antecedentes_texto",
+  "processos_criminais",
+  "boletim_ocorrencia_criminal",
+];
+
+function sanitizarProtocoloCertidao(val) {
+  if (!val) return "";
+  return String(val)
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[^A-Za-z0-9.\-/_:#\s]/g, "")
+    .trim()
+    .slice(0, 120);
+}
+
+/**
+ * Normaliza e aplica regras legais determinísticas de:
+ *  1) Art. 59-A ECA (Lei nº 14.811/2024): validade semestral automática (+180 dias) e expiração fail-closed;
+ *  2) LGPD (Lei nº 13.709/2018): bloqueia texto livre sobre antecedentes/processos criminais, mantendo apenas protocolo;
+ *  3) Lei Lucas (Lei nº 13.722/2018): capacitação periódica em primeiros socorros.
+ */
+function normalizarConformidadeLegalServidor(dados = {}, rowCols = null) {
+  const copia = { ...(dados || {}) };
+  for (const campoProibido of CAMPOS_CRIMINAIS_PROIBIDOS_LGPD) {
+    delete copia[campoProibido];
+  }
+
+  const hojeIso = new Date().toISOString().slice(0, 10);
+
+  const dataEmissao =
+    normalizarDataIsoOpcional(
+      copia.certidao_data_emissao ??
+        copia.data_emissao_certidao ??
+        rowCols?.certidao_data_emissao
+    ) || null;
+
+  const vencimentoMax180 = dataEmissao ? adicionarDiasIso(dataEmissao, 180) : null;
+  let dataVencimento =
+    normalizarDataIsoOpcional(
+      copia.certidao_data_vencimento ??
+        copia.data_vencimento_certidao ??
+        rowCols?.certidao_data_vencimento
+    ) || null;
+
+  if (dataEmissao) {
+    if (
+      !dataVencimento ||
+      dataVencimento < dataEmissao ||
+      (vencimentoMax180 && dataVencimento > vencimentoMax180)
+    ) {
+      dataVencimento = vencimentoMax180;
+    }
+  }
+
+  const protocolo = sanitizarProtocoloCertidao(
+    copia.certidao_protocolo ??
+      copia.protocolo_certidao ??
+      copia.numero_certidao ??
+      rowCols?.certidao_protocolo ??
+      ""
+  );
+
+  const rawStatus = String(
+    copia.status_certidao ?? rowCols?.status_certidao ?? ""
+  )
+    .trim()
+    .toUpperCase();
+
+  let statusCertidao = "PENDENTE";
+  if (dataVencimento && dataVencimento < hojeIso) {
+    statusCertidao = "VENCIDA";
+  } else if (rawStatus === "VENCIDA") {
+    statusCertidao = "VENCIDA";
+  } else if (
+    rawStatus === "REGULAR" &&
+    (!dataVencimento || dataVencimento >= hojeIso)
+  ) {
+    statusCertidao = dataEmissao || protocolo ? "REGULAR" : "REGULAR";
+  } else if (dataEmissao && dataVencimento && dataVencimento >= hojeIso && rawStatus !== "PENDENTE") {
+    statusCertidao = "REGULAR";
+  }
+
+  const capacitado =
+    copia.capacitado_primeiros_socorros !== undefined
+      ? Boolean(copia.capacitado_primeiros_socorros)
+      : rowCols?.capacitado_primeiros_socorros !== undefined
+      ? Number(rowCols.capacitado_primeiros_socorros) === 1
+      : false;
+
+  const dataCapacitacao =
+    normalizarDataIsoOpcional(
+      copia.data_ultima_capacitacao ?? rowCols?.data_ultima_capacitacao
+    ) || null;
+
+  return {
+    ...copia,
+    status_certidao: statusCertidao,
+    certidao_data_emissao: dataEmissao,
+    certidao_data_vencimento: dataVencimento,
+    certidao_protocolo: protocolo || "",
+    capacitado_primeiros_socorros: capacitado,
+    data_ultima_capacitacao: dataCapacitacao,
+  };
+}
+
+/**
+ * Resolve o perfil institucional da escola (PUBLICA_SEEDF vs PRIVADA vs outras redes)
+ * e obtém as logomarcas White-Label via logoHelper.js (garantindo ZERO vazamento de Brasão GDF para escolas particulares).
+ */
+async function obterContextoInstitucionalAdministrativo(escolaId, dbConn = pool) {
+  const db = dbConn || pool;
+  const escId = Number(escolaId) || 0;
+  let escolaRow = {};
+  const configsMap = new Map();
+
+  if (escId > 0) {
+    try {
+      const [[row]] = await db.query(
+        `SELECT e.*,
+                emc.modo_contratacao AS emc_modo_contratacao,
+                emc.tipo_rede AS emc_tipo_rede
+           FROM escolas e
+           LEFT JOIN escolas_modo_contratacao emc ON emc.escola_id = e.id
+          WHERE e.id = ?
+          LIMIT 1`,
+        [escId]
+      );
+      if (row) escolaRow = row;
+    } catch {
+      try {
+        const [[rowFallback]] = await db.query(
+          "SELECT * FROM escolas WHERE id = ? LIMIT 1",
+          [escId]
+        );
+        if (rowFallback) escolaRow = rowFallback;
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      const [cfgRows] = await db.query(
+        `SELECT chave, valor
+           FROM configuracoes_escola
+          WHERE escola_id = ?
+            AND chave LIKE 'institucional.%'`,
+        [escId]
+      );
+      for (const r of cfgRows || []) {
+        if (r?.chave) configsMap.set(String(r.chave), String(r.valor ?? ""));
+      }
+    } catch {
+      // silencioso se tabela não existir
+    }
+  }
+
+  const perfil = inferirPerfilInstitucionalEscola(escolaRow, configsMap);
+  const ehPublicaSeedf = Boolean(perfil.eh_publica_seedf);
+
+  // Busca URLs cadastradas em escola_logos + buffers via logoHelper.js (convertidos p/ DataURL quando aplicável)
+  let logoEsquerdaUrl = null;
+  let logoDireitaUrl = null;
+
+  if (escId > 0) {
+    try {
+      const [logoRows] = await db.query(
+        "SELECT posicao, url_header, url_thumb FROM escola_logos WHERE escola_id = ? AND ativo = 1 AND posicao IN ('esquerda','direita') LIMIT 2",
+        [escId]
+      );
+      const leftRow = (logoRows || []).find((l) => l.posicao === "esquerda");
+      const rightRow = (logoRows || []).find((l) => l.posicao === "direita");
+      logoEsquerdaUrl = leftRow?.url_header || leftRow?.url_thumb || null;
+      logoDireitaUrl = rightRow?.url_header || rightRow?.url_thumb || null;
+    } catch {
+      // silencioso
+    }
+
+    // Se houver logo cadastrada, também tenta resolver Buffer PNG sanitizado via logoHelper.js para impressão offline/PDF sem CORS
+    if (logoEsquerdaUrl || logoDireitaUrl) {
+      try {
+        const helperLogos = await getEscolaLogos(escId);
+        const isLocalFallback = (asset) =>
+          typeof asset === "string" &&
+          (asset.includes("brasao-gdf") || asset.includes("logo-escola-right"));
+
+        if (Buffer.isBuffer(helperLogos?.left)) {
+          logoEsquerdaUrl = `data:image/png;base64,${helperLogos.left.toString("base64")}`;
+        } else if (!ehPublicaSeedf && isLocalFallback(helperLogos?.left)) {
+          logoEsquerdaUrl = logoEsquerdaUrl || null;
+        }
+
+        if (Buffer.isBuffer(helperLogos?.right)) {
+          logoDireitaUrl = `data:image/png;base64,${helperLogos.right.toString("base64")}`;
+        } else if (!ehPublicaSeedf && isLocalFallback(helperLogos?.right)) {
+          logoDireitaUrl = logoDireitaUrl || null;
+        }
+      } catch {
+        // mantém URL HTTP de escola_logos se o fetch remoto oscilar
+      }
+    }
+  }
+
+  const cidade = String(escolaRow?.cidade || "").trim();
+  const uf = String(escolaRow?.estado || escolaRow?.uf || perfil.uf || "").trim();
+
+  return {
+    escola_id: escId,
+    tipo_rede: perfil.tipo_rede,
+    escola_origem: perfil.origem,
+    eh_publica_seedf: ehPublicaSeedf,
+    eh_privada: Boolean(perfil.eh_privada || perfil.origem === "particular"),
+    nome_escola: String(escolaRow?.nome || escolaRow?.apelido || "").trim(),
+    apelido_escola: String(escolaRow?.apelido || "").trim(),
+    cnpj_escola: String(escolaRow?.cnpj || "").trim(),
+    codigo_inep: String(escolaRow?.codigo_inep || escolaRow?.inep || "").trim(),
+    cidade_uf: [cidade, uf].filter(Boolean).join(" - "),
+    logo_esquerda_url: logoEsquerdaUrl,
+    logo_direita_url: logoDireitaUrl,
+  };
+}
+
 // ── GET /api/administrativo/bootstrap ────────────────────────────────────────
 // Carrega em uma única requisição todos os dados persistidos da escola no MySQL
 router.get("/bootstrap", async (req, res) => {
@@ -201,18 +513,30 @@ router.get("/bootstrap", async (req, res) => {
     await ensureAdministrativoTables(db);
 
     const [
+      perfilInstitucional,
       [cfgRows],
       [srvRows],
       [occRows],
       [pontoRows],
       [memoRows],
     ] = await Promise.all([
+      obterContextoInstitucionalAdministrativo(escolaId, db),
       db.query(
         "SELECT config_json, atualizado_em FROM administrativo_config_unidade WHERE escola_id = ? LIMIT 1",
         [escolaId]
       ),
       db.query(
-        "SELECT servidor_uid, tipo_registro, ativo, excluido, dados_json FROM administrativo_servidores WHERE escola_id = ? ORDER BY id ASC",
+        `SELECT servidor_uid, tipo_registro, ativo, excluido,
+                status_certidao,
+                DATE_FORMAT(certidao_data_emissao, '%Y-%m-%d') AS certidao_data_emissao,
+                DATE_FORMAT(certidao_data_vencimento, '%Y-%m-%d') AS certidao_data_vencimento,
+                certidao_protocolo,
+                capacitado_primeiros_socorros,
+                DATE_FORMAT(data_ultima_capacitacao, '%Y-%m-%d') AS data_ultima_capacitacao,
+                dados_json
+           FROM administrativo_servidores
+          WHERE escola_id = ?
+          ORDER BY id ASC`,
         [escolaId]
       ),
       db.query(
@@ -224,13 +548,31 @@ router.get("/bootstrap", async (req, res) => {
         [escolaId]
       ),
       db.query(
-        "SELECT memorando_uid, dados_json FROM administrativo_memorandos WHERE escola_id = ? ORDER BY data_emissao DESC, id DESC",
+        "SELECT memorando_uid, tipo_memo, dados_json FROM administrativo_memorandos WHERE escola_id = ? ORDER BY data_emissao DESC, id DESC",
         [escolaId]
       ),
     ]);
 
-    const configUnidade =
+    let configUnidade =
       cfgRows.length > 0 ? safeJsonParse(cfgRows[0].config_json, null) : null;
+
+    // Sanitização White-Label para escolas não vinculadas à SEEDF (remove defaults do GDF caso tenham sido cacheados)
+    if (configUnidade && !perfilInstitucional.eh_publica_seedf) {
+      configUnidade = { ...configUnidade };
+      if (configUnidade.modoLogoCabecalho === "brasao_gdf") {
+        configUnidade.modoLogoCabecalho = "logo_escola";
+      }
+      if (configUnidade.cnpjOrgao === "00.394.676/0001-07") {
+        configUnidade.cnpjOrgao = perfilInstitucional.cnpj_escola || "";
+      }
+      if (
+        String(configUnidade.orgaoTitulo || "").toUpperCase() ===
+        "SECRETARIA DE ESTADO DE EDUCAÇÃO"
+      ) {
+        configUnidade.orgaoTitulo =
+          perfilInstitucional.nome_escola || "INSTITUIÇÃO DE ENSINO";
+      }
+    }
 
     const customStaff = [];
     const overrides = {};
@@ -241,19 +583,21 @@ router.get("/bootstrap", async (req, res) => {
       const parsed = safeJsonParse(row.dados_json, {});
       if (!parsed || typeof parsed !== "object") continue;
 
+      const normalizado = normalizarConformidadeLegalServidor(parsed, row);
+
       if (row.tipo_registro === "override" || uid.startsWith("sys-") || uid.startsWith("cpf:")) {
         overrides[uid] = {
-          ...parsed,
+          ...normalizado,
           id: uid,
           ...(Number(row.excluido) === 1 ? { _deleted: true } : {}),
         };
-      } else if (Number(row.excluido) !== 1 && !parsed._deleted) {
+      } else if (Number(row.excluido) !== 1 && !normalizado._deleted) {
         customStaff.push({
-          ...parsed,
+          ...normalizado,
           id: uid,
           ativo:
-            parsed.ativo !== undefined
-              ? Boolean(parsed.ativo)
+            normalizado.ativo !== undefined
+              ? Boolean(normalizado.ativo)
               : Number(row.ativo) === 1,
         });
       }
@@ -288,8 +632,19 @@ router.get("/bootstrap", async (req, res) => {
     for (const row of memoRows) {
       const uid = String(row.memorando_uid || "");
       if (!uid) continue;
+      const tipoMemoRow = String(row.tipo_memo || "devolucao").toLowerCase();
+      // Isola Memorando de Devolução SEEDF estritamente para PUBLICA_SEEDF
+      if (!perfilInstitucional.eh_publica_seedf && tipoMemoRow === "devolucao") {
+        continue;
+      }
       const parsed = safeJsonParse(row.dados_json, null);
       if (parsed && typeof parsed === "object") {
+        if (
+          !perfilInstitucional.eh_publica_seedf &&
+          String(parsed.tipo_memo || "devolucao").toLowerCase() === "devolucao"
+        ) {
+          continue;
+        }
         memorandos.push({
           ...parsed,
           id: uid,
@@ -300,6 +655,7 @@ router.get("/bootstrap", async (req, res) => {
     return res.json({
       ok: true,
       escola_id: escolaId,
+      perfilInstitucional,
       configUnidade,
       customStaff,
       overrides,
@@ -389,8 +745,9 @@ router.post("/servidores", async (req, res) => {
   const ativo = dados.ativo === false ? 0 : 1;
   const excluido = dados._deleted ? 1 : 0;
 
+  const dadosConformidade = normalizarConformidadeLegalServidor(dados);
   const objetoFinal = {
-    ...dados,
+    ...dadosConformidade,
     id: uid,
     ...(cpfLimpo ? { cpf: cpfLimpo } : {}),
     atualizado_em: new Date().toISOString(),
@@ -401,8 +758,11 @@ router.post("/servidores", async (req, res) => {
 
     await db.query(
       `INSERT INTO administrativo_servidores
-        (escola_id, servidor_uid, tipo_registro, cpf, nome, matricula, categoria, vinculo, ativo, excluido, dados_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (escola_id, servidor_uid, tipo_registro, cpf, nome, matricula, categoria, vinculo,
+         status_certidao, certidao_data_emissao, certidao_data_vencimento, certidao_protocolo,
+         capacitado_primeiros_socorros, data_ultima_capacitacao,
+         ativo, excluido, dados_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          tipo_registro = VALUES(tipo_registro),
          cpf = COALESCE(VALUES(cpf), cpf),
@@ -410,6 +770,12 @@ router.post("/servidores", async (req, res) => {
          matricula = COALESCE(VALUES(matricula), matricula),
          categoria = COALESCE(VALUES(categoria), categoria),
          vinculo = COALESCE(VALUES(vinculo), vinculo),
+         status_certidao = VALUES(status_certidao),
+         certidao_data_emissao = VALUES(certidao_data_emissao),
+         certidao_data_vencimento = VALUES(certidao_data_vencimento),
+         certidao_protocolo = VALUES(certidao_protocolo),
+         capacitado_primeiros_socorros = VALUES(capacitado_primeiros_socorros),
+         data_ultima_capacitacao = VALUES(data_ultima_capacitacao),
          ativo = VALUES(ativo),
          excluido = VALUES(excluido),
          dados_json = VALUES(dados_json),
@@ -423,6 +789,12 @@ router.post("/servidores", async (req, res) => {
         matricula,
         categoria,
         vinculo,
+        objetoFinal.status_certidao,
+        objetoFinal.certidao_data_emissao,
+        objetoFinal.certidao_data_vencimento,
+        objetoFinal.certidao_protocolo || null,
+        objetoFinal.capacitado_primeiros_socorros ? 1 : 0,
+        objetoFinal.data_ultima_capacitacao,
         ativo,
         excluido,
         JSON.stringify(objetoFinal),
@@ -989,6 +1361,21 @@ router.post("/memorandos", async (req, res) => {
 
   try {
     await ensureAdministrativoTables(db);
+    const perfilInstitucional = await obterContextoInstitucionalAdministrativo(
+      escolaId,
+      db
+    );
+    const tipoMemoNorm = String(memorando.tipo_memo || "devolucao")
+      .trim()
+      .toLowerCase();
+    if (!perfilInstitucional.eh_publica_seedf && tipoMemoNorm === "devolucao") {
+      return res.status(403).json({
+        ok: false,
+        code: "FORBIDDEN_REDE_PRIVADA",
+        message:
+          "O Memorando de Devolução UNIGEP/SEEDF é exclusivo de unidades da rede pública do DF (PUBLICA_SEEDF).",
+      });
+    }
     await db.query(
       `INSERT INTO administrativo_memorandos
         (escola_id, memorando_uid, tipo_memo, numero_memo, servidor_id, servidor_nome, data_emissao, dados_json, criado_por)
