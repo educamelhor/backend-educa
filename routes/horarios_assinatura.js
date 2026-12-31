@@ -1514,14 +1514,16 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
     }
 
     // 4) Configuração Temporal do Wizard (`escola_configuracao_grade` + `grade_base`)
+    const ORDEM_TURNOS_CANON = ["matutino", "vespertino", "noturno", "integral"];
     const turnosNorm = turnosAtivos.map((t) => String(t).toLowerCase().trim()).filter(Boolean);
     let turnosFinais = [...turnosNorm];
+    let diasSemanaFinais = [1, 2, 3, 4, 5];
     const periodosObj = {};
 
     if (!podeLimparBaseAno) {
       const [[cfgAnt]] = await conn
         .query(
-          "SELECT turnos, periodos FROM escola_configuracao_grade WHERE escola_id = ? AND ano_letivo = ? LIMIT 1",
+          "SELECT turnos, dias_semana, periodos FROM escola_configuracao_grade WHERE escola_id = ? AND ano_letivo = ? LIMIT 1",
           [escolaId, anoLetivo]
         )
         .catch(() => [[]]);
@@ -1534,6 +1536,10 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
               if (tl && !turnosFinais.includes(tl)) turnosFinais.push(tl);
             }
           }
+          const dAnt = typeof cfgAnt.dias_semana === "string" ? JSON.parse(cfgAnt.dias_semana) : cfgAnt.dias_semana;
+          if (Array.isArray(dAnt) && dAnt.length > 0) {
+            diasSemanaFinais = dAnt;
+          }
           const pAnt = typeof cfgAnt.periodos === "string" ? JSON.parse(cfgAnt.periodos) : cfgAnt.periodos;
           if (pAnt && typeof pAnt === "object") {
             Object.assign(periodosObj, pAnt);
@@ -1541,6 +1547,12 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         } catch {}
       }
     }
+
+    turnosFinais.sort((a, b) => {
+      const ia = ORDEM_TURNOS_CANON.indexOf(a);
+      const ib = ORDEM_TURNOS_CANON.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
 
     for (const t of turnosNorm) {
       periodosObj[t] = Math.min(Math.max(Number(periodosPorTurno[t]) || 6, 3), 12);
@@ -1557,7 +1569,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         escolaId,
         anoLetivo,
         JSON.stringify(turnosFinais),
-        JSON.stringify([1, 2, 3, 4, 5]),
+        JSON.stringify(diasSemanaFinais),
         JSON.stringify(periodosObj),
       ]
     );
@@ -1598,7 +1610,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
 
     const ensureProfRecord = async ({ nomeP, apelidoP, turnoP, aulasP, discIdP, seedIdx }) => {
       const [[exProf]] = await conn.query(
-        "SELECT id FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(?) LIMIT 1",
+        "SELECT id, turno FROM professores WHERE escola_id = ? AND UPPER(TRIM(nome)) = UPPER(?) LIMIT 1",
         [escolaId, nomeP]
       );
       let profId = exProf?.id || 0;
@@ -1622,7 +1634,13 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         );
         profId = insP.insertId;
         professoresCriados++;
-      } else if (/^PROF[_\s-]/i.test(nomeP) && turnoP) {
+      } else if (
+        /^PROF[_\s-]/i.test(nomeP) &&
+        turnoP &&
+        (podeLimparBaseAno ||
+          !exProf?.turno ||
+          String(exProf.turno).trim().toLowerCase() === String(turnoP).trim().toLowerCase())
+      ) {
         await conn
           .query(
             "UPDATE professores SET turno = ?, disciplina_id = COALESCE(?, disciplina_id), aulas = ? WHERE id = ? AND escola_id = ?",
@@ -1732,6 +1750,7 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
         // Cria ou localiza nova vaga numerada sem colidir com vaga já cheia (ex.: se PROF_MAT_2 já existir e estiver cheia, avança p/ PROF_MAT_3)
         let tentativasVaga = 0;
         const sufixoTurno = turnosFinais.length > 1 ? `_${turnoLow.slice(0, 3).toUpperCase()}` : "";
+        const letraTurnoApelido = turnosFinais.length > 1 ? `${turnoLow[0].toUpperCase()}` : "";
         while (!escolhido && tentativasVaga < 50) {
           tentativasVaga++;
           autoSeed++;
@@ -1739,7 +1758,9 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
           seqPorPool.set(kPool, numVaga);
 
           const nomeVaga = `PROF_${dem.abrev}${sufixoTurno}_${numVaga}`;
-          const apelidoVaga = `P.${dem.abrev}${numVaga}`;
+          const apelidoVaga = letraTurnoApelido
+            ? `P.${dem.abrev}.${letraTurnoApelido}${numVaga}`
+            : `P.${dem.abrev}${numVaga}`;
           const novoProfId = await ensureProfRecord({
             nomeP: nomeVaga,
             apelidoP: apelidoVaga,
@@ -1772,8 +1793,13 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
 
           await conn
             .query(
-              `UPDATE professores SET aulas = ? WHERE id = ? AND escola_id = ?`,
-              [escolhido.usado, escolhido.profId, escolaId]
+              `UPDATE professores
+                  SET aulas = GREATEST(
+                    COALESCE((SELECT SUM(m.aulas) FROM modulacao m WHERE m.escola_id = ? AND m.professor_id = ?), 0),
+                    ?
+                  )
+                WHERE id = ? AND escola_id = ?`,
+              [escolaId, escolhido.profId, escolhido.usado, escolhido.profId, escolaId]
             )
             .catch(() => {});
 
@@ -1781,8 +1807,12 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
             .query(
               `UPDATE professor_vinculos
                   SET aulas = ?
-                WHERE escola_id = ? AND professor_id = ? AND disciplina_id = ? AND ano_letivo = ?`,
-              [escolhido.usado, escolaId, escolhido.profId, dem.discId, anoLetivo]
+                WHERE escola_id = ?
+                  AND professor_id = ?
+                  AND disciplina_id = ?
+                  AND ano_letivo = ?
+                  AND LOWER(TRIM(turno)) = LOWER(TRIM(?))`,
+              [escolhido.usado, escolaId, escolhido.profId, dem.discId, anoLetivo, dem.turnoLabel]
             )
             .catch(() => {});
         }
