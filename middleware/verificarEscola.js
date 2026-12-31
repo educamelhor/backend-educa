@@ -3,6 +3,9 @@ import { validarAcessoContabilUnidade } from "../services/contabilidadeSchemaSer
 import {
   obterContextoGovernancaEscola,
   validarSessaoUnicaHorarios,
+  avaliarMutacaoDnaEstruturalHorarios,
+  verificarOuAutorizarDispositivoHorarios,
+  extrairIpClienteESubnet,
 } from "../services/escolaHorariosSchemaService.js";
 
 const PREFIXOS_AUTORIZADOS_HORARIOS_STANDALONE = [
@@ -261,6 +264,39 @@ export async function verificarEscola(req, res, next) {
               message:
                 "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para publicar oficialmente e liberar a impressão e exportação completa.",
             });
+          }
+
+          // 3) Cota de 3 Computadores Autorizados (quando header x-horarios-device-fp é enviado pelo cliente em mutações)
+          const fpHeader = String(req.headers?.["x-horarios-device-fp"] || "").trim();
+          if (ctx.liberadoPublicarExportar && fpHeader.length >= 10 && req.method !== "GET" && req.method !== "HEAD") {
+            const { ip: ipDevReq, subnet: subDevReq } = extrairIpClienteESubnet(req);
+            const checkDisp = await verificarOuAutorizarDispositivoHorarios(pool, {
+              escolaId: resolvedEscolaId,
+              deviceFp: fpHeader,
+              userAgent: String(req.headers?.["user-agent"] || ""),
+              ipOrigem: ipDevReq,
+              ipSubnet: subDevReq,
+              autoRegistrarSlotsIniciais: true,
+            });
+            if (!checkDisp.ok) {
+              return res.status(checkDisp.status || 403).json(checkDisp);
+            }
+          }
+
+          // 4) Proteção Anti-Rateio do DNA Estrutural (impede apagar/substituir escola inteira ou enfiar outra escola após 1º PDF/Excel)
+          if (ctx.liberadoPublicarExportar && req.method !== "GET" && req.method !== "HEAD") {
+            const checkDna = await avaliarMutacaoDnaEstruturalHorarios(pool, {
+              escolaId: resolvedEscolaId,
+              usuarioId: uidSessao || null,
+              ctx,
+              method: req.method,
+              fullPath,
+              body: req.body || {},
+              req,
+            });
+            if (!checkDna.ok) {
+              return res.status(checkDna.status || 403).json(checkDna);
+            }
           }
         }
       }

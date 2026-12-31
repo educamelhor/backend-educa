@@ -626,8 +626,9 @@ router.get("/horarios-resumo", async (req, res) => {
        ORDER BY e.id DESC
     `);
 
-    // Telemetria real de slots alocados na grade por escola (resiliente caso tabela ainda não exista)
+    // Telemetria real de slots alocados na grade + Radar Anti-Rateio (DNA Selado, Dispositivos, Alertas e Pedidos de Reestruturação)
     const mapaSlotsPorEscola = new Map();
+    const mapaProtecaoPorEscola = new Map();
     const idsEscolas = (escolasRows || []).map((r) => Number(r.escola_id)).filter((n) => n > 0);
     if (idsEscolas.length > 0) {
       try {
@@ -645,6 +646,73 @@ router.get("/horarios-resumo", async (req, res) => {
       } catch {
         // Ignora silenciosamente se grade_slot ainda não existir no ambiente
       }
+
+      try {
+        const [[dnasAgg], [dispAgg], [expAgg]] = await Promise.all([
+          db.query(
+            `SELECT escola_id,
+                    COUNT(*) AS turnos_selados,
+                    MAX(solicitacao_reestruturacao_pendente) AS tem_pedido_reestruturacao,
+                    MAX(liberado_reestruturacao_ceo) AS reestruturacao_liberada,
+                    MAX(solicitacao_motivo) AS ultimo_motivo_reestruturacao
+               FROM horarios_dna_turno
+              WHERE escola_id IN (?)
+              GROUP BY escola_id`,
+            [idsEscolas]
+          ),
+          db.query(
+            `SELECT escola_id, COUNT(*) AS dispositivos_ativos
+               FROM horarios_dispositivos_autorizados
+              WHERE escola_id IN (?) AND status = 'AUTORIZADO'
+              GROUP BY escola_id`,
+            [idsEscolas]
+          ),
+          db.query(
+            `SELECT escola_id,
+                    SUM(CASE WHEN formato NOT LIKE 'BLOQUEIO_%' AND formato <> 'SOLICITOU_REESTRUTURACAO' THEN 1 ELSE 0 END) AS total_exportacoes,
+                    SUM(CASE WHEN alerta_rateio = 1 THEN 1 ELSE 0 END) AS alertas_rateio,
+                    SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN alerta_rateio = 1 THEN detalhe_alerta ELSE NULL END ORDER BY id DESC SEPARATOR ' || '), ' || ', 1) AS ultimo_alerta_detalhe
+               FROM horarios_exportacoes_log
+              WHERE escola_id IN (?)
+              GROUP BY escola_id`,
+            [idsEscolas]
+          ),
+        ]);
+
+        const ensureObj = (eid) => {
+          if (!mapaProtecaoPorEscola.has(eid)) {
+            mapaProtecaoPorEscola.set(eid, {
+              turnos_selados: 0,
+              tem_pedido_reestruturacao: false,
+              reestruturacao_liberada: false,
+              ultimo_motivo_reestruturacao: null,
+              dispositivos_ativos: 0,
+              total_exportacoes: 0,
+              alertas_rateio: 0,
+              ultimo_alerta_detalhe: null,
+            });
+          }
+          return mapaProtecaoPorEscola.get(eid);
+        };
+
+        for (const d of dnasAgg || []) {
+          const o = ensureObj(Number(d.escola_id));
+          o.turnos_selados = Number(d.turnos_selados || 0);
+          o.tem_pedido_reestruturacao = Boolean(Number(d.tem_pedido_reestruturacao));
+          o.reestruturacao_liberada = Boolean(Number(d.reestruturacao_liberada));
+          o.ultimo_motivo_reestruturacao = d.ultimo_motivo_reestruturacao || null;
+        }
+        for (const dp of dispAgg || []) {
+          const o = ensureObj(Number(dp.escola_id));
+          o.dispositivos_ativos = Number(dp.dispositivos_ativos || 0);
+        }
+        for (const ex of expAgg || []) {
+          const o = ensureObj(Number(ex.escola_id));
+          o.total_exportacoes = Number(ex.total_exportacoes || 0);
+          o.alertas_rateio = Number(ex.alertas_rateio || 0);
+          o.ultimo_alerta_detalhe = ex.ultimo_alerta_detalhe || null;
+        }
+      } catch {}
     }
 
     const [faturasRows] = await db.query(`
@@ -707,6 +775,17 @@ router.get("/horarios-resumo", async (req, res) => {
         }
       }
 
+      const prot = mapaProtecaoPorEscola.get(escolaIdNum) || {
+        turnos_selados: 0,
+        tem_pedido_reestruturacao: false,
+        reestruturacao_liberada: false,
+        ultimo_motivo_reestruturacao: null,
+        dispositivos_ativos: 0,
+        total_exportacoes: 0,
+        alertas_rateio: 0,
+        ultimo_alerta_detalhe: null,
+      };
+
       return {
         ...r,
         qtd_turmas: qtdTurmas,
@@ -717,6 +796,7 @@ router.get("/horarios-resumo", async (req, res) => {
         plano_sugerido_nome: planoSugerido?.nome_plano || "Plano Porte P",
         valor_sugerido_anual: valorSugerido,
         valor_liquido_sugerido: valorComDesconto,
+        anti_rateio: prot,
       };
     });
 
@@ -1042,6 +1122,12 @@ router.post("/horarios-escolas/:escolaId/zerar-base", async (req, res) => {
       await conn.query("DELETE FROM disciplinas WHERE escola_id = ?", [escolaId]).catch(() => {});
       await conn.query("DELETE FROM etapas WHERE escola_id = ?", [escolaId]).catch(() => {});
 
+      // 3.5) Limpa selos de DNA, logs de exportação e dispositivos vinculados do ambiente zerado
+      await conn.query("DELETE FROM horarios_dna_turno WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM horarios_exportacoes_log WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM horarios_dispositivos_autorizados WHERE escola_id = ?", [escolaId]).catch(() => {});
+      await conn.query("DELETE FROM horarios_dispositivos_otps WHERE escola_id = ?", [escolaId]).catch(() => {});
+
       // 4) Faturas não pagas e restauração do Trial virgem de 7 dias
       await conn
         .query("DELETE FROM faturas_escola_saas WHERE escola_id = ? AND status <> 'PAGO'", [escolaId])
@@ -1110,6 +1196,41 @@ router.post("/horarios-escolas/:escolaId/zerar-base", async (req, res) => {
       ok: false,
       message: err?.message || "Erro ao zerar base de teste da escola.",
     });
+  }
+});
+
+router.post("/horarios-escolas/:escolaId/liberar-reestruturacao", async (req, res) => {
+  const db = req.db || pool;
+  const escolaId = Number(req.params.escolaId || 0);
+  const resetarDispositivos = Boolean(req.body?.resetar_dispositivos);
+  if (!escolaId) {
+    return res.status(400).json({ ok: false, message: "Escola inválida." });
+  }
+  try {
+    await ensureEscolaHorariosSchema(db);
+    await db.query(
+      `UPDATE horarios_dna_turno
+          SET liberado_reestruturacao_ceo = 1,
+              solicitacao_reestruturacao_pendente = 0
+        WHERE escola_id = ?`,
+      [escolaId]
+    );
+    if (resetarDispositivos) {
+      await db.query("DELETE FROM horarios_dispositivos_autorizados WHERE escola_id = ?", [escolaId]);
+    }
+    invalidarCacheEscolaHorarios(escolaId);
+    await registrarAuditoriaCeo(req, "horarios.liberar_reestruturacao", "escolas", escolaId, {
+      resetar_dispositivos: resetarDispositivos,
+    });
+    return res.json({
+      ok: true,
+      message: resetarDispositivos
+        ? "Reestruturação estrutural liberada e cota de dispositivos redefinida! Na próxima exportação o novo DNA será selado automaticamente."
+        : "Reestruturação estrutural liberada! A escola já pode alterar suas turmas e o novo DNA será selado automaticamente na próxima exportação.",
+    });
+  } catch (err) {
+    console.error("[PLATAFORMA_FATURAMENTO][LIBERAR_REESTRUTURACAO] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao liberar reestruturação da escola." });
   }
 });
 

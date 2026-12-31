@@ -397,6 +397,124 @@ export async function ensureEscolaHorariosSchema(dbConn = pool) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
+    // 13) Colunas de Identidade Institucional Imutável (CNPJ / Código INEP + Nome Oficial Licenciado)
+    await safeAddColumn(dbConn, "escolas", "codigo_inep", "VARCHAR(16) DEFAULT NULL");
+    await safeAddColumn(
+      dbConn,
+      "faturas_escola_saas",
+      "nome_escola_licenciada",
+      "VARCHAR(200) DEFAULT NULL AFTER sacado_nome"
+    );
+    await safeAddColumn(
+      dbConn,
+      "faturas_escola_saas",
+      "codigo_inep_licenciado",
+      "VARCHAR(16) DEFAULT NULL AFTER sacado_cpf_cnpj"
+    );
+    await safeAddColumn(
+      dbConn,
+      "assinaturas_escola_saas",
+      "identidade_institucional_travada",
+      "TINYINT(1) NOT NULL DEFAULT 0 AFTER cortesia_motivo"
+    );
+    await safeAddColumn(
+      dbConn,
+      "assinaturas_escola_saas",
+      "nome_oficial_licenciado",
+      "VARCHAR(200) DEFAULT NULL AFTER identidade_institucional_travada"
+    );
+    await safeAddColumn(
+      dbConn,
+      "assinaturas_escola_saas",
+      "cnpj_licenciado",
+      "VARCHAR(20) DEFAULT NULL AFTER nome_oficial_licenciado"
+    );
+    await safeAddColumn(
+      dbConn,
+      "assinaturas_escola_saas",
+      "codigo_inep_licenciado",
+      "VARCHAR(16) DEFAULT NULL AFTER cnpj_licenciado"
+    );
+
+    // 14) DNA Estrutural por Turno (Selado no 1º PDF/Impressão/Excel ou Publicação — Anti-"Apaga e Faz Outra Escola")
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_dna_turno (
+        id                                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id                           INT NOT NULL,
+        ano_letivo                          INT NOT NULL,
+        turno                               VARCHAR(32) NOT NULL,
+        qtd_turmas_base                     INT NOT NULL DEFAULT 0,
+        turmas_originais_json               TEXT NOT NULL,
+        qtd_professores_base                INT NOT NULL DEFAULT 0,
+        codigo_autenticidade                VARCHAR(40) NOT NULL,
+        liberado_reestruturacao_ceo         TINYINT(1) NOT NULL DEFAULT 0,
+        solicitacao_reestruturacao_pendente TINYINT(1) NOT NULL DEFAULT 0,
+        solicitacao_motivo                  VARCHAR(255) DEFAULT NULL,
+        solicitacao_em                      DATETIME DEFAULT NULL,
+        selado_em                           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at                          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uk_hdt_escola_ano_turno (escola_id, ano_letivo, turno),
+        INDEX idx_hdt_solicitacao (solicitacao_reestruturacao_pendente)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 15) Auditoria Forense de Exportações (PDF, Impressão HTML, Excel .xlsx) e Tentativas de Rateio
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_exportacoes_log (
+        id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id              INT NOT NULL,
+        usuario_id             INT DEFAULT NULL,
+        ano_letivo             INT NOT NULL,
+        turno                  VARCHAR(32) NOT NULL,
+        formato                VARCHAR(40) NOT NULL,
+        modo_relatorio         VARCHAR(40) DEFAULT NULL,
+        qtd_turmas_exportadas  INT NOT NULL DEFAULT 0,
+        codigo_autenticidade   VARCHAR(40) DEFAULT NULL,
+        device_fp_hash         VARCHAR(128) DEFAULT NULL,
+        ip_origem              VARCHAR(64) DEFAULT NULL,
+        ip_subnet              VARCHAR(64) DEFAULT NULL,
+        alerta_rateio          TINYINT(1) NOT NULL DEFAULT 0,
+        detalhe_alerta         VARCHAR(255) DEFAULT NULL,
+        created_at             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_hel_escola_created (escola_id, created_at),
+        INDEX idx_hel_alerta (alerta_rateio, created_at)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 16) Cota de Computadores Autorizados por Licença (Máx. 3 dispositivos + OTP progressivo no 3º)
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_dispositivos_autorizados (
+        id                   BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id            INT NOT NULL,
+        device_fp_hash       VARCHAR(128) NOT NULL,
+        apelido_dispositivo  VARCHAR(120) NOT NULL DEFAULT 'Computador Escolar',
+        status               ENUM('AUTORIZADO', 'REVOGADO') NOT NULL DEFAULT 'AUTORIZADO',
+        autorizado_via       ENUM('AUTO_SLOT_1_2', 'OTP_DIRETOR', 'LIBERACAO_CEO') NOT NULL DEFAULT 'AUTO_SLOT_1_2',
+        ip_origem            VARCHAR(64) DEFAULT NULL,
+        ip_subnet            VARCHAR(64) DEFAULT NULL,
+        ultimo_acesso_em     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        revogado_em          DATETIME DEFAULT NULL,
+        created_at           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uk_hda_escola_fp (escola_id, device_fp_hash),
+        INDEX idx_hda_escola_status (escola_id, status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 17) OTP Seguro (SHA-256 + timingSafeEqual + máx. 5 tentativas) para 3º Dispositivo / Substituição Mensal
+    await dbConn.query(`
+      CREATE TABLE IF NOT EXISTS horarios_dispositivos_otps (
+        id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        escola_id          INT NOT NULL,
+        device_fp_hash     VARCHAR(128) NOT NULL,
+        replace_device_id  BIGINT UNSIGNED DEFAULT NULL,
+        codigo_hash        VARCHAR(128) NOT NULL,
+        tentativas         INT NOT NULL DEFAULT 0,
+        expira_em          DATETIME NOT NULL,
+        created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_hdo_escola_fp (escola_id, device_fp_hash, expira_em)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
     _escolaHorariosSchemaReady = true;
   } catch (err) {
     console.error("[HORARIOS_SAAS][ENSURE_SCHEMA] Erro:", err?.message || err);
@@ -529,6 +647,10 @@ export async function obterContextoGovernancaEscola(dbConn = pool, escolaId) {
             a.status_assinatura,
             a.cortesia_ceo,
             DATE_FORMAT(a.cortesia_ate, '%Y-%m-%d') AS cortesia_ate,
+            a.identidade_institucional_travada,
+            a.nome_oficial_licenciado,
+            a.cnpj_licenciado,
+            a.codigo_inep_licenciado,
             DATE_FORMAT(a.trial_expira_em, '%Y-%m-%d %H:%i:%s') AS trial_expira_em,
             CASE WHEN a.trial_expira_em IS NOT NULL AND a.trial_expira_em < NOW() THEN 1 ELSE 0 END AS trial_expirado_db,
             DATE_FORMAT(a.cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
@@ -614,8 +736,13 @@ export async function obterContextoGovernancaEscola(dbConn = pool, escolaId) {
 
   const contexto = {
     id: Number(row.id),
-    nome: row.nome,
+    nome: row.nome_oficial_licenciado || row.nome,
     apelido: row.apelido,
+    cnpj: row.cnpj_licenciado || row.cnpj || null,
+    codigo_inep: row.codigo_inep_licenciado || row.codigo_inep || null,
+    cidade: row.cidade || null,
+    estado: row.estado || null,
+    identidade_institucional_travada: Boolean(Number(row.identidade_institucional_travada)),
     status: row.status,
     escolaAtiva: !["suspensa", "bloqueada", "cancelada", "inativa"].includes(row.status),
     origem: row.origem,
@@ -656,7 +783,7 @@ export async function liquidarFaturaHorariosAtomica(
 
     const [[fatura]] = await conn.query(
       `SELECT id, escola_id, assinatura_id, plano_codigo, limite_turmas, valor_total, status,
-              gateway_customer_id
+              gateway_customer_id, sacado_nome, sacado_cpf_cnpj, nome_escola_licenciada, codigo_inep_licenciado
          FROM faturas_escola_saas
         WHERE id = ?
         FOR UPDATE`,
@@ -673,6 +800,20 @@ export async function liquidarFaturaHorariosAtomica(
       return { ok: true, ja_paga: true, fatura_id: fatura.id, escola_id: fatura.escola_id };
     }
 
+    const [[escBase]] = await conn.query(
+      "SELECT id, nome, cnpj, codigo_inep FROM escolas WHERE id = ? FOR UPDATE",
+      [fatura.escola_id]
+    );
+
+    const nomeLicenciadoFinal = String(
+      fatura.nome_escola_licenciada || escBase?.nome || fatura.sacado_nome || ""
+    )
+      .trim()
+      .slice(0, 200);
+    const docLicenciadoFinal = String(fatura.sacado_cpf_cnpj || escBase?.cnpj || "").replace(/\D/g, "") || null;
+    const inepLicenciadoFinal =
+      String(fatura.codigo_inep_licenciado || escBase?.codigo_inep || "").replace(/\D/g, "") || null;
+
     await conn.query(
       `UPDATE faturas_escola_saas
           SET status = 'PAGO',
@@ -684,14 +825,37 @@ export async function liquidarFaturaHorariosAtomica(
       [gatewayChargeId, manualCeoId, manualMotivo, fatura.id]
     );
 
-    // Estende cobertura por 365 dias a partir do fim vigente (se futuro) ou de hoje
+    // Estende cobertura por 365 dias e trava definitivamente a Identidade Institucional da licença paga
     const [[assRow]] = await conn.query(
-      `SELECT id, cobertura_fim
+      `SELECT id, cobertura_fim, identidade_institucional_travada, nome_oficial_licenciado,
+              cnpj_licenciado, codigo_inep_licenciado
          FROM assinaturas_escola_saas
         WHERE escola_id = ?
         FOR UPDATE`,
       [fatura.escola_id]
     );
+
+    const jaTravada = Boolean(Number(assRow?.identidade_institucional_travada));
+    const nomeTrava = jaTravada && assRow?.nome_oficial_licenciado
+      ? assRow.nome_oficial_licenciado
+      : nomeLicenciadoFinal || null;
+    const cnpjTrava = jaTravada && assRow?.cnpj_licenciado
+      ? assRow.cnpj_licenciado
+      : docLicenciadoFinal;
+    const inepTrava = jaTravada && assRow?.codigo_inep_licenciado
+      ? assRow.codigo_inep_licenciado
+      : inepLicenciadoFinal;
+
+    if (escBase && !jaTravada) {
+      await conn.query(
+        `UPDATE escolas
+            SET nome = COALESCE(?, nome),
+                cnpj = CASE WHEN (cnpj IS NULL OR TRIM(cnpj) = '') AND LENGTH(?) = 14 THEN ? ELSE cnpj END,
+                codigo_inep = COALESCE(codigo_inep, ?)
+          WHERE id = ?`,
+        [nomeTrava, cnpjTrava || "", cnpjTrava, inepTrava, fatura.escola_id]
+      );
+    }
 
     if (assRow) {
       await conn.query(
@@ -702,6 +866,10 @@ export async function liquidarFaturaHorariosAtomica(
                 status_assinatura = 'ATIVA',
                 origem_ativacao = ?,
                 asaas_customer_id = COALESCE(?, asaas_customer_id),
+                identidade_institucional_travada = 1,
+                nome_oficial_licenciado = COALESCE(nome_oficial_licenciado, ?),
+                cnpj_licenciado = COALESCE(cnpj_licenciado, ?),
+                codigo_inep_licenciado = COALESCE(codigo_inep_licenciado, ?),
                 cobertura_inicio = COALESCE(cobertura_inicio, CURDATE()),
                 cobertura_fim = CASE
                   WHEN cobertura_fim IS NOT NULL AND cobertura_fim >= CURDATE()
@@ -716,6 +884,9 @@ export async function liquidarFaturaHorariosAtomica(
           fatura.valor_total,
           manualCeoId ? "MANUAL_CEO" : "CHECKOUT_ASAAS",
           fatura.gateway_customer_id || null,
+          nomeTrava,
+          cnpjTrava,
+          inepTrava,
           fatura.id,
           assRow.id,
         ]
@@ -723,8 +894,10 @@ export async function liquidarFaturaHorariosAtomica(
     } else {
       await conn.query(
         `INSERT INTO assinaturas_escola_saas
-          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao, asaas_customer_id, cobertura_inicio, cobertura_fim, ultima_fatura_id)
-         VALUES (?, ?, ?, ?, 'ATIVA', ?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 365 DAY), ?)`,
+          (escola_id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao,
+           asaas_customer_id, identidade_institucional_travada, nome_oficial_licenciado, cnpj_licenciado,
+           codigo_inep_licenciado, cobertura_inicio, cobertura_fim, ultima_fatura_id)
+         VALUES (?, ?, ?, ?, 'ATIVA', ?, ?, 1, ?, ?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 365 DAY), ?)`,
         [
           fatura.escola_id,
           fatura.plano_codigo,
@@ -732,6 +905,9 @@ export async function liquidarFaturaHorariosAtomica(
           fatura.valor_total,
           manualCeoId ? "MANUAL_CEO" : "CHECKOUT_ASAAS",
           fatura.gateway_customer_id || null,
+          nomeTrava,
+          cnpjTrava,
+          inepTrava,
           fatura.id,
         ]
       );
@@ -1515,4 +1691,1342 @@ export async function notificarPagamentoConfirmadoHorarios(
       `,
     }).catch(() => {});
   }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// BLINDAGEM ANTI-RATEIO PÓS-PAGAMENTO (4 CAMADAS):
+// 1) Identidade Institucional Imutável (Nome Oficial + CNPJ/INEP nos Documentos)
+// 2) Selagem do DNA Estrutural por Turno no 1º PDF / Impressão / Excel (mesmo em Rascunho)
+// 3) Cota de 3 Computadores Confiáveis (Device Binding + OTP Progressivo no 3º PC)
+// 4) Telemetria Forense e Radar Anti-Rateio no Painel CEO
+// ══════════════════════════════════════════════════════════════════════════════
+
+const PALAVRAS_ADMIN_NEUTRAS = new Set([
+  "ESCOLA", "COLEGIO", "CENTRO", "EDUCACIONAL", "INSTITUTO", "INSTITUICAO",
+  "UNIDADE", "ENSINO", "REDE", "GRUPO", "ESCOLAR", "ESCOLARES", "COORDENACAO",
+  "PEDAGOGICA", "PEDAGOGICO", "DIRECAO", "SECRETARIA", "GESTAO", "HORARIO",
+  "HORARIOS", "GRADE", "GRADES", "QUADRO", "SISTEMA", "PORTAL", "TURNO",
+  "MATUTINO", "VESPERTINO", "NOTURNO", "INTEGRAL", "ANUAL", "DE", "DA", "DO",
+  "DAS", "DOS", "E", "EM", "PARA", "A", "O", "2025", "2026", "2027", "2028", "2029", "2030",
+]);
+
+export function validarNomeInstitucionalLicenca(nomeRaw) {
+  const limpo = String(nomeRaw || "").replace(/\s+/g, " ").trim();
+  if (limpo.length < 4) {
+    return {
+      valido: false,
+      motivo: "Informe o nome oficial completo da instituição de ensino (mínimo 4 caracteres).",
+    };
+  }
+
+  const semAcento = limpo
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase();
+
+  if (/\b(TESTE|TESTING|DEMONSTRACAO|DEMO|RASCUNHO|FAKE|CONSORCIO|RATEIO)\b/.test(semAcento)) {
+    return {
+      valido: false,
+      motivo:
+        "Para ativar a Licença Anual, substitua termos temporários de avaliação (como 'Teste' ou 'Demo') pelo Nome Oficial da sua instituição de ensino, pois ele será impresso em todos os documentos oficiais.",
+    };
+  }
+
+  const tokens = semAcento
+    .replace(/[^A-Z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+
+  const tokensDistintivos = tokens.filter((t) => !PALAVRAS_ADMIN_NEUTRAS.has(t));
+  if (tokensDistintivos.length === 0) {
+    return {
+      valido: false,
+      motivo:
+        "Nomes genéricos como 'Coordenação Pedagógica', 'Horário Escolar' ou 'Gestão Escolar' não são aceitos na Licença Institucional. Informe o nome real da escola (ex.: Colégio São Lucas ou CEF 04 de Planaltina).",
+    };
+  }
+
+  return { valido: true, nomeLimpo: limpo.slice(0, 200) };
+}
+
+export function validarCodigoInepReal(inepRaw) {
+  const digitos = String(inepRaw || "").replace(/\D/g, "");
+  if (!digitos) return { valido: false, vazio: true, digitos: "" };
+  if (!/^\d{8}$/.test(digitos) || /^(\d)\1{7}$/.test(digitos)) {
+    return {
+      valido: false,
+      vazio: false,
+      digitos,
+      motivo: "O Código INEP da escola deve conter exatamente 8 dígitos numéricos oficiais do MEC/Censo Escolar.",
+    };
+  }
+  const ufPrefix = Number(digitos.slice(0, 2));
+  if (ufPrefix < 11 || ufPrefix > 53) {
+    return {
+      valido: false,
+      vazio: false,
+      digitos,
+      motivo: "Código INEP inválido (prefixo estadual fora da faixa oficial IBGE/MEC 11 a 53).",
+    };
+  }
+  return { valido: true, vazio: false, digitos };
+}
+
+export function formatarDocumentoChancelaInstitucional({ cnpjOuCpf = "", codigoInep = "" } = {}) {
+  const doc = String(cnpjOuCpf || "").replace(/\D/g, "");
+  const inep = String(codigoInep || "").replace(/\D/g, "");
+  const partes = [];
+
+  if (doc.length === 14) {
+    const fmt = `${doc.slice(0, 2)}.${doc.slice(2, 5)}.${doc.slice(5, 8)}/${doc.slice(8, 12)}-${doc.slice(12, 14)}`;
+    partes.push(`CNPJ ${fmt}`);
+  } else if (doc.length === 11) {
+    // Conformidade LGPD (AGENTS.md Seção 3.6): mascara CPF de pessoa física nos impressos murais
+    partes.push(`CPF ***.${doc.slice(3, 6)}.${doc.slice(6, 9)}-**`);
+  }
+
+  if (inep.length === 8) {
+    partes.push(`INEP ${inep}`);
+  }
+
+  return partes.join(" • ");
+}
+
+export function gerarCodigoAutenticidadeGrade(escolaId, anoLetivo, turnoNorm) {
+  const secret = String(process.env.JWT_SECRET || "educa_horarios_dna_secret_v1");
+  const base = `${Number(escolaId)}:${Number(anoLetivo)}:${String(turnoNorm || "matutino").toLowerCase().trim()}`;
+  const hmac = crypto.createHmac("sha256", secret).update(base, "utf8").digest("hex").toUpperCase();
+  const codigoAutenticidade = `EH-${Number(anoLetivo)}-${String(Number(escolaId)).padStart(4, "0")}-${hmac.slice(0, 6)}`;
+  const excelLockHash = `eh_lock_${hmac.slice(6, 22).toLowerCase()}`;
+  return { codigoAutenticidade, excelLockHash };
+}
+
+function descreverUserAgentCurto(uaRaw = "") {
+  const ua = String(uaRaw || "");
+  let os = "Computador";
+  if (/Windows/i.test(ua)) os = "Windows";
+  else if (/Macintosh|Mac OS/i.test(ua)) os = "Mac";
+  else if (/Linux/i.test(ua) && !/Android/i.test(ua)) os = "Linux";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/iPhone|iPad/i.test(ua)) os = "iOS";
+
+  let nav = "Navegador";
+  if (/Edg\//i.test(ua)) nav = "Edge";
+  else if (/OPR\/|Opera/i.test(ua)) nav = "Opera";
+  else if (/Chrome\//i.test(ua)) nav = "Chrome";
+  else if (/Firefox\//i.test(ua)) nav = "Firefox";
+  else if (/Safari\//i.test(ua)) nav = "Safari";
+
+  return `${os} • ${nav}`;
+}
+
+function mascararEmailDiretor(emailRaw = "") {
+  const clean = String(emailRaw || "").trim().toLowerCase();
+  const [local, dom] = clean.split("@");
+  if (!local || !dom) return "e-mail oficial da direção";
+  const ini = local.slice(0, 2);
+  const fim = local.length > 3 ? local.slice(-1) : "";
+  return `${ini}${"*".repeat(Math.max(3, Math.min(6, local.length - 2)))}${fim}@${dom}`;
+}
+
+async function obterEmailTitularEscola(dbConn, escolaId) {
+  const [[fat]] = await dbConn
+    .query(
+      `SELECT sacado_email FROM faturas_escola_saas
+        WHERE escola_id = ? AND status = 'PAGO' AND sacado_email LIKE '%@%'
+        ORDER BY id DESC LIMIT 1`,
+      [Number(escolaId)]
+    )
+    .catch(() => [[]]);
+
+  const [[usr]] = await dbConn
+    .query(
+      `SELECT id, nome, email FROM usuarios
+        WHERE escola_id = ? AND ativo = 1 AND email LIKE '%@%'
+        ORDER BY FIELD(LOWER(COALESCE(perfil, '')), 'diretor', 'vice_diretor', 'coordenacao', 'secretaria'), id ASC
+        LIMIT 1`,
+      [Number(escolaId)]
+    )
+    .catch(() => [[]]);
+
+  return {
+    email: String(usr?.email || fat?.sacado_email || "").trim().toLowerCase(),
+    nomeDiretor: String(usr?.nome || "Direção Escolar").trim(),
+  };
+}
+
+/**
+ * Valida ou registra máquina na Cota de 3 Computadores Autorizados da Licença Institucional:
+ * - Slots 1 e 2: auto-registrados silenciosamente (zero atrito para Diretor + Coordenador).
+ * - Slot 3: exige código OTP de 6 dígitos enviado ao e-mail oficial do diretor titular.
+ * - Slot 4+: bloqueado (permite no máximo 1 substituição de máquina a cada 30 dias via OTP do diretor).
+ */
+export async function verificarOuAutorizarDispositivoHorarios(
+  dbConn = pool,
+  {
+    escolaId,
+    deviceFp,
+    userAgent = "",
+    ipOrigem = null,
+    ipSubnet = null,
+    autoRegistrarSlotsIniciais = true,
+  }
+) {
+  const idEscola = Number(escolaId);
+  const ctx = await obterContextoGovernancaEscola(dbConn, idEscola);
+  if (!ctx || !ctx.isHorariosStandalone || !ctx.liberadoPublicarExportar || ctx.temCortesia) {
+    return { ok: true, isento: true };
+  }
+
+  const fpClean = String(deviceFp || "").trim();
+  if (fpClean.length < 10) {
+    return {
+      ok: false,
+      status: 400,
+      code: "DEVICE_FP_AUSENTE",
+      message: "Identificador de segurança do navegador ausente. Atualize a página (F5) e tente novamente.",
+    };
+  }
+
+  await ensureEscolaHorariosSchema(dbConn);
+  const fpHash = hashAntiAbuso(fpClean);
+  const apelidoDisp = descreverUserAgentCurto(userAgent);
+
+  const [ativosRows] = await dbConn.query(
+    `SELECT id, device_fp_hash, apelido_dispositivo, autorizado_via, ip_origem,
+            DATE_FORMAT(ultimo_acesso_em, '%d/%m/%Y %H:%i') AS ultimo_acesso_fmt,
+            DATE_FORMAT(created_at, '%d/%m/%Y') AS criado_em_fmt
+       FROM horarios_dispositivos_autorizados
+      WHERE escola_id = ? AND status = 'AUTORIZADO'
+      ORDER BY id ASC`,
+    [idEscola]
+  );
+
+  const ativos = ativosRows || [];
+  const jaAutorizadoIdx = ativos.findIndex((r) => r.device_fp_hash === fpHash);
+
+  if (jaAutorizadoIdx >= 0) {
+    const disp = ativos[jaAutorizadoIdx];
+    await dbConn
+      .query(
+        `UPDATE horarios_dispositivos_autorizados
+            SET ultimo_acesso_em = NOW(),
+                ip_origem = COALESCE(?, ip_origem),
+                ip_subnet = COALESCE(?, ip_subnet)
+          WHERE id = ?`,
+        [ipOrigem || null, ipSubnet || null, disp.id]
+      )
+      .catch(() => {});
+
+    return {
+      ok: true,
+      slot: jaAutorizadoIdx + 1,
+      total_ativos: ativos.length,
+      limite_dispositivos: 3,
+    };
+  }
+
+  // Slots 1 e 2: autorização transparente sem atrito para os 2 computadores principais da escola
+  if (ativos.length < 2 && autoRegistrarSlotsIniciais) {
+    await dbConn.query(
+      `INSERT INTO horarios_dispositivos_autorizados
+        (escola_id, device_fp_hash, apelido_dispositivo, status, autorizado_via, ip_origem, ip_subnet, ultimo_acesso_em)
+       VALUES (?, ?, ?, 'AUTORIZADO', 'AUTO_SLOT_1_2', ?, ?, NOW())
+       ON DUPLICATE KEY UPDATE
+         status = 'AUTORIZADO',
+         autorizado_via = 'AUTO_SLOT_1_2',
+         apelido_dispositivo = VALUES(apelido_dispositivo),
+         ip_origem = VALUES(ip_origem),
+         ip_subnet = VALUES(ip_subnet),
+         ultimo_acesso_em = NOW(),
+         revogado_em = NULL`,
+      [idEscola, fpHash, apelidoDisp, ipOrigem || null, ipSubnet || null]
+    );
+
+    return {
+      ok: true,
+      slot: ativos.length + 1,
+      total_ativos: ativos.length + 1,
+      limite_dispositivos: 3,
+    };
+  }
+
+  const { email: emailTitular } = await obterEmailTitularEscola(dbConn, idEscola);
+  const listaPublica = ativos.map((d, idx) => ({
+    id: d.id,
+    ordem: idx + 1,
+    apelido: d.apelido_dispositivo,
+    ip_mascarado: mascararIpLgpd(d.ip_origem || ""),
+    ultimo_acesso: d.ultimo_acesso_fmt,
+    criado_em: d.criado_em_fmt,
+  }));
+
+  // 3º computador distinto -> exige confirmação OTP no e-mail oficial do diretor titular
+  if (ativos.length < 3) {
+    return {
+      ok: false,
+      status: 403,
+      code: "DESAFIO_OTP_DISPOSITIVO_3",
+      email_mascarado: mascararEmailDiretor(emailTitular),
+      dispositivos_ativos: listaPublica,
+      limite_dispositivos: 3,
+      pode_autorizar_via_otp: true,
+      exige_substituicao: false,
+      message:
+        "Novo computador detectado (3º de 3 dispositivos permitidos na licença). Por segurança institucional, confirme o código de 6 dígitos enviado ao e-mail oficial da direção.",
+    };
+  }
+
+  // 4º computador distinto -> verifica se ainda há 1 substituição disponível nos últimos 30 dias
+  const [[revRow]] = await dbConn.query(
+    `SELECT COUNT(*) AS total
+       FROM horarios_dispositivos_autorizados
+      WHERE escola_id = ?
+        AND status = 'REVOGADO'
+        AND revogado_em >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+    [idEscola]
+  );
+  const trocasUltimos30d = Number(revRow?.total || 0);
+  const podeSubstituir = trocasUltimos30d < 1;
+
+  // Registra alerta silencioso no log forense se 4+ máquinas tentarem operar a mesma escola
+  await dbConn
+    .query(
+      `INSERT INTO horarios_exportacoes_log
+        (escola_id, ano_letivo, turno, formato, qtd_turmas_exportadas, device_fp_hash, ip_origem, ip_subnet, alerta_rateio, detalhe_alerta)
+       VALUES (?, YEAR(CURDATE()), 'geral', 'BLOQUEIO_4_DISPOSITIVO', 0, ?, ?, ?, 1, ?)`,
+      [
+        idEscola,
+        fpHash,
+        ipOrigem || null,
+        ipSubnet || null,
+        `4º computador distinto barrado (${apelidoDisp} • IP ${mascararIpLgpd(ipOrigem || "") || "N/D"})`,
+      ]
+    )
+    .catch(() => {});
+
+  return {
+    ok: false,
+    status: 403,
+    code: "LIMITE_DISPOSITIVOS_LICENCA_ATINGIDO",
+    email_mascarado: mascararEmailDiretor(emailTitular),
+    dispositivos_ativos: listaPublica,
+    limite_dispositivos: 3,
+    pode_autorizar_via_otp: podeSubstituir,
+    exige_substituicao: true,
+    message: podeSubstituir
+      ? "Esta Licença Institucional já atingiu o limite máximo de 3 computadores vinculados. Caso tenha trocado ou formatado um computador da escola, selecione abaixo qual máquina antiga deseja substituir mediante código enviado ao e-mail da direção (máximo 1 substituição a cada 30 dias)."
+      : "Limite máximo de 3 computadores atingido e a cota mensal de substituição de dispositivo já foi utilizada nos últimos 30 dias. Esta licença é de uso exclusivo da unidade escolar contratante. Se precisar de suporte técnico, contate nossa equipe.",
+  };
+}
+
+export async function solicitarOtpDispositivoHorarios(
+  dbConn = pool,
+  { escolaId, deviceFp, replaceDeviceId = null }
+) {
+  const idEscola = Number(escolaId);
+  const fpClean = String(deviceFp || "").trim();
+  if (!idEscola || fpClean.length < 10) {
+    return { ok: false, status: 400, message: "Identificador do computador inválido." };
+  }
+
+  await ensureEscolaHorariosSchema(dbConn);
+  const fpHash = hashAntiAbuso(fpClean);
+
+  const [ativos] = await dbConn.query(
+    "SELECT id FROM horarios_dispositivos_autorizados WHERE escola_id = ? AND status = 'AUTORIZADO' ORDER BY id ASC",
+    [idEscola]
+  );
+
+  let idParaSubstituir = null;
+  if ((ativos || []).length >= 3) {
+    const [[revRow]] = await dbConn.query(
+      `SELECT COUNT(*) AS total FROM horarios_dispositivos_autorizados
+        WHERE escola_id = ? AND status = 'REVOGADO' AND revogado_em >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+      [idEscola]
+    );
+    if (Number(revRow?.total || 0) >= 1) {
+      return {
+        ok: false,
+        status: 403,
+        code: "COTA_SUBSTITUICAO_DISPOSITIVO_ESGOTADA",
+        message:
+          "A cota de 1 substituição de computador a cada 30 dias já foi utilizada nesta licença. Entre em contato com o suporte Educa se houve troca de parque de máquinas.",
+      };
+    }
+    const alvo = (ativos || []).find((a) => Number(a.id) === Number(replaceDeviceId));
+    if (!alvo) {
+      return {
+        ok: false,
+        status: 400,
+        message: "Selecione qual dos 3 computadores anteriores será desvinculado para autorizar este computador.",
+      };
+    }
+    idParaSubstituir = Number(alvo.id);
+  }
+
+  const { email: emailTitular, nomeDiretor } = await obterEmailTitularEscola(dbConn, idEscola);
+  if (!emailTitular || !emailTitular.includes("@")) {
+    return {
+      ok: false,
+      status: 400,
+      message: "E-mail institucional do titular não localizado. Contate o suporte Educa.",
+    };
+  }
+
+  const [[escRow]] = await dbConn.query("SELECT nome FROM escolas WHERE id = ? LIMIT 1", [idEscola]);
+  const nomeEscola = escRow?.nome || `Escola #${idEscola}`;
+
+  const codigo = String(crypto.randomInt(100000, 999999));
+  const codigoHash = crypto.createHash("sha256").update(codigo, "utf8").digest("hex");
+
+  await dbConn.query(
+    "DELETE FROM horarios_dispositivos_otps WHERE escola_id = ? AND device_fp_hash = ?",
+    [idEscola, fpHash]
+  );
+  await dbConn.query(
+    `INSERT INTO horarios_dispositivos_otps
+      (escola_id, device_fp_hash, replace_device_id, codigo_hash, tentativas, expira_em)
+     VALUES (?, ?, ?, ?, 0, DATE_ADD(NOW(), INTERVAL 10 MINUTE))`,
+    [idEscola, fpHash, idParaSubstituir, codigoHash]
+  );
+
+  const isProd = String(process.env.NODE_ENV || "").toLowerCase() === "production";
+  if (!isProd) {
+    console.log(`[HORARIOS_DEVICE_OTP][DEV] Escola ${idEscola} (${emailTitular}): ${codigo}`);
+  }
+
+  if (isMailerConfigurado()) {
+    try {
+      await enviarEmail({
+        to: emailTitular,
+        subject: `🔒 Código de Segurança (Novo Computador) — Educa Horários (${nomeEscola})`,
+        text:
+          `Olá, ${nomeDiretor}!\n\n` +
+          `Detectamos uma solicitação para autorizar um novo computador na Licença Institucional do Educa Horários (${nomeEscola}).\n\n` +
+          `Código de autorização (válido por 10 minutos): ${codigo}\n\n` +
+          `Importante: sua licença é exclusiva da unidade escolar contratante (limite de até 3 computadores). Nunca compartilhe este código com terceiros ou outras instituições.`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #cbd5e1; border-radius: 16px;">
+            <div style="font-size: 11px; font-weight: bold; color: #1e40af; text-transform: uppercase;">🔒 Segurança Institucional • Educa Horários</div>
+            <h2 style="color: #0f172a; margin: 8px 0 12px;">Autorização de Computador (${nomeEscola})</h2>
+            <p style="font-size: 14px; color: #334155;">Olá, <strong>${nomeDiretor}</strong>!</p>
+            <p style="font-size: 14px; color: #334155;">Utilize o código de uso único abaixo para vincular este computador à licença da sua escola:</p>
+            <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; text-align: center; padding: 16px; background: #eff6ff; color: #1d4ed8; border-radius: 12px; margin: 18px 0;">
+              ${codigo}
+            </div>
+            <p style="font-size: 12px; color: #b91c1c; font-weight: bold;">Aviso de Conformidade: a licença é intransferível e vinculada ao CNPJ/INEP de ${nomeEscola} (máx. 3 computadores). Não repasse este código para terceiros.</p>
+          </div>
+        `,
+      });
+    } catch (errMail) {
+      console.error("[HORARIOS_DEVICE_OTP] Falha envio e-mail:", errMail?.message);
+      if (isProd) {
+        return {
+          ok: false,
+          status: 502,
+          message: "Não foi possível enviar o código para o e-mail da direção no momento. Tente novamente em instantes.",
+        };
+      }
+    }
+  } else if (isProd) {
+    return {
+      ok: false,
+      status: 502,
+      message: "Serviço de e-mail de segurança temporariamente indisponível.",
+    };
+  }
+
+  return {
+    ok: true,
+    email_mascarado: mascararEmailDiretor(emailTitular),
+    message: `Código de 6 dígitos enviado para o e-mail titular (${mascararEmailDiretor(emailTitular)}).`,
+  };
+}
+
+export async function confirmarOtpDispositivoHorarios(
+  dbConn = pool,
+  { escolaId, deviceFp, codigo, userAgent = "", ipOrigem = null, ipSubnet = null }
+) {
+  const idEscola = Number(escolaId);
+  const fpClean = String(deviceFp || "").trim();
+  const codClean = String(codigo || "").replace(/\D/g, "");
+
+  if (!idEscola || fpClean.length < 10 || codClean.length !== 6) {
+    return { ok: false, status: 400, message: "Informe o código numérico de 6 dígitos." };
+  }
+
+  await ensureEscolaHorariosSchema(dbConn);
+  const fpHash = hashAntiAbuso(fpClean);
+
+  const [[otpRow]] = await dbConn.query(
+    `SELECT id, codigo_hash, replace_device_id, tentativas
+       FROM horarios_dispositivos_otps
+      WHERE escola_id = ? AND device_fp_hash = ? AND expira_em > NOW()
+      ORDER BY id DESC
+      LIMIT 1`,
+    [idEscola, fpHash]
+  );
+
+  if (!otpRow) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Código inválido ou expirado. Clique em Enviar Código para gerar um novo.",
+    };
+  }
+
+  if (Number(otpRow.tentativas) >= 5) {
+    await dbConn.query("DELETE FROM horarios_dispositivos_otps WHERE id = ?", [otpRow.id]);
+    return {
+      ok: false,
+      status: 429,
+      message: "Código destruído por segurança após 5 tentativas incorretas. Solicite um novo código.",
+    };
+  }
+
+  const hashRecebido = crypto.createHash("sha256").update(codClean, "utf8").digest("hex");
+  const bufA = Buffer.from(String(otpRow.codigo_hash || ""), "utf8");
+  const bufB = Buffer.from(hashRecebido, "utf8");
+  const valido = bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+
+  if (!valido) {
+    const novasTentativas = Number(otpRow.tentativas || 0) + 1;
+    if (novasTentativas >= 5) {
+      await dbConn.query("DELETE FROM horarios_dispositivos_otps WHERE id = ?", [otpRow.id]);
+      return {
+        ok: false,
+        status: 429,
+        message: "Código destruído após 5 tentativas incorretas. Solicite um novo código.",
+      };
+    }
+    await dbConn.query("UPDATE horarios_dispositivos_otps SET tentativas = ? WHERE id = ?", [
+      novasTentativas,
+      otpRow.id,
+    ]);
+    return {
+      ok: false,
+      status: 400,
+      message: `Código incorreto (${5 - novasTentativas} tentativa(s) restante(s)).`,
+    };
+  }
+
+  let conn = null;
+  let inTransaction = false;
+  try {
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    inTransaction = true;
+
+    if (otpRow.replace_device_id) {
+      await conn.query(
+        `UPDATE horarios_dispositivos_autorizados
+            SET status = 'REVOGADO', revogado_em = NOW()
+          WHERE id = ? AND escola_id = ?`,
+        [Number(otpRow.replace_device_id), idEscola]
+      );
+    }
+
+    const apelidoDisp = descreverUserAgentCurto(userAgent);
+    await conn.query(
+      `INSERT INTO horarios_dispositivos_autorizados
+        (escola_id, device_fp_hash, apelido_dispositivo, status, autorizado_via, ip_origem, ip_subnet, ultimo_acesso_em)
+       VALUES (?, ?, ?, 'AUTORIZADO', 'OTP_DIRETOR', ?, ?, NOW())
+       ON DUPLICATE KEY UPDATE
+         status = 'AUTORIZADO',
+         autorizado_via = 'OTP_DIRETOR',
+         apelido_dispositivo = VALUES(apelido_dispositivo),
+         ip_origem = VALUES(ip_origem),
+         ip_subnet = VALUES(ip_subnet),
+         ultimo_acesso_em = NOW(),
+         revogado_em = NULL`,
+      [idEscola, fpHash, apelidoDisp, ipOrigem || null, ipSubnet || null]
+    );
+
+    await conn.query("DELETE FROM horarios_dispositivos_otps WHERE id = ?", [otpRow.id]);
+
+    await conn.commit();
+    inTransaction = false;
+
+    return {
+      ok: true,
+      message: "Computador autorizado com sucesso na Licença Institucional!",
+    };
+  } catch (err) {
+    if (conn && inTransaction) {
+      await conn.rollback().catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (conn) conn.release();
+  }
+}
+
+/**
+ * Sela o DNA Estrutural de um turno (caso ainda não esteja selado ou caso tenha sido reaberto pelo CEO).
+ */
+export async function selarDnaEstruturalTurnoHorarios(
+  dbConn = pool,
+  { escolaId, anoLetivo, turno }
+) {
+  const idEscola = Number(escolaId);
+  const ano = Number(anoLetivo) >= 2024 ? Number(anoLetivo) : new Date().getFullYear();
+  const turnoNorm = String(turno || "matutino").trim().toLowerCase();
+
+  await ensureEscolaHorariosSchema(dbConn);
+
+  const [turmasRows] = await dbConn.query(
+    `SELECT id FROM turmas
+      WHERE escola_id = ?
+        AND CAST(ano AS CHAR) = ?
+        AND LOWER(TRIM(turno)) = ?
+      ORDER BY id ASC`,
+    [idEscola, String(ano), turnoNorm]
+  );
+  const turmaIds = (turmasRows || []).map((r) => Number(r.id)).filter((n) => n > 0);
+  if (turmaIds.length === 0) {
+    return { selado: false, qtd_turmas_base: 0, codigo_autenticidade: null };
+  }
+
+  const [[profsCnt]] = await dbConn.query(
+    `SELECT COUNT(*) AS total FROM professores
+      WHERE escola_id = ? AND COALESCE(LOWER(status), 'ativo') <> 'inativo'`,
+    [idEscola]
+  );
+  const qtdProfs = Number(profsCnt?.total || 0);
+  const { codigoAutenticidade } = gerarCodigoAutenticidadeGrade(idEscola, ano, turnoNorm);
+
+  const [[dnaExistente]] = await dbConn.query(
+    `SELECT id, qtd_turmas_base, liberado_reestruturacao_ceo, codigo_autenticidade
+       FROM horarios_dna_turno
+      WHERE escola_id = ? AND ano_letivo = ? AND turno = ?
+      LIMIT 1`,
+    [idEscola, ano, turnoNorm]
+  );
+
+  if (!dnaExistente) {
+    await dbConn.query(
+      `INSERT INTO horarios_dna_turno
+        (escola_id, ano_letivo, turno, qtd_turmas_base, turmas_originais_json, qtd_professores_base, codigo_autenticidade)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        idEscola,
+        ano,
+        turnoNorm,
+        turmaIds.length,
+        JSON.stringify(turmaIds),
+        qtdProfs,
+        codigoAutenticidade,
+      ]
+    );
+    return {
+      selado: true,
+      novo_selo: true,
+      turno: turnoNorm,
+      ano_letivo: ano,
+      qtd_turmas_base: turmaIds.length,
+      codigo_autenticidade: codigoAutenticidade,
+    };
+  }
+
+  // Se o CEO havia liberado uma reestruturação excepcional, ressela a nova matriz consolidada automaticamente na exportação seguinte
+  if (Number(dnaExistente.liberado_reestruturacao_ceo) === 1) {
+    await dbConn.query(
+      `UPDATE horarios_dna_turno
+          SET qtd_turmas_base = ?,
+              turmas_originais_json = ?,
+              qtd_professores_base = ?,
+              liberado_reestruturacao_ceo = 0,
+              solicitacao_reestruturacao_pendente = 0,
+              solicitacao_motivo = NULL,
+              selado_em = NOW()
+        WHERE id = ?`,
+      [turmaIds.length, JSON.stringify(turmaIds), qtdProfs, dnaExistente.id]
+    );
+    return {
+      selado: true,
+      novo_selo: true,
+      turno: turnoNorm,
+      ano_letivo: ano,
+      qtd_turmas_base: turmaIds.length,
+      codigo_autenticidade: dnaExistente.codigo_autenticidade || codigoAutenticidade,
+    };
+  }
+
+  return {
+    selado: true,
+    novo_selo: false,
+    turno: turnoNorm,
+    ano_letivo: ano,
+    qtd_turmas_base: Number(dnaExistente.qtd_turmas_base || turmaIds.length),
+    codigo_autenticidade: dnaExistente.codigo_autenticidade || codigoAutenticidade,
+  };
+}
+
+/**
+ * Portão Server-Side Obrigatório antes de qualquer PDF, Impressão HTML ou Planilha Excel (.xlsx)
+ * — inclusive quando a grade está apenas em RASCUNHO (sem clicar em Publicar Grade).
+ */
+export async function autorizarESelarExportacaoHorarios(
+  dbConn = pool,
+  {
+    escolaId,
+    usuarioId = null,
+    anoLetivo = null,
+    turno = "matutino",
+    formato = "PDF_VETORIAL",
+    modoRelatorio = "quadro_geral",
+    qtdTurmasExportadas = 0,
+    deviceFp = "",
+    userAgent = "",
+    ipOrigem = null,
+    ipSubnet = null,
+  }
+) {
+  const idEscola = Number(escolaId);
+  const ctx = await obterContextoGovernancaEscola(dbConn, idEscola);
+  if (!ctx) {
+    return { ok: false, status: 404, code: "ESCOLA_NAO_ENCONTRADA", message: "Unidade escolar não encontrada." };
+  }
+
+  const ano = Number(anoLetivo) >= 2024 ? Number(anoLetivo) : new Date().getFullYear();
+  const turnoNorm = String(turno || "matutino").trim().toLowerCase();
+  const { codigoAutenticidade, excelLockHash } = gerarCodigoAutenticidadeGrade(idEscola, ano, turnoNorm);
+
+  // 1) Em HORARIOS_STANDALONE exige licença ativa + dispositivo dentro da cota de 3 máquinas + sela DNA do turno
+  let infoDispositivo = { ok: true };
+  let infoDna = { selado: false, qtd_turmas_base: 0, codigo_autenticidade: codigoAutenticidade };
+
+  if (ctx.isHorariosStandalone) {
+    if (!ctx.liberadoPublicarExportar) {
+      return {
+        ok: false,
+        status: 402,
+        code: "PAYWALL_ASSINATURA_HORARIOS",
+        message:
+          "Ative sua Licença Anual do Educa Horários em Assinatura & Faturas para liberar a impressão oficial A4 e a exportação em PDF e Excel.",
+      };
+    }
+
+    infoDispositivo = await verificarOuAutorizarDispositivoHorarios(dbConn, {
+      escolaId: idEscola,
+      deviceFp,
+      userAgent,
+      ipOrigem,
+      ipSubnet,
+      autoRegistrarSlotsIniciais: true,
+    });
+    if (!infoDispositivo.ok) {
+      return infoDispositivo;
+    }
+
+    infoDna = await selarDnaEstruturalTurnoHorarios(dbConn, {
+      escolaId: idEscola,
+      anoLetivo: ano,
+      turno: turnoNorm,
+    });
+  }
+
+  const fpClean = String(deviceFp || "").trim();
+  const fpHash = fpClean.length >= 10 ? hashAntiAbuso(fpClean) : null;
+
+  // 2) Telemetria Anti-Rateio: verifica se esta conta já exportou a partir de >= 3 sub-redes distintas em 30 dias
+  let alertaRateio = 0;
+  let detalheAlerta = null;
+  if (ctx.isHorariosStandalone && ipSubnet) {
+    try {
+      const [[subRow]] = await dbConn.query(
+        `SELECT COUNT(DISTINCT ip_subnet) AS redes_distintas
+           FROM horarios_exportacoes_log
+          WHERE escola_id = ?
+            AND ip_subnet IS NOT NULL
+            AND ip_subnet <> ?
+            AND created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)`,
+        [idEscola, ipSubnet]
+      );
+      const outrasRedes = Number(subRow?.redes_distintas || 0);
+      if (outrasRedes >= 2) {
+        alertaRateio = 1;
+        detalheAlerta = `Exportações detectadas em ${outrasRedes + 1} redes/locais distintos nos últimos 30 dias`;
+      }
+    } catch {}
+  }
+
+  const codFinal = infoDna.codigo_autenticidade || codigoAutenticidade;
+
+  await dbConn
+    .query(
+      `INSERT INTO horarios_exportacoes_log
+        (escola_id, usuario_id, ano_letivo, turno, formato, modo_relatorio, qtd_turmas_exportadas,
+         codigo_autenticidade, device_fp_hash, ip_origem, ip_subnet, alerta_rateio, detalhe_alerta)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        idEscola,
+        usuarioId ? Number(usuarioId) : null,
+        ano,
+        turnoNorm,
+        String(formato || "PDF_VETORIAL").slice(0, 40),
+        modoRelatorio ? String(modoRelatorio).slice(0, 40) : null,
+        Math.max(0, Number(qtdTurmasExportadas) || 0),
+        codFinal,
+        fpHash,
+        ipOrigem || null,
+        ipSubnet || null,
+        alertaRateio,
+        detalheAlerta,
+      ]
+    )
+    .catch(() => {});
+
+  const nomeOficial = String(ctx.nome || "UNIDADE ESCOLAR").trim().toUpperCase();
+  const docFmt = formatarDocumentoChancelaInstitucional({
+    cnpjOuCpf: ctx.cnpj,
+    codigoInep: ctx.codigo_inep,
+  });
+  const cidadeUf = [ctx.cidade, ctx.estado]
+    .map((x) => String(x || "").trim().toUpperCase())
+    .filter(Boolean)
+    .join("/");
+
+  const partesRodape = [`LICENCIADO EXCLUSIVAMENTE PARA: ${nomeOficial}`];
+  if (docFmt) partesRodape.push(docFmt);
+  if (cidadeUf) partesRodape.push(cidadeUf);
+  partesRodape.push(`AUTENTICIDADE #${codFinal}`);
+
+  const dataHoraBr = new Date().toLocaleString("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  return {
+    ok: true,
+    chancela: {
+      escola_id: idEscola,
+      nome_oficial: nomeOficial,
+      apelido: ctx.isHorariosStandalone ? "" : String(ctx.apelido || "").trim().toUpperCase(),
+      documento_label: docFmt,
+      cidade_uf: cidadeUf,
+      codigo_autenticidade: codFinal,
+      emitido_em: dataHoraBr,
+      texto_rodape: partesRodape.join(" • "),
+      excel_lock_hash: excelLockHash,
+      is_horarios_standalone: Boolean(ctx.isHorariosStandalone),
+    },
+    dna_turno: infoDna,
+    dispositivo: infoDispositivo,
+  };
+}
+
+function calcularToleranciaDnaTurno(nBase) {
+  const n = Math.max(1, Number(nBase) || 1);
+  const maxExclusoesOriginais = n <= 2 ? 0 : n <= 5 ? 1 : Math.max(2, Math.floor(n * 0.2));
+  const maxAdicoesExtras = n <= 3 ? 1 : n <= 6 ? 2 : Math.max(3, Math.ceil(n * 0.25));
+  return {
+    maxExclusoesOriginais,
+    maxAdicoesExtras,
+    tetoExpansaoTurno: n + maxAdicoesExtras,
+  };
+}
+
+async function registrarBloqueioDnaForense(
+  dbConn,
+  { escolaId, usuarioId, anoLetivo, turno, detalhe, ipOrigem, ipSubnet, deviceFp }
+) {
+  const fpClean = String(deviceFp || "").trim();
+  const fpHash = fpClean.length >= 10 ? hashAntiAbuso(fpClean) : null;
+  await dbConn
+    .query(
+      `INSERT INTO horarios_exportacoes_log
+        (escola_id, usuario_id, ano_letivo, turno, formato, qtd_turmas_exportadas, device_fp_hash, ip_origem, ip_subnet, alerta_rateio, detalhe_alerta)
+       VALUES (?, ?, ?, ?, 'BLOQUEIO_DNA_ESTRUTURAL', 0, ?, ?, ?, 1, ?)`,
+      [
+        Number(escolaId),
+        usuarioId ? Number(usuarioId) : null,
+        Number(anoLetivo) || new Date().getFullYear(),
+        String(turno || "geral").slice(0, 32),
+        fpHash,
+        ipOrigem || null,
+        ipSubnet || null,
+        String(detalhe || "Tentativa de reset/alteração estrutural pós-exportação").slice(0, 250),
+      ]
+    )
+    .catch(() => {});
+}
+
+/**
+ * Avalia mutações estruturais em `turmas`, `professores` e `setup-rapido-bncc` para escolas
+ * HORARIOS_STANDALONE pagas que JÁ exportaram/publicaram grades oficiais do turno.
+ * - Preserva 100% das edições normais do dia a dia (regerar grade, trocar cargas, substituir docentes,
+ *   ajustar +-20%/25% de turmas orgânicas e cadastrar outros turnos ainda não selados).
+ * - Bloqueia wipe-and-rebuild ("apaga e faz outra escola", mesmo de 1 em 1) e "carona na sobra da faixa".
+ */
+export async function avaliarMutacaoDnaEstruturalHorarios(
+  dbConn = pool,
+  { escolaId, usuarioId = null, ctx, method, fullPath, body = {}, req = null }
+) {
+  if (!ctx || !ctx.isHorariosStandalone || !ctx.liberadoPublicarExportar) {
+    return { ok: true };
+  }
+
+  const m = String(method || "GET").toUpperCase();
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") {
+    return { ok: true };
+  }
+
+  const p = String(fullPath || "").toLowerCase();
+  const { ip: ipOrigem, subnet: ipSubnet } = req ? extrairIpClienteESubnet(req) : { ip: null, subnet: null };
+  const deviceFp = req?.headers?.["x-horarios-device-fp"] || body?.device_fp || "";
+
+  // Se a escola clicou em Publicar Grade, aproveita para selar o DNA do turno também
+  if (/^\/api\/grade\/(publish|publicar)\b/i.test(p) && m === "POST") {
+    const turnoPub = String(body?.turno || req?.query?.turno || "matutino").trim().toLowerCase();
+    const anoPub = Number(body?.ano_letivo || req?.query?.ano_letivo) || new Date().getFullYear();
+    await selarDnaEstruturalTurnoHorarios(dbConn, {
+      escolaId,
+      anoLetivo: anoPub,
+      turno: turnoPub,
+    }).catch(() => {});
+    return { ok: true };
+  }
+
+  // ── 1) SETUP RÁPIDO BNCC ──
+  if (p === "/api/horarios-assinatura/setup-rapido-bncc" && m === "POST") {
+    await ensureEscolaHorariosSchema(dbConn);
+    const anoSetup = Number(body?.ano_letivo) >= 2024 ? Number(body.ano_letivo) : new Date().getFullYear();
+    const [dnasAno] = await dbConn.query(
+      `SELECT turno, qtd_turmas_base, liberado_reestruturacao_ceo
+         FROM horarios_dna_turno
+        WHERE escola_id = ? AND ano_letivo = ? AND liberado_reestruturacao_ceo = 0`,
+      [Number(escolaId), anoSetup]
+    );
+
+    if ((dnasAno || []).length > 0 && body?.substituir_base_ano === true) {
+      const turnosSelados = dnasAno.map((d) => String(d.turno).toUpperCase()).join(", ");
+      await registrarBloqueioDnaForense(dbConn, {
+        escolaId,
+        usuarioId,
+        anoLetivo: anoSetup,
+        turno: dnasAno[0].turno,
+        detalhe: `Tentativa de reset total via Setup Rápido BNCC após exportação (${turnosSelados})`,
+        ipOrigem,
+        ipSubnet,
+        deviceFp,
+      });
+      return {
+        ok: false,
+        status: 403,
+        code: "PROTECAO_DNA_ESCOLAR",
+        ano_letivo: anoSetup,
+        turno: dnasAno[0].turno,
+        pode_solicitar_reestruturacao: true,
+        message: `Proteção de Licença Institucional (${ctx.nome}): o(s) turno(s) ${turnosSelados} já possui(em) documentos oficiais de horário exportados em ${anoSetup}. A substituição integral da base por outra matriz está bloqueada. Caso sua unidade precise de uma reestruturação excepcional, solicite a liberação em 1 clique à equipe Educa.`,
+      };
+    }
+
+    if ((dnasAno || []).length > 0 && Array.isArray(body?.series_turmas)) {
+      const mapaDna = new Map(dnasAno.map((d) => [String(d.turno).toLowerCase(), Number(d.qtd_turmas_base)]));
+      const somaPorTurno = new Map();
+      for (const st of body.series_turmas) {
+        const tKey = String(st?.turno || "matutino").trim().toLowerCase();
+        const q = Math.max(0, Number(st?.qtd_turmas) || 0);
+        if (q > 0) somaPorTurno.set(tKey, (somaPorTurno.get(tKey) || 0) + q);
+      }
+      for (const [tKey, qtdSol] of somaPorTurno.entries()) {
+        if (!mapaDna.has(tKey)) continue;
+        const nBase = mapaDna.get(tKey);
+        const { tetoExpansaoTurno } = calcularToleranciaDnaTurno(nBase);
+        const [[cntAt]] = await dbConn.query(
+          "SELECT COUNT(*) AS total FROM turmas WHERE escola_id = ? AND CAST(ano AS CHAR) = ? AND LOWER(TRIM(turno)) = ?",
+          [Number(escolaId), String(anoSetup), tKey]
+        );
+        const projetado = Math.max(Number(cntAt?.total || 0), qtdSol);
+        if (projetado > tetoExpansaoTurno) {
+          await registrarBloqueioDnaForense(dbConn, {
+            escolaId,
+            usuarioId,
+            anoLetivo: anoSetup,
+            turno: tKey,
+            detalhe: `Setup Rápido tentou expandir turno selado ${tKey} de ${nBase} para ${projetado} turmas`,
+            ipOrigem,
+            ipSubnet,
+            deviceFp,
+          });
+          return {
+            ok: false,
+            status: 403,
+            code: "PROTECAO_DNA_ESCOLAR",
+            ano_letivo: anoSetup,
+            turno: tKey,
+            pode_solicitar_reestruturacao: true,
+            message: `Proteção de Licença Institucional: o turno ${tKey.toUpperCase()} foi consolidado e exportado com ${nBase} turma(s) (margem automática até ${tetoExpansaoTurno} turmas). Para grandes reestruturações da matriz escolar, solicite liberação à equipe Educa.`,
+          };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  // ── 2) MUTAÇÕES EM TURMAS (DELETE, PUT mudança de turno/ano, POST criação individual ou lote) ──
+  if (p === "/api/turmas" || p.startsWith("/api/turmas/")) {
+    await ensureEscolaHorariosSchema(dbConn);
+
+    // 2A) DELETE /api/turmas/:id -> trava exclusão acumulada das turmas originais seladas (mesmo de 1 em 1)
+    const matchTurmaId = p.match(/^\/api\/turmas\/(\d+)$/);
+    if (matchTurmaId && (m === "DELETE" || m === "PUT")) {
+      const turmaIdAlvo = Number(matchTurmaId[1]);
+      const [[tRow]] = await dbConn.query(
+        "SELECT id, nome, ano, turno FROM turmas WHERE id = ? AND escola_id = ? LIMIT 1",
+        [turmaIdAlvo, Number(escolaId)]
+      );
+      if (!tRow) return { ok: true };
+
+      const anoOrig = Number(tRow.ano) || new Date().getFullYear();
+      const turnoOrig = String(tRow.turno || "matutino").trim().toLowerCase();
+      const novoAno = m === "PUT" ? Number(body?.ano || anoOrig) : anoOrig;
+      const novoTurno = m === "PUT" ? String(body?.turno || turnoOrig).trim().toLowerCase() : turnoOrig;
+
+      const removeuDoTurnoOriginal = m === "DELETE" || novoAno !== anoOrig || novoTurno !== turnoOrig;
+
+      if (removeuDoTurnoOriginal) {
+        const [[dnaOrig]] = await dbConn.query(
+          `SELECT qtd_turmas_base, turmas_originais_json, liberado_reestruturacao_ceo
+             FROM horarios_dna_turno
+            WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND liberado_reestruturacao_ceo = 0
+            LIMIT 1`,
+          [Number(escolaId), anoOrig, turnoOrig]
+        );
+
+        if (dnaOrig) {
+          let origIds = [];
+          try {
+            origIds = JSON.parse(dnaOrig.turmas_originais_json || "[]")
+              .map((x) => Number(x))
+              .filter((n) => n > 0);
+          } catch {}
+
+          if (origIds.includes(turmaIdAlvo)) {
+            const nBase = origIds.length || Number(dnaOrig.qtd_turmas_base || 1);
+            const { maxExclusoesOriginais } = calcularToleranciaDnaTurno(nBase);
+
+            const [atuaisOrigRows] = await dbConn.query(
+              `SELECT id FROM turmas
+                WHERE escola_id = ? AND CAST(ano AS CHAR) = ? AND LOWER(TRIM(turno)) = ?`,
+              [Number(escolaId), String(anoOrig), turnoOrig]
+            );
+            const setAtuais = new Set((atuaisOrigRows || []).map((r) => Number(r.id)));
+            setAtuais.delete(turmaIdAlvo);
+
+            const originaisRestantesApos = origIds.filter((idOrig) => setAtuais.has(idOrig)).length;
+            const excluidasAcumuladas = nBase - originaisRestantesApos;
+
+            if (excluidasAcumuladas > maxExclusoesOriginais) {
+              await registrarBloqueioDnaForense(dbConn, {
+                escolaId,
+                usuarioId,
+                anoLetivo: anoOrig,
+                turno: turnoOrig,
+                detalhe: `Tentativa de remover ${excluidasAcumuladas}/${nBase} turmas originais seladas do turno ${turnoOrig} (turma ${tRow.nome})`,
+                ipOrigem,
+                ipSubnet,
+                deviceFp,
+              });
+              return {
+                ok: false,
+                status: 403,
+                code: "PROTECAO_DNA_ESCOLAR",
+                ano_letivo: anoOrig,
+                turno: turnoOrig,
+                pode_solicitar_reestruturacao: true,
+                message: `Proteção de Licença Institucional (${ctx.nome}): o turno ${turnoOrig.toUpperCase()} já teve horários oficiais exportados com ${nBase} turma(s) e atingiu o limite de segurança para exclusão de turmas consolidadas (${maxExclusoesOriginais} turma(s) de margem anual). Para reestruturação excepcional da unidade escolar, solicite liberação em 1 clique à equipe Educa.`,
+              };
+            }
+          }
+        }
+      }
+
+      // Se for PUT movendo uma turma PARA DENTRO de outro turno já selado, valida também o teto de expansão do destino
+      if (m === "PUT" && (novoAno !== anoOrig || novoTurno !== turnoOrig)) {
+        const [[dnaDest]] = await dbConn.query(
+          `SELECT qtd_turmas_base FROM horarios_dna_turno
+            WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND liberado_reestruturacao_ceo = 0
+            LIMIT 1`,
+          [Number(escolaId), novoAno, novoTurno]
+        );
+        if (dnaDest) {
+          const nBaseDest = Number(dnaDest.qtd_turmas_base || 1);
+          const { tetoExpansaoTurno } = calcularToleranciaDnaTurno(nBaseDest);
+          const [[cntDest]] = await dbConn.query(
+            `SELECT COUNT(*) AS total FROM turmas
+              WHERE escola_id = ? AND CAST(ano AS CHAR) = ? AND LOWER(TRIM(turno)) = ?`,
+            [Number(escolaId), String(novoAno), novoTurno]
+          );
+          if (Number(cntDest?.total || 0) + 1 > tetoExpansaoTurno) {
+            return {
+              ok: false,
+              status: 403,
+              code: "PROTECAO_DNA_ESCOLAR",
+              ano_letivo: novoAno,
+              turno: novoTurno,
+              pode_solicitar_reestruturacao: true,
+              message: `Proteção de Licença Institucional: o turno ${novoTurno.toUpperCase()} já foi exportado com ${nBaseDest} turma(s) e comporta até ${tetoExpansaoTurno} turmas por expansão automática. Solicite liberação de reestruturação se sua escola abriu novas turmas.`,
+            };
+          }
+        }
+      }
+      return { ok: true };
+    }
+
+    // 2B) POST /api/turmas ou POST /api/turmas/lote -> bloqueia "carona na sobra da faixa" em turno já selado
+    if ((p === "/api/turmas" || p === "/api/turmas/lote") && m === "POST") {
+      const anoCriacao = Number(body?.ano) || new Date().getFullYear();
+      const turnoCriacao = String(body?.turno || "matutino").trim().toLowerCase();
+      const qtdAdicional = p === "/api/turmas/lote" ? Math.max(1, Number(body?.quantidade) || 1) : 1;
+
+      const [[dnaTurno]] = await dbConn.query(
+        `SELECT qtd_turmas_base FROM horarios_dna_turno
+          WHERE escola_id = ? AND ano_letivo = ? AND turno = ? AND liberado_reestruturacao_ceo = 0
+          LIMIT 1`,
+        [Number(escolaId), anoCriacao, turnoCriacao]
+      );
+
+      if (dnaTurno) {
+        const nBase = Number(dnaTurno.qtd_turmas_base || 1);
+        const { maxAdicoesExtras, tetoExpansaoTurno } = calcularToleranciaDnaTurno(nBase);
+        const [[cntTurno]] = await dbConn.query(
+          `SELECT COUNT(*) AS total FROM turmas
+            WHERE escola_id = ? AND CAST(ano AS CHAR) = ? AND LOWER(TRIM(turno)) = ?`,
+          [Number(escolaId), String(anoCriacao), turnoCriacao]
+        );
+        const qtdAtual = Number(cntTurno?.total || 0);
+        if (qtdAtual + qtdAdicional > tetoExpansaoTurno) {
+          await registrarBloqueioDnaForense(dbConn, {
+            escolaId,
+            usuarioId,
+            anoLetivo: anoCriacao,
+            turno: turnoCriacao,
+            detalhe: `Tentativa de expandir turno selado ${turnoCriacao} de ${qtdAtual} (+${qtdAdicional}) acima do teto ${tetoExpansaoTurno} (base ${nBase})`,
+            ipOrigem,
+            ipSubnet,
+            deviceFp,
+          });
+          return {
+            ok: false,
+            status: 403,
+            code: "PROTECAO_DNA_ESCOLAR",
+            ano_letivo: anoCriacao,
+            turno: turnoCriacao,
+            pode_solicitar_reestruturacao: true,
+            message: `Proteção de Licença Institucional (${ctx.nome}): o turno ${turnoCriacao.toUpperCase()} já teve grade oficial exportada com ${nBase} turma(s) (margem de expansão automática de +${maxAdicoesExtras} turmas, até ${tetoExpansaoTurno}). Para cadastrar uma grande quantidade de novas turmas na sua escola, solicite a liberação rápida em 1 clique à equipe Educa.`,
+          };
+        }
+      }
+      return { ok: true };
+    }
+  }
+
+  // ── 3) PROTEÇÃO CONTRA LIMPEZA EM MASSA DO CORPO DOCENTE PÓS-EXPORTAÇÃO ──
+  // (Evita que outra escola mantenha os mesmos nomes "6º A..9º C" e delete todos os professores da Escola A)
+  // Nota: POST /api/professores/substituir permanece 100% livre!
+  if (
+    (m === "DELETE" && /^\/api\/professores\/\d+$/.test(p)) ||
+    (m === "PUT" && /^\/api\/professores\/inativar\/\d+$/.test(p)) ||
+    (m === "POST" && p === "/api/professores/excluir-lote")
+  ) {
+    await ensureEscolaHorariosSchema(dbConn);
+    const [[dnaProf]] = await dbConn.query(
+      `SELECT ano_letivo, turno, MAX(qtd_professores_base) AS max_profs_base
+         FROM horarios_dna_turno
+        WHERE escola_id = ? AND liberado_reestruturacao_ceo = 0
+        GROUP BY ano_letivo, turno
+        ORDER BY max_profs_base DESC
+        LIMIT 1`,
+      [Number(escolaId)]
+    );
+
+    const baseProfs = Number(dnaProf?.max_profs_base || 0);
+    if (baseProfs >= 4) {
+      const qtdRemovendo =
+        p === "/api/professores/excluir-lote"
+          ? Math.max(
+              1,
+              Array.isArray(body?.ids)
+                ? body.ids.length
+                : Array.isArray(body?.professor_ids)
+                ? body.professor_ids.length
+                : 1
+            )
+          : 1;
+
+      const [[cntProfsAtivos]] = await dbConn.query(
+        `SELECT COUNT(*) AS total FROM professores
+          WHERE escola_id = ? AND COALESCE(LOWER(status), 'ativo') <> 'inativo'`,
+        [Number(escolaId)]
+      );
+      const ativosAgora = Number(cntProfsAtivos?.total || 0);
+      const pisoMinimoDocentes = Math.max(2, Math.ceil(baseProfs * 0.65));
+
+      if (ativosAgora - qtdRemovendo < pisoMinimoDocentes) {
+        await registrarBloqueioDnaForense(dbConn, {
+          escolaId,
+          usuarioId,
+          anoLetivo: dnaProf.ano_letivo,
+          turno: dnaProf.turno,
+          detalhe: `Tentativa de exclusão em massa de docentes pós-exportação (base ${baseProfs}, restariam ${ativosAgora - qtdRemovendo})`,
+          ipOrigem,
+          ipSubnet,
+          deviceFp,
+        });
+        return {
+          ok: false,
+          status: 403,
+          code: "PROTECAO_DNA_ESCOLAR",
+          ano_letivo: dnaProf.ano_letivo,
+          turno: dnaProf.turno,
+          pode_solicitar_reestruturacao: true,
+          message: `Proteção de Licença Institucional (${ctx.nome}): sua escola já emitiu horários oficiais com ${baseProfs} docentes ativos. Para trocar um professor que saiu mantendo as aulas, utilize o botão "Substituir" no cadastro do docente. A exclusão em massa do quadro docente exige liberação de reestruturação.`,
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+export async function solicitarReestruturacaoDnaHorarios(
+  dbConn = pool,
+  { escolaId, usuarioId = null, anoLetivo = null, turno = null, motivo = "", ipOrigem = null }
+) {
+  const idEscola = Number(escolaId);
+  const motivoLimpo = String(motivo || "").trim().slice(0, 240);
+  if (motivoLimpo.length < 8) {
+    return {
+      ok: false,
+      status: 400,
+      message: "Descreva brevemente o motivo pedagógico da reestruturação da sua escola (mínimo 8 caracteres).",
+    };
+  }
+
+  await ensureEscolaHorariosSchema(dbConn);
+
+  const params = [motivoLimpo, idEscola];
+  let filtroExtra = "";
+  if (Number(anoLetivo) >= 2024) {
+    filtroExtra += " AND ano_letivo = ?";
+    params.push(Number(anoLetivo));
+  }
+  if (turno && String(turno).trim() !== "" && String(turno).trim().toLowerCase() !== "geral") {
+    filtroExtra += " AND turno = ?";
+    params.push(String(turno).trim().toLowerCase());
+  }
+
+  await dbConn.query(
+    `UPDATE horarios_dna_turno
+        SET solicitacao_reestruturacao_pendente = 1,
+            solicitacao_motivo = ?,
+            solicitacao_em = NOW()
+      WHERE escola_id = ?${filtroExtra}`,
+    params
+  );
+
+  const [[esc]] = await dbConn.query(
+    "SELECT nome, cidade, estado FROM escolas WHERE id = ? LIMIT 1",
+    [idEscola]
+  );
+  const nomeEscola = esc?.nome || `Escola #${idEscola}`;
+
+  await dbConn
+    .query(
+      `INSERT INTO horarios_exportacoes_log
+        (escola_id, usuario_id, ano_letivo, turno, formato, qtd_turmas_exportadas, ip_origem, alerta_rateio, detalhe_alerta)
+       VALUES (?, ?, ?, ?, 'SOLICITOU_REESTRUTURACAO', 0, ?, 1, ?)`,
+      [
+        idEscola,
+        usuarioId ? Number(usuarioId) : null,
+        Number(anoLetivo) || new Date().getFullYear(),
+        String(turno || "todos").slice(0, 32),
+        ipOrigem || null,
+        `Solicitação de reestruturação: ${motivoLimpo}`.slice(0, 250),
+      ]
+    )
+    .catch(() => {});
+
+  if (isMailerConfigurado()) {
+    const emailsCeo = await obterEmailsAlertaCeo(dbConn);
+    for (const destCeo of emailsCeo) {
+      enviarEmail({
+        to: destCeo,
+        subject: `🛡️ [SOLICITAÇÃO DE REESTRUTURAÇÃO] ${nomeEscola} pediu desbloqueio de matriz`,
+        text:
+          `Escola: ${nomeEscola} (${esc?.cidade || "—"}/${esc?.estado || "DF"})\n` +
+          `Turno/Ano: ${String(turno || "Geral").toUpperCase()} / ${anoLetivo || "Atual"}\n` +
+          `Motivo informado pelo gestor: ${motivoLimpo}\n` +
+          `Aprove ou audite em 1 clique no Painel CEO: https://sistemaeducamelhor.com.br/plataforma/faturamento`,
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    ok: true,
+    message:
+      "Solicitação enviada com prioridade à equipe Educa! Assim que validada no painel institucional, a reestruturação do turno será liberada na sua conta.",
+  };
+}
+
+export async function obterResumoProtecaoLicencaHorarios(dbConn = pool, escolaId) {
+  const idEscola = Number(escolaId);
+  await ensureEscolaHorariosSchema(dbConn);
+  const [dnas, dispositivos, [expCnt]] = await Promise.all([
+    dbConn
+      .query(
+        `SELECT ano_letivo, turno, qtd_turmas_base, codigo_autenticidade,
+                liberado_reestruturacao_ceo, solicitacao_reestruturacao_pendente, solicitacao_motivo,
+                DATE_FORMAT(selado_em, '%d/%m/%Y %H:%i') AS selado_em_fmt
+           FROM horarios_dna_turno
+          WHERE escola_id = ?
+          ORDER BY ano_letivo DESC, turno ASC`,
+        [idEscola]
+      )
+      .then(([r]) => r || [])
+      .catch(() => []),
+    dbConn
+      .query(
+        `SELECT id, apelido_dispositivo, autorizado_via, ip_origem,
+                DATE_FORMAT(ultimo_acesso_em, '%d/%m/%Y %H:%i') AS ultimo_acesso_fmt
+           FROM horarios_dispositivos_autorizados
+          WHERE escola_id = ? AND status = 'AUTORIZADO'
+          ORDER BY id ASC`,
+        [idEscola]
+      )
+      .then(([r]) =>
+        (r || []).map((d, idx) => ({
+          id: d.id,
+          ordem: idx + 1,
+          apelido: d.apelido_dispositivo,
+          autorizado_via: d.autorizado_via,
+          ip_mascarado: mascararIpLgpd(d.ip_origem || ""),
+          ultimo_acesso: d.ultimo_acesso_fmt,
+        }))
+      )
+      .catch(() => []),
+    dbConn
+      .query(
+        `SELECT COUNT(*) AS total_exportacoes
+           FROM horarios_exportacoes_log
+          WHERE escola_id = ? AND formato NOT LIKE 'BLOQUEIO_%' AND formato <> 'SOLICITOU_REESTRUTURACAO'`,
+        [idEscola]
+      )
+      .then(([r]) => r || [{ total_exportacoes: 0 }])
+      .catch(() => [{ total_exportacoes: 0 }]),
+  ]);
+
+  return {
+    turnos_selados: dnas,
+    dispositivos_autorizados: dispositivos,
+    limite_dispositivos: 3,
+    total_exportacoes: Number(expCnt?.total_exportacoes || 0),
+  };
 }

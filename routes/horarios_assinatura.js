@@ -38,6 +38,15 @@ import {
   notificarNovoTrialHorarios,
   notificarCheckoutEmitidoHorarios,
   MODULOS_SUITE_HORARIOS_STANDALONE,
+  validarNomeInstitucionalLicenca,
+  validarCodigoInepReal,
+  verificarOuAutorizarDispositivoHorarios,
+  solicitarOtpDispositivoHorarios,
+  confirmarOtpDispositivoHorarios,
+  autorizarESelarExportacaoHorarios,
+  avaliarMutacaoDnaEstruturalHorarios,
+  solicitarReestruturacaoDnaHorarios,
+  obterResumoProtecaoLicencaHorarios,
 } from "../services/escolaHorariosSchemaService.js";
 import { inferirCodigoCanonicoDisciplina, inferirSerieOrdem } from "../services/onda1Fundacao2027Service.js";
 
@@ -560,11 +569,11 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
   const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
   try {
     await ensureEscolaHorariosSchema(pool);
-    const [ctx, precificacao, [[escolaRow]], [[turmasCnt]], [[assRow]], [faturasRows]] = await Promise.all([
+    const [ctx, precificacao, [[escolaRow]], [[turmasCnt]], [[assRow]], [faturasRows], protecaoLicenca] = await Promise.all([
       obterContextoGovernancaEscola(pool, escolaId),
       obterTabelaPlanosHorarios(pool),
       pool.query(
-        `SELECT e.id, e.nome, e.apelido, e.cnpj, e.cidade, e.estado, e.origem,
+        `SELECT e.id, e.nome, e.apelido, e.cnpj, e.codigo_inep, e.cidade, e.estado, e.origem,
                 COALESCE(emc.modo_contratacao, 'HORARIOS_STANDALONE') AS modo_contratacao,
                 emc.tipo_rede
            FROM escolas e
@@ -580,6 +589,7 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
       pool.query(
         `SELECT id, plano_codigo, limite_turmas, valor_contratado, status_assinatura, origem_ativacao,
                 cortesia_ceo, DATE_FORMAT(cortesia_ate, '%Y-%m-%d') AS cortesia_ate, cortesia_motivo,
+                identidade_institucional_travada, nome_oficial_licenciado, cnpj_licenciado, codigo_inep_licenciado,
                 desconto_percentual_custom,
                 DATE_FORMAT(cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
                 DATE_FORMAT(cobertura_fim, '%Y-%m-%d') AS cobertura_fim
@@ -590,7 +600,8 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
       ),
       pool.query(
         `SELECT id, plano_codigo, nome_plano, qtd_turmas_momento, limite_turmas,
-                sacado_nome, sacado_cpf_cnpj, valor_ancora, valor_desconto, valor_total,
+                sacado_nome, nome_escola_licenciada, sacado_cpf_cnpj, codigo_inep_licenciado,
+                valor_ancora, valor_desconto, valor_total,
                 DATE_FORMAT(cobertura_inicio, '%Y-%m-%d') AS cobertura_inicio,
                 DATE_FORMAT(cobertura_fim, '%Y-%m-%d') AS cobertura_fim,
                 DATE_FORMAT(data_vencimento, '%Y-%m-%d') AS data_vencimento,
@@ -603,6 +614,7 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
           LIMIT 20`,
         [escolaId]
       ),
+      obterResumoProtecaoLicencaHorarios(pool, escolaId),
     ]);
 
     const qtdTurmas = Number(turmasCnt?.total || 0);
@@ -621,6 +633,7 @@ horariosAssinaturaRouter.get("/status", async (req, res) => {
       trial_expira_em: ctx?.trial_expira_em || null,
       tem_cortesia: Boolean(ctx?.temCortesia),
       assinatura: assRow || null,
+      protecao_licenca: protecaoLicenca,
       plano_recomendado: planoRecomendado,
       precificacao,
       faturas: faturasRows || [],
@@ -638,7 +651,7 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
     const body = req.body || {};
 
     const [[escolaRow]] = await pool.query(
-      "SELECT id, nome, apelido, cnpj, origem FROM escolas WHERE id = ? LIMIT 1",
+      "SELECT id, nome, apelido, cnpj, codigo_inep, origem FROM escolas WHERE id = ? LIMIT 1",
       [escolaId]
     );
     if (!escolaRow) {
@@ -664,8 +677,33 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
       });
     }
 
-    const sacadoNome = String(body.sacado_nome || escolaRow.nome || "").trim().slice(0, 180);
-    const sacadoDoc = String(body.sacado_cpf_cnpj || escolaRow.cnpj || "").replace(/\D/g, "");
+    const [[assAtual]] = await pool.query(
+      `SELECT id, asaas_customer_id, desconto_percentual_custom,
+              identidade_institucional_travada, nome_oficial_licenciado, cnpj_licenciado, codigo_inep_licenciado
+         FROM assinaturas_escola_saas
+        WHERE escola_id = ?
+        LIMIT 1`,
+      [escolaId]
+    );
+
+    const jaIdentidadeTravada = Boolean(Number(assAtual?.identidade_institucional_travada));
+
+    const nomeEscolaCandidato = jaIdentidadeTravada && assAtual?.nome_oficial_licenciado
+      ? assAtual.nome_oficial_licenciado
+      : String(body.nome_oficial_escola || escolaRow.nome || body.sacado_nome || "").trim();
+
+    const validNomeInst = validarNomeInstitucionalLicenca(nomeEscolaCandidato);
+    if (!validNomeInst.valido) {
+      return res.status(400).json({
+        ok: false,
+        code: "NOME_INSTITUCIONAL_GENERICO",
+        message: validNomeInst.motivo,
+      });
+    }
+    const nomeEscolaLicenciada = validNomeInst.nomeLimpo;
+
+    const sacadoNome = String(body.sacado_nome || nomeEscolaLicenciada || "").trim().slice(0, 180);
+    const sacadoDoc = String(body.sacado_cpf_cnpj || assAtual?.cnpj_licenciado || escolaRow.cnpj || "").replace(/\D/g, "");
     const sacadoEmail = String(body.sacado_email || req.user?.email || "").trim().toLowerCase();
     const sacadoTelefone = String(body.sacado_telefone || "").replace(/\D/g, "");
 
@@ -676,10 +714,56 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
       });
     }
 
-    const [[assAtual]] = await pool.query(
-      "SELECT id, asaas_customer_id, desconto_percentual_custom FROM assinaturas_escola_saas WHERE escola_id = ? LIMIT 1",
-      [escolaId]
-    );
+    const inepInput = jaIdentidadeTravada && assAtual?.codigo_inep_licenciado
+      ? assAtual.codigo_inep_licenciado
+      : String(body.codigo_inep ?? escolaRow.codigo_inep ?? "").trim();
+    const validInep = validarCodigoInepReal(inepInput);
+
+    if (!validInep.vazio && !validInep.valido) {
+      return res.status(400).json({
+        ok: false,
+        code: "CODIGO_INEP_INVALIDO",
+        message: validInep.motivo,
+      });
+    }
+    // Se o pagamento for emitido em CPF de pessoa física (11 dígitos), exige obrigatoriamente o Código INEP de 8 dígitos da escola
+    if (sacadoDoc.length === 11 && validInep.vazio) {
+      return res.status(400).json({
+        ok: false,
+        code: "INEP_OBRIGATORIO_PARA_CPF",
+        message:
+          "Ao emitir a licença via CPF de pessoa física, informe obrigatoriamente o Código INEP de 8 dígitos da unidade escolar (MEC/Censo Escolar) para vincular a licença à sua escola.",
+      });
+    }
+
+    const codigoInepFinal = validInep.valido ? validInep.digitos : null;
+
+    if (codigoInepFinal) {
+      const [[outroInep]] = await pool.query(
+        "SELECT id, nome FROM escolas WHERE id <> ? AND codigo_inep = ? LIMIT 1",
+        [escolaId, codigoInepFinal]
+      );
+      if (outroInep) {
+        return res.status(409).json({
+          ok: false,
+          code: "INEP_JA_VINCULADO",
+          message: `O Código INEP ${codigoInepFinal} já pertence a outra unidade cadastrada (${outroInep.nome}).`,
+        });
+      }
+    }
+    if (sacadoDoc.length === 14) {
+      const [[outroCnpj]] = await pool.query(
+        "SELECT id, nome FROM escolas WHERE id <> ? AND REPLACE(REPLACE(REPLACE(cnpj, '.', ''), '/', ''), '-', '') = ? LIMIT 1",
+        [escolaId, sacadoDoc]
+      );
+      if (outroCnpj) {
+        return res.status(409).json({
+          ok: false,
+          code: "CNPJ_JA_VINCULADO",
+          message: `Este CNPJ já está vinculado a outra unidade escolar (${outroCnpj.nome}).`,
+        });
+      }
+    }
 
     const descPct = Math.min(Math.max(Number(assAtual?.desconto_percentual_custom || 0), 0), 99.5);
     const valorBase = Number(planoSolicitado.valor_anual || 590);
@@ -689,13 +773,13 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
     const vencDate = new Date(Date.now() + 5 * 86_400_000);
     const vencIso = vencDate.toISOString().slice(0, 10);
 
-    // 1) Insere fatura preliminar para obter ID sequencial da referência externa
+    // 1) Insere fatura preliminar registrando também a identidade institucional licenciada
     const [insFat] = await pool.query(
       `INSERT INTO faturas_escola_saas
         (escola_id, assinatura_id, plano_codigo, nome_plano, qtd_turmas_momento, limite_turmas,
-         sacado_nome, sacado_cpf_cnpj, sacado_email, sacado_telefone,
+         sacado_nome, nome_escola_licenciada, sacado_cpf_cnpj, codigo_inep_licenciado, sacado_email, sacado_telefone,
          valor_ancora, valor_desconto, valor_total, cobertura_inicio, cobertura_fim, data_vencimento, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 365 DAY), ?, 'PENDENTE')`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 365 DAY), ?, 'PENDENTE')`,
       [
         escolaId,
         assAtual?.id || null,
@@ -704,7 +788,9 @@ horariosAssinaturaRouter.post("/checkout", exigirGestaoEscolar, async (req, res)
         qtdTurmas,
         planoSolicitado.max_turmas,
         sacadoNome,
+        nomeEscolaLicenciada,
         sacadoDoc,
+        codigoInepFinal,
         sacadoEmail || null,
         sacadoTelefone || null,
         planoSolicitado.valor_ancora,
@@ -995,10 +1081,153 @@ horariosAssinaturaRouter.post("/faturas/:id/verificar-pagamento", async (req, re
 });
 
 // ══════════════════════════════════════════════════════════════════════════════
+// PORTÃO ANTI-RATEIO DE EXPORTAÇÃO (PDF / IMPRESSÃO HTML / EXCEL) & DISPOSITIVOS
+// ══════════════════════════════════════════════════════════════════════════════
+
+horariosAssinaturaRouter.post("/autorizar-exportacao", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const usuarioId = Number(req.user?.usuario_id || req.user?.usuarioId || req.user?.id || 0) || null;
+  try {
+    const body = req.body || {};
+    const { ip: ipOrigem, subnet: ipSubnet } = extrairIpClienteESubnet(req);
+    const deviceFp = String(
+      body.device_fp || req.headers?.["x-horarios-device-fp"] || ""
+    ).trim();
+    const userAgent = String(req.headers?.["user-agent"] || "");
+
+    const resultado = await autorizarESelarExportacaoHorarios(pool, {
+      escolaId,
+      usuarioId,
+      anoLetivo: body.ano_letivo,
+      turno: body.turno || "matutino",
+      formato: body.formato || "PDF_VETORIAL",
+      modoRelatorio: body.modo_relatorio || "quadro_geral",
+      qtdTurmasExportadas: body.qtd_turmas || 0,
+      deviceFp,
+      userAgent,
+      ipOrigem,
+      ipSubnet,
+    });
+
+    if (!resultado.ok) {
+      return res.status(resultado.status || 403).json(resultado);
+    }
+    return res.json(resultado);
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][AUTORIZAR_EXPORTACAO] Erro:", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Erro ao validar autorização institucional de exportação.",
+    });
+  }
+});
+
+horariosAssinaturaRouter.post("/dispositivos/verificar", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  try {
+    const { ip: ipOrigem, subnet: ipSubnet } = extrairIpClienteESubnet(req);
+    const deviceFp = String(
+      req.body?.device_fp || req.headers?.["x-horarios-device-fp"] || ""
+    ).trim();
+    const userAgent = String(req.headers?.["user-agent"] || "");
+
+    const check = await verificarOuAutorizarDispositivoHorarios(pool, {
+      escolaId,
+      deviceFp,
+      userAgent,
+      ipOrigem,
+      ipSubnet,
+      autoRegistrarSlotsIniciais: true,
+    });
+    if (!check.ok) {
+      return res.status(check.status || 403).json(check);
+    }
+    return res.json(check);
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][DISPOSITIVOS_VERIFICAR] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao verificar dispositivo autorizado." });
+  }
+});
+
+horariosAssinaturaRouter.post("/dispositivos/solicitar-otp", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  try {
+    const deviceFp = String(
+      req.body?.device_fp || req.headers?.["x-horarios-device-fp"] || ""
+    ).trim();
+    const replaceDeviceId = req.body?.replace_device_id ? Number(req.body.replace_device_id) : null;
+    const r = await solicitarOtpDispositivoHorarios(pool, {
+      escolaId,
+      deviceFp,
+      replaceDeviceId,
+    });
+    if (!r.ok) {
+      return res.status(r.status || 400).json(r);
+    }
+    return res.json(r);
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][DISPOSITIVOS_OTP] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao solicitar código de autorização." });
+  }
+});
+
+horariosAssinaturaRouter.post("/dispositivos/confirmar-otp", async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  try {
+    const { ip: ipOrigem, subnet: ipSubnet } = extrairIpClienteESubnet(req);
+    const deviceFp = String(
+      req.body?.device_fp || req.headers?.["x-horarios-device-fp"] || ""
+    ).trim();
+    const codigo = String(req.body?.codigo || "").trim();
+    const userAgent = String(req.headers?.["user-agent"] || "");
+
+    const r = await confirmarOtpDispositivoHorarios(pool, {
+      escolaId,
+      deviceFp,
+      codigo,
+      userAgent,
+      ipOrigem,
+      ipSubnet,
+    });
+    if (!r.ok) {
+      return res.status(r.status || 400).json(r);
+    }
+    return res.json(r);
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][DISPOSITIVOS_CONFIRMAR] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao confirmar código do dispositivo." });
+  }
+});
+
+horariosAssinaturaRouter.post("/solicitar-reestruturacao", exigirGestaoEscolar, async (req, res) => {
+  const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const usuarioId = Number(req.user?.usuario_id || req.user?.usuarioId || req.user?.id || 0) || null;
+  try {
+    const { ip: ipOrigem } = extrairIpClienteESubnet(req);
+    const r = await solicitarReestruturacaoDnaHorarios(pool, {
+      escolaId,
+      usuarioId,
+      anoLetivo: req.body?.ano_letivo || null,
+      turno: req.body?.turno || null,
+      motivo: req.body?.motivo || "",
+      ipOrigem,
+    });
+    if (!r.ok) {
+      return res.status(r.status || 400).json(r);
+    }
+    return res.json(r);
+  } catch (err) {
+    console.error("[HORARIOS_ASSINATURA][SOLICITAR_REESTRUTURACAO] Erro:", err);
+    return res.status(500).json({ ok: false, message: "Erro ao registrar solicitação de reestruturação." });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
 // SETUP RÁPIDO BNCC EM 1 TRANSAÇÃO (Reduz Onboarding de ~680 cliques p/ < 3 min)
 // ══════════════════════════════════════════════════════════════════════════════
 horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (req, res) => {
   const escolaId = Number(req.escola_id || req.user?.escola_id || 0);
+  const usuarioId = Number(req.user?.usuario_id || req.user?.usuarioId || req.user?.id || 0) || null;
   const body = req.body || {};
 
   const anoLetivo = Number(body.ano_letivo) >= 2024 ? Number(body.ano_letivo) : new Date().getFullYear();
@@ -1011,6 +1240,23 @@ horariosAssinaturaRouter.post("/setup-rapido-bncc", exigirGestaoEscolar, async (
   const substituirBaseAnoReq = body.substituir_base_ano === true;
 
   const ctxGovSetup = await obterContextoGovernancaEscola(pool, escolaId);
+
+  // Trava Anti-Rateio: impede usar Setup Rápido para apagar escola já exportada e cadastrar outra no lugar
+  if (ctxGovSetup?.isHorariosStandalone && ctxGovSetup?.liberadoPublicarExportar) {
+    const checkDnaSetup = await avaliarMutacaoDnaEstruturalHorarios(pool, {
+      escolaId,
+      usuarioId,
+      ctx: ctxGovSetup,
+      method: "POST",
+      fullPath: "/api/horarios-assinatura/setup-rapido-bncc",
+      body,
+      req,
+    });
+    if (!checkDnaSetup.ok) {
+      return res.status(checkDnaSetup.status || 403).json(checkDnaSetup);
+    }
+  }
+
   const podeLimparBaseAno = Boolean(substituirBaseAnoReq && ctxGovSetup?.isHorariosStandalone);
 
   const totalTurmasSolicitadas = seriesConfig.reduce(
