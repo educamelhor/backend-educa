@@ -2579,7 +2579,7 @@ export async function avaliarMutacaoDnaEstruturalHorarios(
 
   const p = String(fullPath || "").toLowerCase();
   const { ip: ipOrigem, subnet: ipSubnet } = req ? extrairIpClienteESubnet(req) : { ip: null, subnet: null };
-  const deviceFp = req?.headers?.["x-horarios-device-fp"] || body?.device_fp || "";
+  const deviceFp = req?.query?._eh_fp || body?.device_fp || req?.headers?.["x-horarios-device-fp"] || "";
 
   // Se a escola clicou em Publicar Grade, aproveita para selar o DNA do turno também
   if (/^\/api\/grade\/(publish|publicar)\b/i.test(p) && m === "POST") {

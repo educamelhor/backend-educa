@@ -266,8 +266,10 @@ export async function verificarEscola(req, res, next) {
             });
           }
 
-          // 3) Cota de 3 Computadores Autorizados (quando header x-horarios-device-fp é enviado pelo cliente em mutações)
-          const fpHeader = String(req.headers?.["x-horarios-device-fp"] || "").trim();
+          // 3) Cota de 3 Computadores Autorizados (via query param CORS-safe `_eh_fp`, body `device_fp` ou header)
+          const fpHeader = String(
+            req.query?._eh_fp || req.body?.device_fp || req.headers?.["x-horarios-device-fp"] || ""
+          ).trim();
           if (ctx.liberadoPublicarExportar && fpHeader.length >= 10 && req.method !== "GET" && req.method !== "HEAD") {
             const { ip: ipDevReq, subnet: subDevReq } = extrairIpClienteESubnet(req);
             const checkDisp = await verificarOuAutorizarDispositivoHorarios(pool, {
