@@ -1909,13 +1909,23 @@ router.get("/registros", authAppPaisOuAluno, async (req, res) => {
     const escola_id = Number(vinculo.escola_id);
     const anoFiltro = Number.isFinite(ano) ? ano : null;
 
+    // Isolamento estrito Portaria Conjunta SEEDF/SSP-DF nº 22/2020 (CCMDF):
+    // Pontuação comportamental nunca vaza para escolas públicas regulares nem particulares.
     const [[escolaRow]] = await db.query(
-      "SELECT tipo FROM escolas WHERE id = ?",
+      "SELECT tipo, origem FROM escolas WHERE id = ?",
       [escola_id]
     );
-    const escolaTipo = escolaRow?.tipo || "";
+    const origemEscola = String(escolaRow?.origem || "")
+      .trim()
+      .toLowerCase();
+    const escolaTipo =
+      typeof escolaRow?.tipo === "string"
+        ? escolaRow.tipo
+        : JSON.stringify(escolaRow?.tipo || "");
     const isCivicoMilitar =
-      escolaTipo.includes("CCMDF") || escolaTipo.includes("Militar");
+      origemEscola !== "particular" &&
+      (escolaTipo.toUpperCase().includes("CCMDF") ||
+        escolaTipo.toLowerCase().includes("militar"));
 
     let pontuacaoFinal = null;
     if (isCivicoMilitar) {

@@ -1,48 +1,33 @@
 // routes/app_aluno_projetos.js
 // ============================================================================
 // EDUCA.MELHOR — Ponte API Mobile (Educa Mobile: Estudante & Responsável)
-// Submódulo: PROJETOS DO NOVO ENSINO MÉDIO (Escolha Semestral de Projetos)
+// Submódulo: PROJETOS DO ENSINO MÉDIO (Oferta Anual ou Semestral por Política)
 // ----------------------------------------------------------------------------
 // Base URL montada em server.js (ANTES do catch-all autenticarToken):
 //   • /api/app-pais/aluno/projetos
 //
-// Autenticação:
-//   • Header: Authorization: Bearer <token> (assinado com APP_PAIS_JWT_SECRET)
-//   • Suporta:
-//       1) Token de ESTUDANTE (`payload.tipo === "ALUNO"`): leitura + inscrição
-//          + troca de turma + cancelamento (enquanto `inscricao_aberta = 1`).
-//       2) Token de RESPONSÁVEL (`payload.tipo === "RESPONSAVEL"` + `?aluno_id=`):
-//          consulta em modo somente leitura validando vínculo ativo em
-//          `responsaveis_alunos`.
-//
-// Endpoints:
-//   • GET  /api/app-pais/aluno/projetos?semestre=&ano_letivo=&aluno_id=
-//       Retorna elegibilidade do estudante (Ensino Médio), projetos disponíveis
-//       para sua série/turno com sinopse e vagas restantes por turma, além de
-//       `minhas_inscricoes`.
-//   • POST /api/app-pais/aluno/projetos/inscrever
-//       Body: { agrupamento_id }
-//       Inscreve (ou troca de turma dentro do mesmo projeto) com lock pessimista
-//       `SELECT ... FOR UPDATE` garantindo zero overbooking simultâneo.
-//   • POST /api/app-pais/aluno/projetos/cancelar
-//       Body: { agrupamento_id }
-//       Cancela inscrição enquanto o projeto estiver com `inscricao_aberta = 1`.
+// Governança Multi-Rede & Temporal (Policy-Driven):
+//   • Respeita `turmas.regime` ('anual' | 'semestral'), a política institucional
+//     da escola/ano (`resolverContextoRegimeProjetos` — ex.: Ensino Médio Regular
+//     PUBLICA_SEEDF anual a partir de 2027 conforme Deliberação CEDF Dez/2026 e
+//     Res. CEDF nº 1/2026, mantendo EJA semestral) e `em_eixos.regime_oferta`.
+//   • Quando a turma regular do estudante ou o eixo/projeto opera em regime ANUAL,
+//     agrupamentos anuais (`semestre IN (0, 1)`) permanecem disponíveis durante
+//     todo o ano letivo (inclusive nos meses >= 7), sem queda no 2º semestre.
 // ============================================================================
 
 import express from "express";
-import jwt from "jsonwebtoken";
 import pool from "../db.js";
 import {
   CATEGORIAS_EM,
   ensureMatriculasProjetosSchema,
   obterEixosEscola,
+  resolverContextoRegimeProjetos,
 } from "./matriculasProjetos.js";
+import { classificarModalidadeEEtapa } from "../services/politicaSecretariaService.js";
+import { verificarJwtMobile } from "../utils/appMobileAuth.js";
 
 const router = express.Router();
-
-const PRIMARY_SECRET =
-  process.env.APP_PAIS_JWT_SECRET || "DEV_ONLY__app_pais_jwt_secret_2025";
-const FALLBACK_DEV_SECRET = "DEV_ONLY__CHANGE_ME_APP_PAIS_JWT_SECRET";
 
 function anoLetivoPadrao() {
   const hoje = new Date();
@@ -50,9 +35,85 @@ function anoLetivoPadrao() {
   return mes <= 1 ? hoje.getFullYear() - 1 : hoje.getFullYear();
 }
 
-function semestreSugeridoAtual() {
-  const mes = new Date().getMonth() + 1;
-  return mes <= 6 ? 1 : 2;
+function hojeBrasilIso() {
+  const br = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  return br.toISOString().slice(0, 10);
+}
+
+function toIsoDateOnly(val) {
+  if (!val) return null;
+  if (val instanceof Date && !Number.isNaN(val.getTime())) {
+    return val.toISOString().slice(0, 10);
+  }
+  const s = String(val).trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (m) return m[1];
+  const dt = new Date(s);
+  if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+  return null;
+}
+
+/**
+ * Resolve o semestre vigente (1 ou 2) apenas para ofertas semestrais, priorizando
+ * o calendário oficial da escola (`governanca_ano_letivo_periodos`) antes do fallback mensal.
+ */
+async function resolverSemestreVigenteCalendario(
+  escolaId,
+  anoLetivo,
+  executor = pool
+) {
+  const hojeIso = hojeBrasilIso();
+  const mesFallback = Number(hojeIso.slice(5, 7)) <= 6 ? 1 : 2;
+
+  try {
+    const [rows] = await executor.query(
+      `SELECT tipo, numero, data_inicio, data_fim
+         FROM governanca_ano_letivo_periodos
+        WHERE escola_id = ? AND ano_letivo = ?
+        ORDER BY tipo ASC, numero ASC`,
+      [escolaId, anoLetivo]
+    );
+    if (!rows || rows.length === 0) return mesFallback;
+
+    const semestres = [];
+    const bimestres = [];
+    for (const r of rows) {
+      const dataInicio = toIsoDateOnly(r.data_inicio);
+      const dataFim = toIsoDateOnly(r.data_fim);
+      if (!dataInicio || !dataFim) continue;
+      const item = { numero: Number(r.numero), dataInicio, dataFim };
+      if (r.tipo === "semestre") semestres.push(item);
+      else if (r.tipo === "bimestre") bimestres.push(item);
+    }
+
+    if (semestres.length > 0) {
+      for (const s of semestres) {
+        if (
+          (s.numero === 1 || s.numero === 2) &&
+          hojeIso >= s.dataInicio &&
+          hojeIso <= s.dataFim
+        ) {
+          return s.numero;
+        }
+      }
+      const s2 = semestres.find((s) => s.numero === 2);
+      const s1 = semestres.find((s) => s.numero === 1);
+      if (s2?.dataInicio && hojeIso >= s2.dataInicio) return 2;
+      if (s1?.dataFim && hojeIso <= s1.dataFim) return 1;
+    }
+
+    if (bimestres.length > 0) {
+      const b3 = bimestres.find((b) => b.numero === 3);
+      const b2 = bimestres.find((b) => b.numero === 2);
+      if (b3?.dataInicio && hojeIso >= b3.dataInicio) return 2;
+      if (b2?.dataFim && hojeIso > b2.dataFim) return 2;
+      return 1;
+    }
+  } catch {
+    // fallback silencioso caso a tabela de períodos não esteja populada
+  }
+
+  return mesFallback;
 }
 
 const toInt = (v, fallback = null) => {
@@ -64,9 +125,47 @@ const toInt = (v, fallback = null) => {
 const falha = (status, message, extra = {}) =>
   Object.assign(new Error(message), { status, extra });
 
+/**
+ * Resolve o ano letivo efetivo da consulta: respeita `?ano_letivo=` quando informado
+ * e, quando omitido (ex.: em janeiro logo após a Virada de Ano Letivo 2026 -> 2027),
+ * considera a matrícula ativa mais recente do estudante para não prendê-lo ao ano anterior.
+ */
+async function resolverAnoLetivoEstudante(
+  alunoId,
+  queryAnoLetivo,
+  executor = pool
+) {
+  const anoExplicito = toInt(queryAnoLetivo, null);
+  if (anoExplicito && anoExplicito >= 2020 && anoExplicito <= 2100) {
+    return anoExplicito;
+  }
+
+  const padrao = anoLetivoPadrao();
+  try {
+    const [[row]] = await executor.query(
+      `SELECT MAX(m.ano_letivo) AS max_ano
+         FROM matriculas m
+         JOIN alunos a ON a.id = m.aluno_id
+        WHERE m.aluno_id = ?
+          AND m.escola_id = a.escola_id
+          AND m.status IN ('ativo', 'matriculado')`,
+      [alunoId]
+    );
+    const maxAno = Number(row?.max_ano || 0);
+    if (Number.isInteger(maxAno) && maxAno > padrao && maxAno <= 2100) {
+      return maxAno;
+    }
+  } catch {
+    // fallback para anoLetivoPadrao
+  }
+  return padrao;
+}
+
 function parseSeriesJson(raw) {
   if (!raw) return ["1ª Série", "2ª Série", "3ª Série"];
-  if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s).trim()).filter(Boolean);
+  }
   try {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed) && parsed.length > 0) {
@@ -82,21 +181,6 @@ function parseSeriesJson(raw) {
 }
 
 /**
- * Decodifica o Bearer token do Educa Mobile (suporta APP_PAIS_JWT_SECRET em prod
- * e ambos os fallbacks locais de dev em app_aluno_auth.js / app_pais.js).
- */
-function verificarJwtMobile(token) {
-  try {
-    return jwt.verify(token, PRIMARY_SECRET);
-  } catch (err) {
-    if (!process.env.APP_PAIS_JWT_SECRET) {
-      return jwt.verify(token, FALLBACK_DEV_SECRET);
-    }
-    throw err;
-  }
-}
-
-/**
  * Middleware de autenticação para Estudante ou Responsável no Educa Mobile.
  */
 async function autenticarMobileProjetos(req, res, next) {
@@ -104,16 +188,22 @@ async function autenticarMobileProjetos(req, res, next) {
     await ensureMatriculasProjetosSchema();
 
     const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+    const token = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
     if (!token) {
-      return res.status(401).json({ ok: false, message: "Token de autenticação ausente." });
+      return res
+        .status(401)
+        .json({ ok: false, message: "Token de autenticação ausente." });
     }
 
     let decoded;
     try {
       decoded = verificarJwtMobile(token);
     } catch {
-      return res.status(401).json({ ok: false, message: "Sessão expirada. Faça login novamente." });
+      return res
+        .status(401)
+        .json({ ok: false, message: "Sessão expirada. Faça login novamente." });
     }
 
     if (decoded?.tipo === "ALUNO" && decoded?.aluno_id) {
@@ -130,7 +220,8 @@ async function autenticarMobileProjetos(req, res, next) {
       if (!alunoIdQuery) {
         return res.status(400).json({
           ok: false,
-          message: "Informe aluno_id para consultar os projetos do estudante vinculado.",
+          message:
+            "Informe aluno_id para consultar os projetos do estudante vinculado.",
         });
       }
 
@@ -156,18 +247,28 @@ async function autenticarMobileProjetos(req, res, next) {
       return next();
     }
 
-    return res.status(403).json({ ok: false, message: "Perfil de token não autorizado." });
+    return res
+      .status(403)
+      .json({ ok: false, message: "Perfil de token não autorizado." });
   } catch (err) {
     console.error("[app_aluno_projetos] Erro de autenticação:", err);
-    return res.status(500).json({ ok: false, message: "Erro interno ao validar sessão." });
+    return res
+      .status(500)
+      .json({ ok: false, message: "Erro interno ao validar sessão." });
   }
 }
 
 /**
  * Identifica se a turma/série do estudante pertence ao Ensino Médio (1ª, 2ª ou 3ª Série),
- * cobrindo nomenclaturas convencionais e códigos oficiais SEEDF (`EM_...` / `EMI_...`).
+ * cobrindo nomenclaturas convencionais, serie_ordem (21..23) e códigos EM_ / EMI_.
  */
-function detectarElegibilidadeEnsinoMedio({ etapa, serie, turmaNome, nomeOficial }) {
+function detectarElegibilidadeEnsinoMedio({
+  etapa,
+  serie,
+  turmaNome,
+  nomeOficial,
+  serieOrdem = null,
+}) {
   const txtEtapa = String(etapa || "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -187,12 +288,19 @@ function detectarElegibilidadeEnsinoMedio({ etapa, serie, turmaNome, nomeOficial
 
   const combinado = `${txtEtapa} | ${txtSerie} | ${txtTurma} | ${txtOficial}`;
 
-  // Códigos oficiais SEEDF: EM_1_M_1_A (Ensino Médio), EMI_2_I_1_B (Ensino Médio Integral), etc.
   const matchCodigoSeedf = combinado.match(/\bEMI?_([123])_/);
   if (matchCodigoSeedf) {
     return {
       elegivel_ensino_medio: true,
       serie_detectada: `${matchCodigoSeedf[1]}ª Série`,
+    };
+  }
+
+  const sOrd = Number(serieOrdem || 0);
+  if (sOrd >= 21 && sOrd <= 23) {
+    return {
+      elegivel_ensino_medio: true,
+      serie_detectada: `${sOrd - 20}ª Série`,
     };
   }
 
@@ -207,7 +315,6 @@ function detectarElegibilidadeEnsinoMedio({ etapa, serie, turmaNome, nomeOficial
     return { elegivel_ensino_medio: false, serie_detectada: null };
   }
 
-  // Extrai número da série (1, 2 ou 3 — cobre inclusive "3º ANO A" quando etapa = MÉDIO)
   const matchNum =
     txtSerie.match(/\b([123])\b/) ||
     txtTurma.match(/(?:^|\D)([123])(?:\D|$)/);
@@ -220,21 +327,25 @@ function detectarElegibilidadeEnsinoMedio({ etapa, serie, turmaNome, nomeOficial
 }
 
 /**
- * Carrega dados escolares e matrícula regular ativa do estudante no ano letivo.
+ * Carrega dados escolares, matrícula regular ativa e regime ('anual' | 'semestral') da turma.
  */
 async function carregarContextoEstudante(alunoId, anoLetivo, executor = pool) {
   const [[aluno]] = await executor.query(
-    `SELECT a.id, a.codigo, a.estudante AS nome, a.escola_id, a.serie AS serie_cadastro, a.turma_id AS turma_cadastro_id
+    `SELECT a.id, a.codigo, a.estudante AS nome, a.escola_id,
+            a.serie AS serie_cadastro, a.turma_id AS turma_cadastro_id
        FROM alunos a
       WHERE a.id = ? AND (a.status = 'ativo' OR a.status IS NULL)
       LIMIT 1`,
     [alunoId]
   );
-  if (!aluno) throw falha(404, "Cadastro do estudante não encontrado ou inativo.");
+  if (!aluno) {
+    throw falha(404, "Cadastro do estudante não encontrado ou inativo.");
+  }
 
-  // Prioriza matrícula ativa do ano letivo na tabela `matriculas`
   const [[mat]] = await executor.query(
-    `SELECT m.id AS matricula_id, m.turma_id, t.nome AS turma_nome, t.nome_oficial, t.turno, t.etapa, t.serie
+    `SELECT m.id AS matricula_id, m.turma_id, t.nome AS turma_nome, t.nome_oficial,
+            t.turno, t.etapa, t.serie, t.serie_ordem,
+            LOWER(COALESCE(t.regime, 'anual')) AS regime
        FROM matriculas m
        JOIN turmas t ON t.id = m.turma_id
       WHERE m.escola_id = ?
@@ -249,7 +360,9 @@ async function carregarContextoEstudante(alunoId, anoLetivo, executor = pool) {
   let turmaFallback = null;
   if (!mat && aluno.turma_cadastro_id) {
     const [[tf]] = await executor.query(
-      `SELECT id AS turma_id, nome AS turma_nome, nome_oficial, turno, etapa, serie
+      `SELECT id AS turma_id, nome AS turma_nome, nome_oficial,
+              turno, etapa, serie, serie_ordem,
+              LOWER(COALESCE(regime, 'anual')) AS regime
          FROM turmas
         WHERE id = ? AND escola_id = ?
         LIMIT 1`,
@@ -259,12 +372,28 @@ async function carregarContextoEstudante(alunoId, anoLetivo, executor = pool) {
   }
 
   const turmaRef = mat || turmaFallback || {};
+  const modalidade = classificarModalidadeEEtapa({
+    etapa: turmaRef.etapa,
+    serie: turmaRef.serie || aluno.serie_cadastro,
+    nome: turmaRef.turma_nome,
+    nome_oficial: turmaRef.nome_oficial,
+    serie_ordem: turmaRef.serie_ordem,
+  });
+
   const deteccao = detectarElegibilidadeEnsinoMedio({
     etapa: turmaRef.etapa,
     serie: turmaRef.serie || aluno.serie_cadastro,
     turmaNome: turmaRef.turma_nome,
     nomeOficial: turmaRef.nome_oficial,
+    serieOrdem: modalidade.serie_ordem,
   });
+
+  const regimeTurma =
+    turmaRef.regime === "semestral"
+      ? "semestral"
+      : turmaRef.regime === "anual"
+      ? "anual"
+      : null;
 
   return {
     id: aluno.id,
@@ -278,9 +407,72 @@ async function carregarContextoEstudante(alunoId, anoLetivo, executor = pool) {
     turma_origem_nome: turmaRef.turma_nome || aluno.serie_cadastro || "",
     turno: turmaRef.turno || null,
     etapa: turmaRef.etapa || null,
+    regime_turma: regimeTurma,
+    eh_eja: Boolean(modalidade.isEja),
+    eh_tecnico_modular_semestral: Boolean(
+      modalidade.isTecnicoModularSemestral
+    ),
     serie_detectada: deteccao.serie_detectada,
-    elegivel_ensino_medio: deteccao.elegivel_ensino_medio,
+    elegivel_ensino_medio:
+      deteccao.elegivel_ensino_medio || Boolean(modalidade.isEnsinoMedio),
   };
+}
+
+/**
+ * Resolve o regime efetivo ('ANUAL' | 'SEMESTRAL') aplicável ao estudante no ano letivo:
+ *   • EJA e cursos técnicos modulares permanecem SEMESTRAL;
+ *   • Ensino Médio Regular sob política `forcar_anual_em_regular` (ex.: PUBLICA_SEEDF >= 2027)
+ *     ou turma regular com `regime = 'anual'` opera em regime ANUAL;
+ *   • Turma regular com `regime = 'semestral'` opera em SEMESTRAL (salvo se todos os eixos
+ *     ativos da escola estiverem configurados como ANUAL).
+ */
+function resolverRegimeEfetivoEstudante(est, ctxRegime, eixosAtivos = []) {
+  if (est.eh_eja || est.eh_tecnico_modular_semestral) {
+    return "SEMESTRAL";
+  }
+  if (ctxRegime?.forcar_anual_em_regular) {
+    return "ANUAL";
+  }
+  if (est.regime_turma === "anual") {
+    return "ANUAL";
+  }
+  if (est.regime_turma === "semestral") {
+    if (
+      Array.isArray(eixosAtivos) &&
+      eixosAtivos.length > 0 &&
+      eixosAtivos.every((e) => String(e.regime_oferta).toUpperCase() === "ANUAL")
+    ) {
+      return "ANUAL";
+    }
+    return "SEMESTRAL";
+  }
+  return String(ctxRegime?.regime_oferta || "SEMESTRAL").toUpperCase() ===
+    "ANUAL"
+    ? "ANUAL"
+    : "SEMESTRAL";
+}
+
+/**
+ * Determina se um projeto específico opera em regime ANUAL ou SEMESTRAL,
+ * respeitando `em_projetos.regime_oferta`, `em_projetos.semestre`, `em_eixos.regime_oferta`
+ * e o regime efetivo da turma/escola.
+ */
+function resolverRegimeOfertaProjeto(p, eixoInfo, regimeEfetivoEstudante) {
+  const semNum = Number(p?.semestre);
+  const regProj = String(p?.regime_oferta || "")
+    .trim()
+    .toUpperCase();
+  const regEixo = String(eixoInfo?.regime_oferta || "")
+    .trim()
+    .toUpperCase();
+
+  if (semNum === 0 || regProj === "ANUAL") return "ANUAL";
+  if (regProj === "SEMESTRAL" || semNum === 2) return "SEMESTRAL";
+  if (regEixo === "ANUAL") return "ANUAL";
+  if (regEixo === "SEMESTRAL") return "SEMESTRAL";
+  return String(regimeEfetivoEstudante || "SEMESTRAL").toUpperCase() === "ANUAL"
+    ? "ANUAL"
+    : "SEMESTRAL";
 }
 
 function turnosCompativeis(turnoEstudante, turnoProjeto) {
@@ -297,18 +489,49 @@ function turnosCompativeis(turnoEstudante, turnoProjeto) {
 // ===========================================================================
 async function handleListarProjetosAluno(req, res) {
   try {
-    const { aluno_id: alunoId, tipo: perfilToken, somente_leitura } = req.mobileAuth;
-    const anoLetivo = toInt(req.query.ano_letivo, anoLetivoPadrao());
+    const {
+      aluno_id: alunoId,
+      tipo: perfilToken,
+      somente_leitura,
+    } = req.mobileAuth;
+
+    const anoLetivo = await resolverAnoLetivoEstudante(
+      alunoId,
+      req.query.ano_letivo,
+      pool
+    );
     const semestreFiltro =
-      req.query.semestre !== undefined && req.query.semestre !== "" && req.query.semestre !== "TODOS"
+      req.query.semestre !== undefined &&
+      req.query.semestre !== "" &&
+      req.query.semestre !== "TODOS"
         ? toInt(req.query.semestre, null)
         : null;
 
     const est = await carregarContextoEstudante(alunoId, anoLetivo);
-    const eixosEscola = await obterEixosEscola(est.escola_id);
+    const ctxRegime = await resolverContextoRegimeProjetos(
+      est.escola_id,
+      anoLetivo,
+      pool
+    );
+
+    const regimePreliminar = resolverRegimeEfetivoEstudante(est, ctxRegime);
+    const eixosEscola = await obterEixosEscola(est.escola_id, pool, {
+      anoLetivo,
+      regimeOferta: regimePreliminar,
+    });
     const eixosMap = new Map(eixosEscola.map((e) => [e.codigo, e]));
     const eixosAtivos = eixosEscola.filter((e) => e.ativo === true);
     const eixosAtivosSet = new Set(eixosAtivos.map((e) => e.codigo));
+
+    const regimeEfetivoEstudante = resolverRegimeEfetivoEstudante(
+      est,
+      ctxRegime,
+      eixosAtivos
+    );
+    const ehRegimeAnual = regimeEfetivoEstudante === "ANUAL";
+    const semestreSugerido = ehRegimeAnual
+      ? 0
+      : await resolverSemestreVigenteCalendario(est.escola_id, anoLetivo, pool);
 
     // 1. Busca todas as inscrições ativas do estudante em projetos neste ano letivo
     const [inscricoesRows] = await pool.query(
@@ -324,6 +547,7 @@ async function handleListarProjetosAluno(req, res) {
          g.projeto_id,
          p.nome AS projeto_nome,
          p.categoria,
+         p.regime_oferta AS projeto_regime_oferta,
          p.abreviatura,
          p.sinopse,
          p.professor_idealizador,
@@ -343,8 +567,16 @@ async function handleListarProjetosAluno(req, res) {
     );
 
     const minhasInscricoes = inscricoesRows.map((r) => {
-      const catInfo = eixosMap.get(r.categoria) || CATEGORIAS_EM[r.categoria] || CATEGORIAS_EM.PROJETO;
+      const catInfo =
+        eixosMap.get(r.categoria) ||
+        CATEGORIAS_EM[r.categoria] ||
+        CATEGORIAS_EM.PROJETO;
       const eixoEstaAtivo = eixosAtivosSet.has(r.categoria);
+      const regOfertaInsc = resolverRegimeOfertaProjeto(
+        { semestre: r.semestre, regime_oferta: r.projeto_regime_oferta },
+        catInfo,
+        regimeEfetivoEstudante
+      );
       return {
         vinculo_id: r.vinculo_id,
         projeto_id: r.projeto_id,
@@ -352,6 +584,8 @@ async function handleListarProjetosAluno(req, res) {
         abreviatura: r.abreviatura,
         categoria: r.categoria,
         categoria_info: catInfo,
+        regime_oferta: regOfertaInsc,
+        eh_anual: regOfertaInsc === "ANUAL",
         sinopse: r.sinopse || "",
         professor_idealizador: r.professor_idealizador || "",
         carga_semanal: Number(r.carga_semanal || 2),
@@ -370,7 +604,6 @@ async function handleListarProjetosAluno(req, res) {
       };
     });
 
-    // Se a Secretaria já inscreveu este aluno em algum projeto, garante elegibilidade visual
     if (minhasInscricoes.length > 0) {
       est.elegivel_ensino_medio = true;
     }
@@ -383,6 +616,11 @@ async function handleListarProjetosAluno(req, res) {
             Array.isArray(p.turmas) &&
             p.turmas.length > 0
         ).length;
+        const regEixo =
+          String(e.regime_oferta || regimeEfetivoEstudante).toUpperCase() ===
+          "ANUAL"
+            ? "ANUAL"
+            : "SEMESTRAL";
         return {
           id: e.card_id_mobile,
           codigo: e.codigo,
@@ -391,6 +629,8 @@ async function handleListarProjetosAluno(req, res) {
           titulo: e.titulo,
           subtitulo: e.subtitulo,
           descricao_curta: e.descricao_curta,
+          regime_oferta: regEixo,
+          eh_anual: regEixo === "ANUAL",
           icon: e.icone_mobile || "school-outline",
           icone_emoji: e.icone_emoji,
           cor_tema: e.cor_tema,
@@ -401,14 +641,17 @@ async function handleListarProjetosAluno(req, res) {
         };
       });
 
-    // 2. Se não for Ensino Médio e não tiver inscrição, retorna vitrine vazia de forma limpa
+    // 2. Se não for Ensino Médio e não tiver inscrição, retorna vitrine vazia limpa
     if (!est.elegivel_ensino_medio) {
       return res.json({
         ok: true,
+        ano_letivo: anoLetivo,
+        regime: ehRegimeAnual ? "anual" : "semestral",
+        regime_oferta: regimeEfetivoEstudante,
         perfil_token: perfilToken,
         somente_leitura,
         exibir_card_mobile: false,
-        semestre_sugerido: semestreSugeridoAtual(),
+        semestre_sugerido: semestreSugerido,
         estudante: est,
         cards_mobile: [],
         categorias_catalogo: [],
@@ -417,32 +660,51 @@ async function handleListarProjetosAluno(req, res) {
       });
     }
 
-    // 3. Busca apenas projetos abertos E ativos no mobile da escola no ano letivo
-    const whereProj = [
-      "p.escola_id = ?",
-      "p.ano_letivo = ?",
-      "p.status = 'ABERTO'",
-      "COALESCE(p.ativo_mobile, 1) = 1",
-    ];
-    const paramsProj = [est.escola_id, anoLetivo];
-    if (semestreFiltro !== null && [0, 1, 2].includes(semestreFiltro)) {
-      whereProj.push("(p.semestre = ? OR p.semestre = 0)");
-      paramsProj.push(semestreFiltro);
-    }
-
+    // 3. Busca todos os projetos abertos e ativos no mobile da escola no ano letivo
     const [projetosRows] = await pool.query(
       `SELECT p.*
          FROM em_projetos p
-        WHERE ${whereProj.join(" AND ")}
+        WHERE p.escola_id = ?
+          AND p.ano_letivo = ?
+          AND p.status = 'ABERTO'
+          AND COALESCE(p.ativo_mobile, 1) = 1
         ORDER BY p.semestre ASC, p.categoria ASC, p.nome ASC`,
-      paramsProj
+      [est.escola_id, anoLetivo]
     );
 
-    // Filtra projetos pertencentes a Eixos ATIVOS e compatíveis com o turno e a série do estudante
-    const projetosInscritosSet = new Set(minhasInscricoes.map((i) => i.projeto_id));
+    const projetosInscritosSet = new Set(
+      minhasInscricoes.map((i) => i.projeto_id)
+    );
+    const mapaMinhaPorProjeto = new Map(
+      minhasInscricoes.map((m) => [m.projeto_id, m])
+    );
+
+    // 4. Filtra projetos elegíveis respeitando regime ANUAL (semestre IN (0, 1) o ano todo) vs SEMESTRAL
     const projetosElegiveisRows = projetosRows.filter((p) => {
       if (!eixosAtivosSet.has(p.categoria)) return false;
-      if (projetosInscritosSet.has(p.id)) return true;
+
+      const eixoInfo = eixosMap.get(p.categoria);
+      const regimeProj = resolverRegimeOfertaProjeto(
+        p,
+        eixoInfo,
+        regimeEfetivoEstudante
+      );
+      const projEhAnual = regimeProj === "ANUAL";
+      const semProj = Number(p.semestre);
+      const jaInscritoNeste = projetosInscritosSet.has(p.id);
+
+      if (!jaInscritoNeste) {
+        if (projEhAnual) {
+          // Projetos anuais (semestre 0 ou 1) valem durante os 12 meses do ano letivo,
+          // independentemente de o mês corrente ser >= 7 ou de semestreFiltro === 2
+          if (![0, 1].includes(semProj)) return false;
+        } else if (semestreFiltro !== null && [0, 1, 2].includes(semestreFiltro)) {
+          if (semestreFiltro === 0) return false;
+          if (semProj !== semestreFiltro && semProj !== 0) return false;
+        }
+      }
+
+      if (jaInscritoNeste) return true;
       if (!turnosCompativeis(est.turno, p.turno)) return false;
       const seriesProj = parseSeriesJson(p.series_json);
       if (est.serie_detectada && seriesProj.length > 0) {
@@ -468,9 +730,11 @@ async function handleListarProjetosAluno(req, res) {
               FROM agrupamento_alunos aa
              WHERE aa.agrupamento_id = g.id AND aa.status = 'ativo') AS matriculados
          FROM agrupamentos g
-         WHERE g.escola_id = ? AND g.projeto_id IN (?)
+         WHERE g.escola_id = ?
+           AND g.ano_letivo = ?
+           AND g.projeto_id IN (?)
          ORDER BY g.id ASC`,
-        [est.escola_id, projIds]
+        [est.escola_id, anoLetivo, projIds]
       );
 
       const agrIds = turmasRows.map((t) => t.id);
@@ -491,8 +755,48 @@ async function handleListarProjetosAluno(req, res) {
         }
       }
 
+      const regimePorProjetoId = new Map(
+        projetosElegiveisRows.map((p) => [
+          p.id,
+          resolverRegimeOfertaProjeto(
+            p,
+            eixosMap.get(p.categoria),
+            regimeEfetivoEstudante
+          ),
+        ])
+      );
+
       const turmasPorProj = new Map();
       for (const t of turmasRows) {
+        const regProj = regimePorProjetoId.get(t.projeto_id) || "SEMESTRAL";
+        const projEhAnual = regProj === "ANUAL";
+        const minha = mapaMinhaPorProjeto.get(t.projeto_id) || null;
+        const ehMinhaTurma =
+          minha && Number(minha.agrupamento_id) === Number(t.id);
+
+        if (
+          !ehMinhaTurma &&
+          t.status &&
+          String(t.status).toUpperCase() !== "ABERTO"
+        ) {
+          continue;
+        }
+
+        const semAgr = Number(t.semestre);
+        if (!ehMinhaTurma) {
+          if (projEhAnual) {
+            // Agrupamentos anuais (semestre IN (0, 1)) permanecem vigentes no ano inteiro (mesmo após julho)
+            if (![0, 1].includes(semAgr)) continue;
+          } else if (
+            semestreFiltro !== null &&
+            [1, 2].includes(semestreFiltro) &&
+            semAgr !== semestreFiltro &&
+            semAgr !== 0
+          ) {
+            continue;
+          }
+        }
+
         const cap = t.capacidade !== null ? Number(t.capacidade) : null;
         const mat = Number(t.matriculados || 0);
         const vagasRestantes = cap !== null ? Math.max(0, cap - mat) : null;
@@ -500,10 +804,13 @@ async function handleListarProjetosAluno(req, res) {
         const idx = list.length + 1;
         list.push({
           id: t.id,
-          apelido_turma: t.apelido_turma || `Turma ${String(idx).padStart(2, "0")}`,
+          apelido_turma:
+            t.apelido_turma || `Turma ${String(idx).padStart(2, "0")}`,
           nome: t.nome,
           turno: t.turno,
-          semestre: Number(t.semestre),
+          semestre: semAgr,
+          regime_oferta: regProj,
+          eh_anual: projEhAnual,
           capacidade: cap,
           matriculados: mat,
           vagas_restantes: vagasRestantes,
@@ -514,16 +821,22 @@ async function handleListarProjetosAluno(req, res) {
         turmasPorProj.set(t.projeto_id, list);
       }
 
-      const mapaMinhaPorProjeto = new Map(
-        minhasInscricoes.map((m) => [m.projeto_id, m])
-      );
-
       projetosDisponiveis = projetosElegiveisRows.map((p) => {
         const turmas = turmasPorProj.get(p.id) || [];
-        const vagasTotais = turmas.reduce((acc, t) => acc + Number(t.capacidade || 0), 0);
-        const matriculadosTotal = turmas.reduce((acc, t) => acc + Number(t.matriculados || 0), 0);
-        const vagasRestantesTotal = Math.max(0, vagasTotais - matriculadosTotal);
+        const vagasTotais = turmas.reduce(
+          (acc, t) => acc + Number(t.capacidade || 0),
+          0
+        );
+        const matriculadosTotal = turmas.reduce(
+          (acc, t) => acc + Number(t.matriculados || 0),
+          0
+        );
+        const vagasRestantesTotal = Math.max(
+          0,
+          vagasTotais - matriculadosTotal
+        );
         const minha = mapaMinhaPorProjeto.get(p.id) || null;
+        const regProj = regimePorProjetoId.get(p.id) || "SEMESTRAL";
 
         return {
           id: p.id,
@@ -532,6 +845,8 @@ async function handleListarProjetosAluno(req, res) {
             eixosMap.get(p.categoria) ||
             CATEGORIAS_EM[p.categoria] ||
             CATEGORIAS_EM.PROJETO,
+          regime_oferta: regProj,
+          eh_anual: regProj === "ANUAL",
           nome: p.nome,
           abreviatura: p.abreviatura,
           sinopse: p.sinopse || "",
@@ -560,12 +875,15 @@ async function handleListarProjetosAluno(req, res) {
 
     return res.json({
       ok: true,
+      ano_letivo: anoLetivo,
+      regime: ehRegimeAnual ? "anual" : "semestral",
+      regime_oferta: regimeEfetivoEstudante,
       perfil_token: perfilToken,
       somente_leitura,
       exibir_card_mobile:
         est.elegivel_ensino_medio &&
         (cardsMobile.length > 0 || minhasInscricoes.length > 0),
-      semestre_sugerido: semestreSugeridoAtual(),
+      semestre_sugerido: semestreSugerido,
       estudante: est,
       cards_mobile: cardsMobile,
       categorias_catalogo: cardsMobile,
@@ -574,10 +892,14 @@ async function handleListarProjetosAluno(req, res) {
     });
   } catch (err) {
     if (err?.status) {
-      return res.status(err.status).json({ ok: false, message: err.message, ...err.extra });
+      return res
+        .status(err.status)
+        .json({ ok: false, message: err.message, ...err.extra });
     }
     console.error("[app_aluno_projetos] Erro no GET /:", err);
-    return res.status(500).json({ ok: false, message: "Erro ao carregar projetos disponíveis." });
+    return res
+      .status(500)
+      .json({ ok: false, message: "Erro ao carregar projetos disponíveis." });
   }
 }
 
@@ -586,7 +908,8 @@ async function handleListarProjetosAluno(req, res) {
 // Estudante escolhe a turma de um projeto (com lock pessimista anti-overbooking)
 // ===========================================================================
 async function handleInscreverAlunoProjeto(req, res) {
-  let conn;
+  let conn = null;
+  let inTransaction = false;
   try {
     if (req.mobileAuth?.tipo !== "ALUNO") {
       throw falha(
@@ -598,11 +921,15 @@ async function handleInscreverAlunoProjeto(req, res) {
     const alunoId = req.mobileAuth.aluno_id;
     const agrupamentoId = toInt(req.body?.agrupamento_id);
     if (!agrupamentoId) {
-      throw falha(400, "Selecione a turma do projeto em que deseja se inscrever.");
+      throw falha(
+        400,
+        "Selecione a turma do projeto em que deseja se inscrever."
+      );
     }
 
     conn = await pool.getConnection();
     await conn.beginTransaction();
+    inTransaction = true;
 
     // 1. Carrega e trava a linha da turma (`FOR UPDATE`) + dados do projeto
     const [[alvo]] = await conn.query(
@@ -635,7 +962,11 @@ async function handleInscreverAlunoProjeto(req, res) {
     }
 
     // 2. Verifica contexto do estudante na mesma escola e ano letivo
-    const est = await carregarContextoEstudante(alunoId, Number(alvo.ano_letivo), conn);
+    const est = await carregarContextoEstudante(
+      alunoId,
+      Number(alvo.ano_letivo),
+      conn
+    );
     if (est.escola_id !== alvo.escola_id) {
       throw falha(403, "Este projeto pertence a outra unidade escolar.");
     }
@@ -647,14 +978,16 @@ async function handleInscreverAlunoProjeto(req, res) {
     }
 
     // Verifica se o Eixo e o Projeto estão ATIVOS no Educa Mobile
-    const eixosEscolaInscricao = await obterEixosEscola(alvo.escola_id, conn);
+    const eixosEscolaInscricao = await obterEixosEscola(alvo.escola_id, conn, {
+      anoLetivo: Number(alvo.ano_letivo),
+    });
     const eixoDoProjeto = eixosEscolaInscricao.find(
       (e) => e.codigo === alvo.projeto_categoria
     );
     if (!eixoDoProjeto || !eixoDoProjeto.ativo) {
       throw falha(
         403,
-        "Este eixo semestral está desativado pela gestão escolar no aplicativo."
+        "Este eixo curricular está desativado pela gestão escolar no aplicativo."
       );
     }
     if (Number(alvo.projeto_ativo_mobile) !== 1) {
@@ -664,7 +997,10 @@ async function handleInscreverAlunoProjeto(req, res) {
       );
     }
     if (alvo.projeto_status !== "ABERTO" || alvo.turma_status !== "ABERTO") {
-      throw falha(409, "Este projeto ou turma não está aberto para matrículas.");
+      throw falha(
+        409,
+        "Este projeto ou turma não está aberto para matrículas."
+      );
     }
     if (Number(alvo.inscricao_aberta) !== 1) {
       throw falha(
@@ -685,12 +1021,14 @@ async function handleInscreverAlunoProjeto(req, res) {
       if (!seriesPermitidas.includes(est.serie_detectada)) {
         throw falha(
           403,
-          `Este projeto é destinado a: ${seriesPermitidas.join(", ")} (sua série atual: ${est.serie_detectada}).`
+          `Este projeto é destinado a: ${seriesPermitidas.join(
+            ", "
+          )} (sua série atual: ${est.serie_detectada}).`
         );
       }
     }
 
-    // 4. Verifica se o estudante já está inscrito neste mesmo projeto (mesma turma ou outra turma irmã)
+    // 4. Verifica se o estudante já está inscrito neste mesmo projeto
     const [jaNoProjeto] = await conn.query(
       `SELECT aa.id, aa.agrupamento_id, g.apelido_turma
          FROM agrupamento_alunos aa
@@ -703,13 +1041,18 @@ async function handleInscreverAlunoProjeto(req, res) {
       [est.escola_id, est.id, alvo.projeto_id]
     );
 
-    const mesmaTurma = jaNoProjeto.find((r) => r.agrupamento_id === alvo.agrupamento_id);
+    const mesmaTurma = jaNoProjeto.find(
+      (r) => r.agrupamento_id === alvo.agrupamento_id
+    );
     if (mesmaTurma) {
       await conn.commit();
+      inTransaction = false;
       return res.json({
         ok: true,
         ja_inscrito: true,
-        message: `Você já está matriculado(a) na ${alvo.apelido_turma || alvo.turma_nome} de "${alvo.projeto_nome}".`,
+        message: `Você já está matriculado(a) na ${
+          alvo.apelido_turma || alvo.turma_nome
+        } de "${alvo.projeto_nome}".`,
       });
     }
 
@@ -721,15 +1064,21 @@ async function handleInscreverAlunoProjeto(req, res) {
       [est.escola_id, alvo.agrupamento_id]
     );
 
-    if (alvo.capacidade !== null && Number(ocupadas) >= Number(alvo.capacidade)) {
+    if (
+      alvo.capacidade !== null &&
+      Number(ocupadas) >= Number(alvo.capacidade)
+    ) {
       throw falha(
         409,
-        `A ${alvo.apelido_turma || alvo.turma_nome} acabou de atingir a lotação máxima (${alvo.capacidade} vagas). Selecione outra turma com vagas disponíveis.`,
+        `A ${
+          alvo.apelido_turma || alvo.turma_nome
+        } acabou de atingir a lotação máxima (${
+          alvo.capacidade
+        } vagas). Selecione outra turma com vagas disponíveis.`,
         { lotada: true, vagas_restantes: 0 }
       );
     }
 
-    // Se estava em outra turma irmã do mesmo projeto, inativa a anterior (troca atômica de turma!)
     let trocouDeTurma = false;
     if (jaNoProjeto.length > 0) {
       trocouDeTurma = true;
@@ -743,7 +1092,7 @@ async function handleInscreverAlunoProjeto(req, res) {
     }
 
     // 6. Efetiva matrícula do estudante na turma escolhida
-    const hojeIso = new Date().toISOString().slice(0, 10);
+    const hojeIso = hojeBrasilIso();
     await conn.query(
       `INSERT INTO agrupamento_alunos
          (escola_id, agrupamento_id, aluno_id, matricula_id, turma_origem_id, status, entrada_em)
@@ -765,17 +1114,24 @@ async function handleInscreverAlunoProjeto(req, res) {
     );
 
     await conn.commit();
+    inTransaction = false;
 
     const novoOcupadas = Number(ocupadas) + 1;
     const vagasRestantes =
-      alvo.capacidade !== null ? Math.max(0, Number(alvo.capacidade) - novoOcupadas) : null;
+      alvo.capacidade !== null
+        ? Math.max(0, Number(alvo.capacidade) - novoOcupadas)
+        : null;
 
     return res.status(201).json({
       ok: true,
       trocou_de_turma: trocouDeTurma,
       message: trocouDeTurma
-        ? `Turma alterada com sucesso para ${alvo.apelido_turma || alvo.turma_nome} em "${alvo.projeto_nome}"!`
-        : `Inscrição confirmada na ${alvo.apelido_turma || alvo.turma_nome} do projeto "${alvo.projeto_nome}"!`,
+        ? `Turma alterada com sucesso para ${
+            alvo.apelido_turma || alvo.turma_nome
+          } em "${alvo.projeto_nome}"!`
+        : `Inscrição confirmada na ${
+            alvo.apelido_turma || alvo.turma_nome
+          } do projeto "${alvo.projeto_nome}"!`,
       inscricao: {
         projeto_id: alvo.projeto_id,
         projeto_nome: alvo.projeto_nome,
@@ -785,12 +1141,19 @@ async function handleInscreverAlunoProjeto(req, res) {
       },
     });
   } catch (err) {
-    if (conn) await conn.rollback().catch(() => {});
+    if (inTransaction && conn) {
+      await conn.rollback().catch(() => {});
+    }
     if (err?.status) {
-      return res.status(err.status).json({ ok: false, message: err.message, ...err.extra });
+      return res
+        .status(err.status)
+        .json({ ok: false, message: err.message, ...err.extra });
     }
     console.error("[app_aluno_projetos] Erro no POST /inscrever:", err);
-    return res.status(500).json({ ok: false, message: "Não foi possível concluir sua inscrição." });
+    return res.status(500).json({
+      ok: false,
+      message: "Não foi possível concluir sua inscrição.",
+    });
   } finally {
     if (conn) conn.release();
   }
@@ -801,10 +1164,14 @@ async function handleInscreverAlunoProjeto(req, res) {
 // Permite ao estudante cancelar sua inscrição enquanto `inscricao_aberta = 1`
 // ===========================================================================
 async function handleCancelarInscricaoProjeto(req, res) {
-  let conn;
+  let conn = null;
+  let inTransaction = false;
   try {
     if (req.mobileAuth?.tipo !== "ALUNO") {
-      throw falha(403, "Apenas o estudante pode cancelar sua escolha pelo aplicativo.");
+      throw falha(
+        403,
+        "Apenas o estudante pode cancelar sua escolha pelo aplicativo."
+      );
     }
 
     const alunoId = req.mobileAuth.aluno_id;
@@ -815,6 +1182,7 @@ async function handleCancelarInscricaoProjeto(req, res) {
 
     conn = await pool.getConnection();
     await conn.beginTransaction();
+    inTransaction = true;
 
     const [[vinculo]] = await conn.query(
       `SELECT
@@ -839,7 +1207,10 @@ async function handleCancelarInscricaoProjeto(req, res) {
       throw falha(404, "Você não possui inscrição ativa nesta turma.");
     }
 
-    if (Number(vinculo.inscricao_aberta) !== 1 || vinculo.projeto_status !== "ABERTO") {
+    if (
+      Number(vinculo.inscricao_aberta) !== 1 ||
+      vinculo.projeto_status !== "ABERTO"
+    ) {
       throw falha(
         403,
         "O prazo de alteração pelo aplicativo foi encerrado pela Secretaria. Procure a Secretaria Escolar caso precise de remanejamento."
@@ -854,18 +1225,27 @@ async function handleCancelarInscricaoProjeto(req, res) {
     );
 
     await conn.commit();
+    inTransaction = false;
 
     return res.json({
       ok: true,
-      message: `Sua inscrição em "${vinculo.projeto_nome}" (${vinculo.apelido_turma || vinculo.turma_nome}) foi cancelada.`,
+      message: `Sua inscrição em "${vinculo.projeto_nome}" (${
+        vinculo.apelido_turma || vinculo.turma_nome
+      }) foi cancelada.`,
     });
   } catch (err) {
-    if (conn) await conn.rollback().catch(() => {});
+    if (inTransaction && conn) {
+      await conn.rollback().catch(() => {});
+    }
     if (err?.status) {
-      return res.status(err.status).json({ ok: false, message: err.message, ...err.extra });
+      return res
+        .status(err.status)
+        .json({ ok: false, message: err.message, ...err.extra });
     }
     console.error("[app_aluno_projetos] Erro no POST /cancelar:", err);
-    return res.status(500).json({ ok: false, message: "Não foi possível cancelar a inscrição." });
+    return res
+      .status(500)
+      .json({ ok: false, message: "Não foi possível cancelar a inscrição." });
   } finally {
     if (conn) conn.release();
   }
@@ -875,15 +1255,21 @@ router.get("/", autenticarMobileProjetos, handleListarProjetosAluno);
 router.post("/inscrever", autenticarMobileProjetos, handleInscreverAlunoProjeto);
 router.post("/cancelar", autenticarMobileProjetos, handleCancelarInscricaoProjeto);
 
-/**
- * Registra as rotas diretamente na instância do Express `app` (mesmo padrão de
- * `mountAppPaisToApp` em `server.js`) para blindar contra o bug de roteamento
- * de POSTs em sub-routers no Express 5 + Docker DigitalOcean.
- */
-export function mountAppAlunoProjetosToApp(app, basePath = "/api/app-pais/aluno/projetos") {
+export function mountAppAlunoProjetosToApp(
+  app,
+  basePath = "/api/app-pais/aluno/projetos"
+) {
   app.get(basePath, autenticarMobileProjetos, handleListarProjetosAluno);
-  app.post(`${basePath}/inscrever`, autenticarMobileProjetos, handleInscreverAlunoProjeto);
-  app.post(`${basePath}/cancelar`, autenticarMobileProjetos, handleCancelarInscricaoProjeto);
+  app.post(
+    `${basePath}/inscrever`,
+    autenticarMobileProjetos,
+    handleInscreverAlunoProjeto
+  );
+  app.post(
+    `${basePath}/cancelar`,
+    autenticarMobileProjetos,
+    handleCancelarInscricaoProjeto
+  );
 }
 
 export default router;
